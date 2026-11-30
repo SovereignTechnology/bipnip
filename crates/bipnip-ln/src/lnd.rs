@@ -24,7 +24,7 @@ use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
     ClosedChannelsRequest, ConnectPeerRequest, GetInfoRequest, Initiator, Invoice,
-    LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest, PayReqString,
+    InvoiceHtlcState, LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest, PayReqString,
     Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
@@ -288,6 +288,33 @@ impl LightningBackend for LndBackend {
         )
         .await?;
         Ok(())
+    }
+
+    async fn hold_htlc_expiry(&self, payment_hash: &str) -> Result<Option<u32>, BackendError> {
+        let r_hash = hash32(payment_hash, "payment hash")?;
+        let mut c = self.client.clone();
+        let req = PaymentHash {
+            r_hash,
+            ..Default::default()
+        };
+        let invoice = call(RPC_TIMEOUT, c.lightning().lookup_invoice(req)).await?;
+        if !matches!(
+            InvoiceState::try_from(invoice.state),
+            Ok(InvoiceState::Accepted)
+        ) {
+            return Ok(None);
+        }
+        Ok(invoice
+            .htlcs
+            .iter()
+            .filter(|htlc| {
+                matches!(
+                    InvoiceHtlcState::try_from(htlc.state),
+                    Ok(InvoiceHtlcState::Accepted)
+                )
+            })
+            .filter_map(|htlc| u32::try_from(htlc.expiry_height).ok())
+            .min())
     }
 
     async fn pay_invoice(

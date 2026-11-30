@@ -15,7 +15,9 @@
 //!   before the buyer has paid. After that, each side asks its own node: the buyer goes on while
 //!   its payment is still locked, and the seller, once it has opened the channel, keeps waiting
 //!   for the preimage. Otherwise an instance could cost a seller the channel it opened, by telling
-//!   it to give the payment back.
+//!   it to give the payment back. The seller stops waiting only on its own node's word: once the
+//!   buyer's locked HTLC is within [`super::SELLER_CANCEL_MARGIN_BLOCKS`] of its expiry, it gives
+//!   the payment back itself, before the hop in front of it must go on chain for it (#67).
 //!
 //! Both runs can be written out and read back ([`SellerRun::to_json`], [`BuyerRun::to_json`],
 //! [`super::store::LeaseStore`]). The caller saves after every message and every tick, and saves
@@ -955,8 +957,22 @@ impl SellerRun {
                     &outpoint,
                 )?)])
             }
-            SellerState::Opened if self.bond_owed => {
-                self.claim_bond(&lease, order_id, backend).await
+            SellerState::Opened => {
+                // The buyer's payment is locked here only until its HTLC expires. With no
+                // preimage by then (the funding never confirmed, say), waiting longer is waiting
+                // for nothing, and makes the hop before us go on chain to take it back: we give
+                // it back ourselves first (#67). A bond claim under way still ends on its own.
+                if lease.lock_running_out(backend).await? {
+                    lease.cancel(backend).await?;
+                    if !self.bond_owed {
+                        self.state = SellerState::Canceled;
+                        return Ok(Vec::new());
+                    }
+                }
+                if self.bond_owed {
+                    return self.claim_bond(&lease, order_id, backend).await;
+                }
+                Ok(Vec::new())
             }
             SellerState::Active => self.bill(&lease, order_id, backend, now).await,
             SellerState::Completing => self.collect(&lease, order_id, backend, now).await,
