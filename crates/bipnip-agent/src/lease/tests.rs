@@ -42,6 +42,11 @@ pub(crate) struct World {
     /// What the public graph shows of a node, by node key: public channels and capacity. A
     /// node not here is not in the graph.
     pub(crate) graph: HashMap<String, (u32, u64)>,
+    /// The nodes' block height; 200 unless a test sets it.
+    pub(crate) height: Option<u32>,
+    /// When an accepted hold invoice's HTLC expires, by payment hash. A hash not here is one
+    /// whose expiry the node cannot tell.
+    pub(crate) lock_expiry: HashMap<String, u32>,
 }
 
 pub(crate) struct Node {
@@ -199,7 +204,7 @@ impl LightningBackend for Node {
         Ok(NodeInfo {
             node_pubkey: self.id(),
             network: self.network.to_string(),
-            block_height: 200,
+            block_height: self.world.lock().expect("world").height.unwrap_or(200),
             synced: true,
         })
     }
@@ -244,6 +249,13 @@ impl LightningBackend for Node {
             }
             _ => Err(BackendError::Rejected("invoice not accepted".into())),
         }
+    }
+    async fn hold_htlc_expiry(&self, hash: &str) -> Result<Option<u32>, BackendError> {
+        let w = self.world.lock().expect("world");
+        Ok(match w.invoices.get(hash) {
+            Some(HoldState::Accepted) => w.lock_expiry.get(hash).copied(),
+            _ => None,
+        })
     }
     async fn cancel_hold_invoice(&self, hash: &str) -> Result<(), BackendError> {
         let mut w = self.world.lock().expect("world");

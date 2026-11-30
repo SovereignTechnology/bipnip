@@ -47,6 +47,13 @@ pub const DEFAULT_SELLER_CLTV_DELTA: u32 = 144;
 /// its first confirmation, and for the node to settle before it gives a held payment back. A hold
 /// invoice with less room could expire after the channel is open and before the preimage arrives.
 pub const SELLER_SETTLE_MARGIN_BLOCKS: u32 = 36;
+/// How close to the expiry of the buyer's locked HTLC a seller still waiting for the preimage gives
+/// the payment back itself (#67). Waiting longer is waiting for nothing: at the expiry the hop
+/// before the seller must go on chain to take the HTLC back, a force close. Above the nodes' own
+/// go-on-chain deltas (LND's is 10 blocks), and half of [`SELLER_SETTLE_MARGIN_BLOCKS`], so a
+/// preimage that arrives late in the window can still be settled.
+pub const SELLER_CANCEL_MARGIN_BLOCKS: u32 = 18;
+const _: () = assert!(SELLER_CANCEL_MARGIN_BLOCKS < SELLER_SETTLE_MARGIN_BLOCKS);
 
 /// Why a lease step was refused.
 #[derive(Debug)]
