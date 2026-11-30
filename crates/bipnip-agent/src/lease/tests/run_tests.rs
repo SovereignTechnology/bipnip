@@ -22,7 +22,9 @@ use crate::lease::run::{
     SellerState, TakeRequest,
 };
 use crate::lease::watch::Ending;
-use crate::lease::{DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError};
+use crate::lease::{
+    DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
+};
 use crate::lease_wire::{self, Incoming, WireError};
 
 mod link_tests;
