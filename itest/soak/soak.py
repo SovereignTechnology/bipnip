@@ -461,10 +461,12 @@ def audit(procs, final=False):
                 # run_kind, not kind: kind is finding()'s own first argument (#68).
                 finding("run-stuck", True, agent=r["agent"], run=r["run"], run_kind=r["kind"],
                         state=(seen or {}).get("state"), waiting_on=(seen or {}).get("waiting_on"))
-    # HTLCs run into their own expiry (once per node and hash).
+    # HTLCs run into their own expiry (once per node and hash). The height is read first: the
+    # miner runs in its own thread, and an HTLC listed after a block was mined was still pending
+    # at that height, so a finding never pairs an HTLC that resolved with a later height.
+    height = int(bcli("getblockcount"))
     held = lnd_htlcs("alice") + lnd_htlcs("bob") + lnd_htlcs("carol") + cln_htlcs()
     if held:
-        height = int(bcli("getblockcount"))
         for node, payment_hash, expiry in held:
             if expiry and height + HTLC_EXPIRY_MARGIN >= expiry and (node, payment_hash) not in htlc_reported:
                 htlc_reported.add((node, payment_hash))
