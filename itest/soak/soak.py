@@ -12,7 +12,7 @@ Threads:
   instance's LND node restarted, a relay taken away, or the chain reorganised;
 - the auditor: every SOAK_AUDIT_SECS, and once at the end.
 
-Money findings (a run stuck past its deadline, an HTLC held too long, a run that spent or opened
+Money findings (a run stuck past its deadline, an HTLC run into its own expiry, a run that spent or opened
 more than its grant) fail the soak. Other findings (a preimage stored unsealed, a secret in a log, a
 process that died) are reported, and fail it too. The journal is $W/soak/journal.jsonl; the report
 $W/soak/report.json.
@@ -398,14 +398,22 @@ def faults(procs):
 
 
 # --- the auditor ----------------------------------------------------------------------------------
-htlc_seen = {}
+# An HTLC this close to its own expiry was neither settled nor given back in time: the hop before
+# it must now go on chain to take it back, a force close that no lease, ring, bond or trade should
+# ever need (#67). Ten blocks: LND's own go-on-chain delta. A payment held for long but well
+# within its lock is not a finding: a lease's upfront share is held by design until the channel
+# confirms, and a bond for the length of a lease.
+HTLC_EXPIRY_MARGIN = 10
+htlc_reported = set()
 
 
 def lnd_htlcs(node):
+    """(node, payment hash, expiry height) of each HTLC pending on the node's channels."""
     code, out, _ = run([*LNC[node], "listchannels"])
     if code != 0:
         return []
-    return [(node, h["hash_lock"]) for c in json.loads(out).get("channels", []) for h in c.get("pending_htlcs", [])]
+    return [(node, h["hash_lock"], int(h.get("expiration_height") or 0))
+            for c in json.loads(out).get("channels", []) for h in c.get("pending_htlcs", [])]
 
 
 def cln_htlcs():
@@ -413,7 +421,8 @@ def cln_htlcs():
                         "listpeerchannels"])
     if code != 0:
         return []
-    return [("chris", h["payment_hash"]) for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
+    return [("chris", h["payment_hash"], int(h.get("expiry") or 0))
+            for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
 
 
 def audit(procs, final=False):
@@ -442,16 +451,14 @@ def audit(procs, final=False):
                 r["done"] = True
                 finding("run-stuck", True, agent=r["agent"], run=r["run"], kind=r["kind"],
                         state=(seen or {}).get("state"), waiting_on=(seen or {}).get("waiting_on"))
-    # HTLCs held longer than an hour or twenty blocks, whichever is longer.
-    held = set(lnd_htlcs("alice") + lnd_htlcs("bob") + lnd_htlcs("carol") + cln_htlcs())
-    for key in held:
-        htlc_seen.setdefault(key, now)
-    for key in list(htlc_seen):
-        if key not in held:
-            del htlc_seen[key]
-        elif now - htlc_seen[key] > max(3600, 20 * BLOCK):
-            finding("htlc-stuck", True, node=key[0], hash=key[1])
-            htlc_seen[key] = now
+    # HTLCs run into their own expiry (once per node and hash).
+    held = lnd_htlcs("alice") + lnd_htlcs("bob") + lnd_htlcs("carol") + cln_htlcs()
+    if held:
+        height = int(bcli("getblockcount"))
+        for node, payment_hash, expiry in held:
+            if expiry and height + HTLC_EXPIRY_MARGIN >= expiry and (node, payment_hash) not in htlc_reported:
+                htlc_reported.add((node, payment_hash))
+                finding("htlc-stuck", True, node=node, hash=payment_hash, expiry=expiry, height=height)
     # Grants: no run paid or opened more than it was granted.
     for agent in AGENTS:
         for grant_file in Path(f"{W}/{agent}-agent/policy").glob("grant-*.json"):

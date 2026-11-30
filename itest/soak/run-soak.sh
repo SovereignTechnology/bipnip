@@ -185,7 +185,8 @@ cln_cmd() {
     --bitcoin-rpcconnect=127.0.0.1 "--bitcoin-rpcport=$RPCPORT" --bitcoin-rpcuser=soak \
     --bitcoin-rpcpassword=soak "--bitcoin-cli=$(command -v bitcoin-cli)" \
     "--addr=127.0.0.1:$CHRIS_P2P" --alias=chris --grpc-port=9751 \
-    "--plugin=$HOLD" --hold-grpc-port=-1 --force-feerates=1000
+    "--plugin=$HOLD" --hold-grpc-port=-1 --force-feerates=1000 \
+    --log-level=debug:plugin-bcli  # what bitcoind said to each broadcast: one never arrived on alpha (#67)
 }
 mapfile -t CLN_CMD < <(cln_cmd)
 "${CLN_CMD[@]}" > "$W/chris/start.out" 2>&1 || { cat "$W/chris/start.out"; fail "chris did not start"; }
