@@ -24,8 +24,8 @@ use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
     ClosedChannelsRequest, ConnectPeerRequest, GetInfoRequest, Initiator, Invoice,
-    InvoiceHtlcState, LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest, PayReqString,
-    Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest,
+    InvoiceHtlcState, LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest,
+    PayReqString, Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::tonic::{Code, Status};
