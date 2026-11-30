@@ -608,6 +608,15 @@ impl SellerLease {
             .await?)
     }
 
+    /// True once the hold invoice is canceled: the buyer's payment is back. A run of ours that
+    /// gave it back and stopped before that was saved finds it so (#67).
+    pub async fn given_back(&self, backend: &dyn LightningBackend) -> Result<bool, LeaseStepError> {
+        Ok(backend
+            .hold_invoice_state(&self.contract.payment_hash)
+            .await?
+            == HoldState::Canceled)
+    }
+
     /// True once our node is within [`SELLER_CANCEL_MARGIN_BLOCKS`] of the expiry of the buyer's
     /// locked HTLC (#67). False while it is further off, and when our node cannot tell the expiry.
     pub async fn lock_running_out(
