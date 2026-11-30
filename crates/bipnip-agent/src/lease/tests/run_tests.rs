@@ -1463,6 +1463,35 @@ async fn a_seller_gives_the_payment_back_before_its_lock_runs_out() {
 }
 
 #[tokio::test]
+async fn a_buyer_whose_preimage_came_too_late_ends_when_its_payment_comes_back() {
+    // The channel confirms in the last blocks of the lock: the buyer releases the preimage, but
+    // the seller has already given the payment back (#67). The buyer's run must still end.
+    let stage = Stage::new();
+    let (mut seller, mut buyer) = stage.opened().await;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+    stage.confirm(&seller);
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    assert_eq!(buyer.state(), BuyerState::Released);
+
+    // The preimage has not reached the seller when its lock runs out.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
 async fn a_seller_whose_node_cannot_tell_the_expiry_keeps_waiting() {
     // No expiry from the node, no guess: the payment stays locked until the preimage or the
     // node's own timeout.
