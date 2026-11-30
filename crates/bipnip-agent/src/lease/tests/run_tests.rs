@@ -1494,6 +1494,67 @@ async fn a_buyer_whose_preimage_came_too_late_ends_when_its_payment_comes_back()
 }
 
 #[tokio::test]
+async fn a_seller_that_stopped_after_giving_the_payment_back_ends_on_its_next_look() {
+    // The run gave the payment back and stopped before `Canceled` was saved (#67). Its node now
+    // reports no locked HTLC at all, so the expiry alone would keep the run `Opened` for good.
+    let stage = Stage::new();
+    let (mut seller, buyer) = stage.opened().await;
+    stage.lock_expires_at(&buyer, 400);
+    stage.at_height(100);
+    stage
+        .seller_node
+        .cancel_hold_invoice(&buyer.contract().payment_hash)
+        .await
+        .expect("cancel");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.ended());
+}
+
+#[tokio::test]
+async fn a_buyer_whose_payment_comes_back_before_the_channel_report_ends() {
+    // The seller's channel report never reached the buyer, and the seller later gave the payment
+    // back at the end of its lock (#67). No message is left to come: the buyer's own node ends it.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    let _lost = stage.open(&mut seller).await;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    // While the payment is still locked, the buyer waits.
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Paid);
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
 async fn a_seller_whose_node_cannot_tell_the_expiry_keeps_waiting() {
     // No expiry from the node, no guess: the payment stays locked until the preimage or the
     // node's own timeout.
