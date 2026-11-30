@@ -1726,6 +1726,18 @@ impl BuyerRun {
             }
             return Ok(Vec::new());
         }
+        if self.state == BuyerState::Released {
+            // Our payment came back after we released the preimage: the seller gave it back at
+            // the end of its lock before our preimage arrived (#67). Nothing is paid and nothing
+            // is billed, so the lease is over.
+            if matches!(
+                self.lease.payment_state(backend).await?,
+                PaymentState::Failed { .. }
+            ) {
+                self.state = BuyerState::Canceled;
+            }
+            return Ok(Vec::new());
+        }
         if self.state != BuyerState::Verifying {
             return Ok(Vec::new());
         }
