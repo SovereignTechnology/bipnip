@@ -28,8 +28,13 @@ def load_driver(work):
     cln = stubs / "lightning-cli"
     cln.write_text("#!/bin/sh\nexit 1\n")
     cln.chmod(0o755)
+    # A chain at height 100 that answers nothing else: the audit reads the height every time,
+    # before it lists the HTLCs it checks against it.
+    bcli = stubs / "bitcoin-cli"
+    bcli.write_text('#!/bin/sh\n[ "$1" = getblockcount ] && { echo 100; exit 0; }\nexit 1\n')
+    bcli.chmod(0o755)
     os.environ.update({
-        "W": str(work), "NET": "regtest", "BCLI": "false", "MADDR": "unused", "SOAK_MINUTES": "1",
+        "W": str(work), "NET": "regtest", "BCLI": str(bcli), "MADDR": "unused", "SOAK_MINUTES": "1",
         "SOAK_BLOCK_SECS": "30", "SOAK_AUDIT_SECS": "600", "SOAK_FAULT_SECS": "1800", "SOAK_SEED": "1",
         "SOAK_NODES": "alice=unused", "SOAK_ADDRS": "alice=unused", "LNC_SELLER": "false",
         "LNC_BUYER": "false", "LNC_CAROL": "false", "INSTANCE_DB": str(work / "missing.db"),
