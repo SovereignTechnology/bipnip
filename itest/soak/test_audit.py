@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Checks of the soak driver's auditor without a chain or nodes, in a scratch work directory (#68).
+Standard library only; run where tests run (Kata):
+
+    kata-run --cwd ~/Projects/bipnip -- python3 itest/soak/test_audit.py
+
+Each check loads soak.py afresh with stand-in commands: every node command fails, so the auditor
+sees no HTLCs and no channels, only what a check puts in front of it.
+"""
+
+import importlib.util
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_driver(work):
+    """soak.py as a module, its environment pointed at `work`."""
+    (work / "soak").mkdir(parents=True, exist_ok=True)
+    (work / "carol").mkdir(exist_ok=True)
+    (work / "carol" / "lnd.log").write_text("")
+    stubs = work / "bin"
+    stubs.mkdir(exist_ok=True)
+    cln = stubs / "lightning-cli"
+    cln.write_text("#!/bin/sh\nexit 1\n")
+    cln.chmod(0o755)
+    os.environ.update({
+        "W": str(work), "NET": "regtest", "BCLI": "false", "MADDR": "unused", "SOAK_MINUTES": "1",
+        "SOAK_BLOCK_SECS": "30", "SOAK_AUDIT_SECS": "600", "SOAK_FAULT_SECS": "1800", "SOAK_SEED": "1",
+        "SOAK_NODES": "alice=unused", "SOAK_ADDRS": "alice=unused", "LNC_SELLER": "false",
+        "LNC_BUYER": "false", "LNC_CAROL": "false", "INSTANCE_DB": str(work / "missing.db"),
+        "SOAK_CLN_DIR": str(work / "chris"), "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+    })
+    spec = importlib.util.spec_from_file_location("soak_under_test", HERE / "soak.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return driver
+
+
+def check_run_past_its_deadline():
+    """A run past its deadline is a run-stuck finding, named with its kind, and the audit ends normally."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.runs.append({"agent": "alice", "run": "r1", "kind": "lease",
+                            "started": time.time() - 100, "deadline": time.time() - 1})
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert len(stuck) == 1, driver.findings
+        assert stuck[0]["money"] is True and stuck[0]["run_kind"] == "lease", stuck[0]
+
+
+def check_a_failing_audit_does_not_end_the_soak():
+    """An exception inside one audit is a driver-error finding, and the caller goes on."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("a bug in the driver")
+
+        driver.call = broken
+        driver.audit_safely({})
+        assert [f["kind"] for f in driver.findings] == ["driver-error"], driver.findings
+        assert driver.findings[0]["money"] is False
+
+
+if __name__ == "__main__":
+    failed = 0
+    for check in (check_run_past_its_deadline, check_a_failing_audit_does_not_end_the_soak):
+        try:
+            check()
+            print(f"ok   {check.__name__}", flush=True)
+        except Exception as e:  # report every check, then fail
+            failed += 1
+            print(f"FAIL {check.__name__}: {type(e).__name__}: {e}", flush=True)
+    print("AUDIT CHECKS PASS" if not failed else f"AUDIT CHECKS FAIL: {failed}", flush=True)
+    sys.exit(1 if failed else 0)

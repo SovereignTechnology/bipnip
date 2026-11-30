@@ -416,6 +416,15 @@ def cln_htlcs():
     return [("chris", h["payment_hash"]) for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
 
 
+def audit_safely(procs, final=False):
+    """One audit. A bug in the driver's own audit is a finding, not the end of the soak: on alpha one
+    took the miner, workload, fault and fiat threads down with it, 8 hours into 7 days (#68)."""
+    try:
+        audit(procs, final)
+    except Exception as e:  # anything: the soak must outlive its own bugs, and say so
+        finding("driver-error", False, where="audit", error=repr(e)[:300])
+
+
 def audit(procs, final=False):
     now = time.time()
     # Processes: one that died outside a fault is a finding, and is started again.
@@ -440,7 +449,8 @@ def audit(procs, final=False):
                 stats["finished"][key] = stats["finished"].get(key, 0) + 1
             elif now > r["deadline"]:
                 r["done"] = True
-                finding("run-stuck", True, agent=r["agent"], run=r["run"], kind=r["kind"],
+                # run_kind, not kind: kind is finding()'s own first argument (#68).
+                finding("run-stuck", True, agent=r["agent"], run=r["run"], run_kind=r["kind"],
                         state=(seen or {}).get("state"), waiting_on=(seen or {}).get("waiting_on"))
     # HTLCs held longer than an hour or twenty blocks, whichever is longer.
     held = set(lnd_htlcs("alice") + lnd_htlcs("bob") + lnd_htlcs("carol") + cln_htlcs())
@@ -499,7 +509,7 @@ def main():
     end = time.time() + MINUTES * 60
     while time.time() < end:
         time.sleep(min(AUDIT, max(1, end - time.time())))
-        audit(procs)
+        audit_safely(procs)
     stop.set()
     # Let what is under way finish: mine on, without faults, for up to SOAK_DRAIN_SECS.
     drain_end = time.time() + DRAIN
@@ -507,8 +517,8 @@ def main():
         with chain_lock:
             mine(1)
         time.sleep(30)
-        audit(procs)
-    audit(procs, final=True)
+        audit_safely(procs)
+    audit_safely(procs, final=True)
     money = [f for f in findings if f["money"]]
     report = {"chain": NET, "seed": SEED, "minutes": MINUTES, "block_secs": BLOCK, "stats": stats,
               "findings": findings, "unfinished": under_way()}
