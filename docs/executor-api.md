@@ -47,13 +47,19 @@ connection, then a stream of status lines. No network listener.
   node signing, as vortex-ng's `--from-lnd`). A `wsh0` round can only be funded from the wallet.
 - `max_fee_sat` caps maker fees plus the taker's mining fee; above it the executor fails the intent rather
   than run the round. Version 1 intents (no `fund_from`, `mixdepth`, `max_fee_sat`) are refused.
-- Status lines: `{"intent_id", "state": "accepted" | "pending_channel" | "broadcast" | "failed",
-  "funding_outpoint"?: "txid:vout", "funding_tx"?: "<hex>", "reason"?: "..."}`. `broadcast` carries the
-  outpoint bipnip reports to the counterparty, and the whole transaction, so a lease buyer that asked for a
-  CoinJoin-funded channel can see the round's equal outputs (ADR 0012).
-- On `failed` or a passed deadline, the executor has cancelled its pending channel (before the commitment
-  step) or abandoned it (after it, without broadcasting); bipnip may retry with `PlainNode` when the
-  terms allow it.
+- Status lines: `{"intent_id", "state": "accepted" | "pending_channel" | "broadcast" | "confirmed" |
+  "conflicted" | "failed", "funding_outpoint"?: "txid:vout", "funding_tx"?: "<hex>", "reason"?: "..."}`.
+  `broadcast` carries the outpoint bipnip reports to the counterparty, and the whole transaction, so a lease
+  buyer that asked for a CoinJoin-funded channel can see the round's equal outputs (ADR 0012).
+- **Before broadcast**, `failed` (or a deadline that passes first) means the funding transaction never went
+  out. The executor has cancelled its pending channel (before the commitment step) or abandoned it (after
+  it). bipnip may retry with `PlainNode` when the terms allow it.
+- **Once a broadcast was attempted**, the deadline no longer ends the intent, and the channel is never
+  abandoned. This includes a broadcast whose outcome is unknown, which the executor reports as `broadcast`.
+  The attempt is live until its funding transaction confirms (`confirmed`) or one of its inputs is spent by
+  another transaction (`conflicted`). Only then can the funding never confirm, and the executor then
+  abandons the node's pending channel. bipnip retries with `PlainNode` only after `conflicted`, never while
+  the first funding may still confirm: a second open would commit the capacity twice.
 
 ## `MixIntent`: rounds with nothing opened
 

@@ -29,8 +29,9 @@ in a Mostro trade over channels nobody can see, mixed again when they leave.
      peer bought from the seller, a bipnip lease, funded in the seller's own CoinJoin round.
 
    Both are private taproot channels, so on chain each funding output looks like every other equal P2TR
-   output of its round. The two channels may come from one round or from two; nothing requires them to share
-   one.
+   output of its round. Each channel is funded in its own funder's round (channel 1 in yours, channel 2 in
+   the seller's), so the two never need to share a round, open at the same time, or close together. Funding
+   both in one shared round is later work: it needs a change to the JMP draft (see Later).
 3. **Trade.** A standard Mostro trade. You are the BTC seller: you pay the Mostro instance's hold invoice over
    channel 1, and the liquidity seller forwards it. When the fiat is confirmed, the instance pays the buyer's
    invoice, which reaches the accepting peer through the seller over channel 2.
@@ -106,8 +107,12 @@ invoice shows the payee's node; what is new is that this node is also a bound li
 - A private lease sends its node binding only to the seller (ADR 0004 already allows this for unannounced
   nodes).
 - The docs advise buying the lease on a different instance from the one the trade runs on.
-- The seller sees both payments and can match their amount against public orders. Using a different node for
-  channel 1 than the seller of channel 2 removes that link.
+- When channel 1 is bought from the seller of channel 2 (as drawn), the seller forwards both payments and can
+  match their amounts against public orders. Buying channel 1 from a different node keeps the seller off the
+  first hop of payment 1 only: pathfinding may still route payment 1 through the seller. So `bipnip cycle
+  pay` also leaves the channel 2 seller out of the route (LND `QueryRoutes` with `ignored_nodes`, then
+  `SendToRouteV2`; Core Lightning `getroute` with `exclude`) and refuses to pay when no route avoids it.
+  Then the seller forwards only the payout.
 
 ## What we measured
 
