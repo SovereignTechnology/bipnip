@@ -7,6 +7,9 @@ bipnip agrees *who* opens *what* to *whom*; an executor makes the funding transa
 | `PlainNode` | the node's own `open_channel` (`bipnip-ln`) | M1 onward, every backend |
 | `VortexNg` | a local request to `vortex-ngd` | when vortex-ng's Lightning milestone (its M4) lands; atomic rings after its M5 |
 
+ADR 0012 (the CoinJoin channel cycle) is what most of these requests are for: mixing, opening inside a
+round, and mixing a channel's close.
+
 vortex-ng is a separate project with its own rules (JoinMarket semantics, Nostr transport only). bipnip
 talks to it across a process boundary and never shares crates with it, so either can release alone. This
 file is the contract both sides build to; vortex-ng adopts it through its own ADR when it starts the work.
@@ -16,30 +19,62 @@ file is the contract both sides build to; vortex-ng adopts it through its own AD
 A unix socket owned by the user running both daemons (mode 0600), newline-delimited JSON, one request per
 connection, then a stream of status lines. No network listener.
 
-## `OpenIntent`: one channel (a lease, or one ring edge)
+## `OpenIntent`: one channel (a lease, a ring edge, or the cycle's own channel)
 
 ```json
 {
   "type": "open_intent",
-  "version": 1,
+  "version": 2,
   "intent_id": "<uuid v4, chosen by bipnip>",
   "peer_node": "<66 hex>",
   "peer_addr": "<host:port or onion:port>",
   "capacity_sat": 2000000,
-  "announce": true,
-  "channel_type": "anchors",
+  "announce": false,
+  "channel_type": "taproot",
+  "fund_from": "wallet",
+  "mixdepth": 4,
+  "max_fee_sat": 6000,
   "deadline_unix": 1762905600
 }
 ```
 
 - vortex-ng runs a coinjoin in which its taker output IS the funding output of this channel
-  (vortex-ng ADR 0004: the taker opens and signs last). Public channels are regular (`wsh0` pit), since
-  LND's taproot channels are private only.
+  (vortex-ng ADR 0004: the taker opens and signs last). The pit follows the channel type: `taproot` →
+  `tr0`, `anchors` → `wsh0`. LND refuses to announce a taproot channel, so `announce: true` needs
+  `anchors`; the executor refuses the other pairing.
+- `capacity_sat` is the round's amount: the funding output is one of the round's equal outputs.
+- `fund_from`: `wallet` (vortex-ng's own wallet, from `mixdepth`) or `node` (the node's wallet coins, the
+  node signing, as vortex-ng's `--from-lnd`). A `wsh0` round can only be funded from the wallet.
+- `max_fee_sat` caps maker fees plus the taker's mining fee; above it the executor fails the intent rather
+  than run the round. Version 1 intents (no `fund_from`, `mixdepth`, `max_fee_sat`) are refused.
 - Status lines: `{"intent_id", "state": "accepted" | "pending_channel" | "broadcast" | "failed",
-  "funding_outpoint"?: "txid:vout", "reason"?: "..."}`. `broadcast` carries the outpoint bipnip reports
-  to the counterparty.
-- On `failed` or a passed deadline, the executor has cancelled its pending channel; bipnip may retry
-  with `PlainNode`.
+  "funding_outpoint"?: "txid:vout", "funding_tx"?: "<hex>", "reason"?: "..."}`. `broadcast` carries the
+  outpoint bipnip reports to the counterparty, and the whole transaction, so a lease buyer that asked for a
+  CoinJoin-funded channel can see the round's equal outputs (ADR 0012).
+- On `failed` or a passed deadline, the executor has cancelled its pending channel (before the commitment
+  step) or abandoned it (after it, without broadcasting); bipnip may retry with `PlainNode` when the
+  terms allow it.
+
+## `MixIntent`: rounds with nothing opened
+
+```json
+{"type": "mix_intent", "version": 1, "intent_id": "<uuid>", "pit": "tr0", "rounds": 3,
+ "from_mixdepth": 0, "gap_secs": [600, 3600], "max_fee_sat": 9000, "deadline_unix": 1762905600}
+```
+
+Phase 1 of the CoinJoin channel cycle (ADR 0012): `rounds` taker rounds one after another, each into the
+next mixdepth, each leaving out the makers (nick and bond) already used in this intent. Status lines as
+for `OpenIntent`, with `"round": n` and the round's txid on each `broadcast`, and `"state": "done"` at the end.
+
+## `Address` and `RemixIntent`: the way out of a channel
+
+- `{"type": "address", "version": 1, "intent_id": "<uuid>", "pit": "tr0"}` answers
+  `{"intent_id", "address": "<bech32m>"}`: a fresh wallet address for a cooperative close's delivery
+  address. The executor records it as a close coin, because a taproot mutual close looks on chain like any
+  key-path spend.
+- `{"type": "remix_intent", "version": 1, "intent_id": "<uuid>", "outpoint": "txid:vout", "rounds": 1,
+  "max_fee_sat": 3000, "deadline_unix": …}` mixes a close's output again (vortex-ng ADR 0008), with
+  status lines as for `MixIntent`.
 
 ## `RingIntent`: a whole ring in one transaction
 
