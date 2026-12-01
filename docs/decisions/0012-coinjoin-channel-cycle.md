@@ -74,7 +74,7 @@ Every choice is a parameter of the run or of the channel:
 | `payout_invoice` | `hint` (a hop hint through the seller) · `blinded` | `hint` (see "What we measured") |
 | `close_to` | a fresh vortex-ng address · the node's wallet | vortex-ng |
 | `remix_rounds` | rounds after the close | 1 |
-| channel 1's peer | the lease seller · any other node | the lease seller |
+| channel 1's peer | the lease seller · any other node (keeps the seller off payment 1's route; see Privacy) | the lease seller |
 
 **Public channels.** LND refuses to announce a taproot channel, so a public channel is an anchors channel
 (P2WSH) funded in a `wsh0` round, whose outputs have exactly the BOLT 3 funding script's shape. Announcing
@@ -107,12 +107,13 @@ invoice shows the payee's node; what is new is that this node is also a bound li
 - A private lease sends its node binding only to the seller (ADR 0004 already allows this for unannounced
   nodes).
 - The docs advise buying the lease on a different instance from the one the trade runs on.
-- When channel 1 is bought from the seller of channel 2 (as drawn), the seller forwards both payments and can
-  match their amounts against public orders. Buying channel 1 from a different node keeps the seller off the
-  first hop of payment 1 only: pathfinding may still route payment 1 through the seller. So `bipnip cycle
-  pay` also leaves the channel 2 seller out of the route (LND `QueryRoutes` with `ignored_nodes`, then
-  `SendToRouteV2`; Core Lightning `getroute` with `exclude`) and refuses to pay when no route avoids it.
-  Then the seller forwards only the payout.
+- When channel 1 is bought from the seller of channel 2 (as drawn, and the default), the seller is payment 1's
+  first hop, so no route leaves it out: it forwards both payments and can match their amounts against public
+  orders. `bipnip cycle pay` says so before it pays. Buying channel 1 from a different node keeps the seller
+  off the first hop of payment 1 only: pathfinding may still route payment 1 through the seller. So when
+  channel 1's peer is another node, `bipnip cycle pay` also leaves the channel 2 seller out of the rest of the
+  route (LND `QueryRoutes` with `ignored_nodes`, then `SendToRouteV2`; Core Lightning `getroute` with
+  `exclude`) and refuses to pay when no route avoids it. Then the seller forwards only the payout.
 
 ## What we measured
 

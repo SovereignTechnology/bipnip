@@ -34,6 +34,7 @@ connection, then a stream of status lines. No network listener.
   "fund_from": "wallet",
   "mixdepth": 4,
   "max_fee_sat": 6000,
+  "conflict_confirmations": 3,
   "deadline_unix": 1762905600
 }
 ```
@@ -46,7 +47,12 @@ connection, then a stream of status lines. No network listener.
 - `fund_from`: `wallet` (vortex-ng's own wallet, from `mixdepth`) or `node` (the node's wallet coins, the
   node signing, as vortex-ng's `--from-lnd`). A `wsh0` round can only be funded from the wallet.
 - `max_fee_sat` caps maker fees plus the taker's mining fee; above it the executor fails the intent rather
-  than run the round. Version 1 intents (no `fund_from`, `mixdepth`, `max_fee_sat`) are refused.
+  than run the round.
+- `conflict_confirmations` (at least 1) is how deep a transaction that conflicts with a broadcast funding
+  transaction must be before the executor gives that funding up (below). bipnip sets it to the agreed
+  `min_confirmations` of the lease or ring the channel belongs to: the depth at which the channel itself would
+  have counted. Version 1 intents (no `fund_from`, `mixdepth`, `max_fee_sat`, `conflict_confirmations`) are
+  refused.
 - Status lines: `{"intent_id", "state": "accepted" | "pending_channel" | "broadcast" | "confirmed" |
   "conflicted" | "failed", "funding_outpoint"?: "txid:vout", "funding_tx"?: "<hex>", "reason"?: "..."}`.
   `broadcast` carries the outpoint bipnip reports to the counterparty, and the whole transaction, so a lease
@@ -56,10 +62,17 @@ connection, then a stream of status lines. No network listener.
   it). bipnip may retry with `PlainNode` when the terms allow it.
 - **Once a broadcast was attempted**, the deadline no longer ends the intent, and the channel is never
   abandoned. This includes a broadcast whose outcome is unknown, which the executor reports as `broadcast`.
-  The attempt is live until its funding transaction confirms (`confirmed`) or one of its inputs is spent by
-  another transaction (`conflicted`). Only then can the funding never confirm, and the executor then
-  abandons the node's pending channel. bipnip retries with `PlainNode` only after `conflicted`, never while
-  the first funding may still confirm: a second open would commit the capacity twice.
+  The attempt is live until its funding transaction confirms (`confirmed`), or until another transaction
+  that spends one of its inputs has `conflict_confirmations` confirmations (`conflicted`).
+  - A conflict in the mempool, or with fewer confirmations, leaves the state at `broadcast`: either
+    transaction may still confirm, and a funding that does ends the intent as `confirmed`.
+  - If a reorg takes the conflicting transaction out of the chain before that depth, its count starts again
+    from its next confirmation.
+  - Only at `conflicted` does the executor abandon the node's pending channel, and only then may bipnip retry
+    with `PlainNode`. Never while the first funding may still confirm: a second open would commit the
+    capacity twice.
+  - A reorg deeper than `conflict_confirmations` is outside this contract, as one deeper than a lease's
+    `min_confirmations` is for the leased channel.
 
 ## `MixIntent`: rounds with nothing opened
 
