@@ -15,7 +15,11 @@
 //!   before the buyer has paid. After that, each side asks its own node: the buyer goes on while
 //!   its payment is still locked, and the seller, once it has opened the channel, keeps waiting
 //!   for the preimage. Otherwise an instance could cost a seller the channel it opened, by telling
-//!   it to give the payment back.
+//!   it to give the payment back. The seller stops waiting only on its own node's word: once the
+//!   buyer's locked HTLC is within [`super::SELLER_CANCEL_MARGIN_BLOCKS`] of its expiry, it gives
+//!   the payment back itself, before the hop in front of it must go on chain for it (#67). The
+//!   buyer, in turn, ends as soon as its own node says the payment came back, whatever messages
+//!   were lost.
 //!
 //! Both runs can be written out and read back ([`SellerRun::to_json`], [`BuyerRun::to_json`],
 //! [`super::store::LeaseStore`]). The caller saves after every message and every tick, and saves
@@ -25,8 +29,9 @@
 //! already opened before opening another.
 //!
 //! Two steps touch the node before the run can be saved, and are safe to repeat after a restart:
-//! a buyer whose payment is already locked does not pay again, and a seller whose hold invoice is
-//! already settled does not settle again. One is not: a seller that stopped after creating the
+//! a buyer whose payment is already locked does not pay again, a seller whose hold invoice is
+//! already settled does not settle again, and a seller that already gave the payment back ends
+//! on its next look. One is not: a seller that stopped after creating the
 //! hold invoice and before saving cannot create it again, so that lease stalls until the
 //! instance times it out. No money is at stake there, since the buyer never saw an invoice.
 //!
@@ -955,8 +960,24 @@ impl SellerRun {
                     &outpoint,
                 )?)])
             }
-            SellerState::Opened if self.bond_owed => {
-                self.claim_bond(&lease, order_id, backend).await
+            SellerState::Opened => {
+                // The buyer's payment is locked here only until its HTLC expires. With no
+                // preimage by then (the funding never confirmed, say), waiting longer is waiting
+                // for nothing, and makes the hop before us go on chain to take it back: we give
+                // it back ourselves first (#67). A run that gave it back and stopped before that
+                // was saved finds it already back, and ends the same way: its node reports no
+                // lock left to wait for. A bond claim under way still ends on its own.
+                if lease.given_back(backend).await? || lease.lock_running_out(backend).await? {
+                    lease.cancel(backend).await?;
+                    if !self.bond_owed {
+                        self.state = SellerState::Canceled;
+                        return Ok(Vec::new());
+                    }
+                }
+                if self.bond_owed {
+                    return self.claim_bond(&lease, order_id, backend).await;
+                }
+                Ok(Vec::new())
             }
             SellerState::Active => self.bill(&lease, order_id, backend, now).await,
             SellerState::Completing => self.collect(&lease, order_id, backend, now).await,
@@ -1159,7 +1180,8 @@ pub enum BuyerState {
     Closed,
     /// The lease ran its length and the seller never billed the completion share in time.
     Unbilled,
-    /// Over before the preimage was released.
+    /// Over with nothing paid: before the preimage was released, or with our payment given back
+    /// before the preimage reached the seller (#67).
     Canceled,
 }
 
@@ -1710,13 +1732,24 @@ impl BuyerRun {
             }
             return Ok(Vec::new());
         }
+        if matches!(self.state, BuyerState::Paid | BuyerState::Released) {
+            // Our payment came back: the seller gave it back at the end of its lock, before our
+            // preimage reached it, or after its channel report never reached us (#67). No
+            // message is left to come. Nothing is paid and nothing is billed, so the lease is
+            // over. While the payment is still locked, we wait.
+            if matches!(
+                self.lease.payment_state(backend).await?,
+                PaymentState::Failed { .. }
+            ) {
+                self.state = BuyerState::Canceled;
+            }
+            return Ok(Vec::new());
+        }
         if self.state != BuyerState::Verifying {
             return Ok(Vec::new());
         }
-        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
-        else {
-            return Ok(Vec::new());
-        };
+        // Our node first: the payment can come back while we still wait for the seller's trade
+        // key, and then there is nobody left to wait for.
         match self.lease.payment_state(backend).await? {
             PaymentState::InFlight => {}
             // The seller gave the payment back, or it timed out: there is nothing to release for.
@@ -1730,6 +1763,10 @@ impl BuyerRun {
                 ));
             }
         }
+        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
+        else {
+            return Ok(Vec::new());
+        };
         match self.lease.verify_channel(backend, &outpoint).await {
             Ok(proof) => {
                 let secret = self.lease.release(&proof)?;

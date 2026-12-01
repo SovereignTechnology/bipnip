@@ -543,6 +543,11 @@ impl LightningBackend for Guard<'_> {
     async fn cancel_hold_invoice(&self, payment_hash: &str) -> Result<(), BackendError> {
         self.inner.cancel_hold_invoice(payment_hash).await
     }
+    // Forwarded, not left to the trait's default: a guard that answered "cannot tell" would
+    // keep a seller waiting past its payment's lock (#67).
+    async fn hold_htlc_expiry(&self, payment_hash: &str) -> Result<Option<u32>, BackendError> {
+        self.inner.hold_htlc_expiry(payment_hash).await
+    }
 
     async fn pay_invoice(
         &self,

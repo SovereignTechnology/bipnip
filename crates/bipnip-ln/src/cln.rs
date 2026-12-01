@@ -261,6 +261,32 @@ impl LightningBackend for ClnBackend {
         }
     }
 
+    async fn hold_htlc_expiry(&self, payment_hash: &str) -> Result<Option<u32>, BackendError> {
+        hash32(payment_hash, "payment hash")?;
+        let answer = self
+            .rpc("listholdinvoices", json!({"payment_hash": payment_hash}))
+            .await?;
+        let Some(invoice) = answer["holdinvoices"]
+            .as_array()
+            .and_then(|all| all.first())
+        else {
+            return Err(BackendError::Rejected(
+                "Core Lightning's hold plugin reported no such invoice".into(),
+            ));
+        };
+        if invoice["state"].as_str() != Some("accepted") {
+            return Ok(None);
+        }
+        Ok(invoice["htlcs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|htlc| htlc["state"].as_str() == Some("accepted"))
+            .filter_map(|htlc| htlc["cltv_expiry"].as_u64())
+            .filter_map(|expiry| u32::try_from(expiry).ok())
+            .min())
+    }
+
     async fn settle_hold_invoice(&self, preimage: &str) -> Result<(), BackendError> {
         hash32(preimage, "preimage")?;
         self.rpc("settleholdinvoice", json!({"preimage": preimage}))

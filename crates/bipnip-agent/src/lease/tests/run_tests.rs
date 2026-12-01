@@ -22,7 +22,9 @@ use crate::lease::run::{
     SellerState, TakeRequest,
 };
 use crate::lease::watch::Ending;
-use crate::lease::{DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError};
+use crate::lease::{
+    DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
+};
 use crate::lease_wire::{self, Incoming, WireError};
 
 mod link_tests;
@@ -413,6 +415,20 @@ impl Stage {
 
     fn channels(&self) -> usize {
         self.world.lock().expect("world").channels.len()
+    }
+
+    /// Both nodes' block height.
+    fn at_height(&self, height: u32) {
+        self.world.lock().expect("world").height = Some(height);
+    }
+
+    /// The buyer's HTLC locked at the seller's node expires at `height`, as that node reports.
+    fn lock_expires_at(&self, run: &BuyerRun, height: u32) {
+        self.world
+            .lock()
+            .expect("world")
+            .lock_expiry
+            .insert(run.contract().payment_hash.clone(), height);
     }
 }
 
@@ -1401,6 +1417,195 @@ async fn no_preimage_is_released_for_a_payment_that_came_back() {
             .expect("tick")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_seller_gives_the_payment_back_before_its_lock_runs_out() {
+    // The funding transaction never confirms, so the buyer never releases the preimage (#67).
+    // Waiting past the payment's expiry would only make the hop before the seller go on chain.
+    let stage = Stage::new();
+    let (mut seller, mut buyer) = stage.opened().await;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    // One block before the margin the seller still waits.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opened);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+
+    // Within it, the seller gives the payment back and the lease is over.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.ended());
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+
+    // The buyer sees its payment back and is over too, with nothing released.
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+}
+
+#[tokio::test]
+async fn a_buyer_whose_preimage_came_too_late_ends_when_its_payment_comes_back() {
+    // The channel confirms in the last blocks of the lock: the buyer releases the preimage, but
+    // the seller has already given the payment back (#67). The buyer's run must still end.
+    let stage = Stage::new();
+    let (mut seller, mut buyer) = stage.opened().await;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+    stage.confirm(&seller);
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    assert_eq!(buyer.state(), BuyerState::Released);
+
+    // The preimage has not reached the seller when its lock runs out.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
+async fn a_seller_that_stopped_after_giving_the_payment_back_ends_on_its_next_look() {
+    // The run gave the payment back and stopped before `Canceled` was saved (#67). Its node now
+    // reports no locked HTLC at all, so the expiry alone would keep the run `Opened` for good.
+    let stage = Stage::new();
+    let (mut seller, buyer) = stage.opened().await;
+    stage.lock_expires_at(&buyer, 400);
+    stage.at_height(100);
+    stage
+        .seller_node
+        .cancel_hold_invoice(&buyer.contract().payment_hash)
+        .await
+        .expect("cancel");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.ended());
+}
+
+#[tokio::test]
+async fn a_buyer_whose_payment_comes_back_before_the_channel_report_ends() {
+    // The seller's channel report never reached the buyer, and the seller later gave the payment
+    // back at the end of its lock (#67). No message is left to come: the buyer's own node ends it.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    let _lost = stage.open(&mut seller).await;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    // While the payment is still locked, the buyer waits.
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Paid);
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
+async fn a_buyer_that_never_learned_the_sellers_key_ends_when_its_payment_comes_back() {
+    // The channel report reached the buyer, but the seller's trade key never did, so there is
+    // nobody to release the preimage to. Once the seller gives the payment back at the end of its
+    // lock (#67), the buyer's own node ends the run all the same.
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let out = stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await;
+    assert!(out.expect("peer key").is_empty());
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    let report = stage.open(&mut seller).await;
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    assert_eq!(buyer.state(), BuyerState::Verifying);
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
+async fn a_seller_whose_node_cannot_tell_the_expiry_keeps_waiting() {
+    // No expiry from the node, no guess: the payment stays locked until the preimage or the
+    // node's own timeout.
+    let stage = Stage::new();
+    let (mut seller, buyer) = stage.opened().await;
+    stage.at_height(1_000_000);
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opened);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
 }
 
 #[tokio::test]

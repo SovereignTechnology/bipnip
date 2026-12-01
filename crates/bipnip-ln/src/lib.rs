@@ -212,6 +212,15 @@ pub trait LightningBackend: Send + Sync {
     /// Cancels a hold invoice, refunding the payer.
     async fn cancel_hold_invoice(&self, payment_hash: &str) -> Result<(), BackendError>;
 
+    /// The block height at which the earliest HTLC locked in for the hold invoice on
+    /// `payment_hash` expires, while the invoice is accepted; `None` when nothing is locked in,
+    /// or for a node that cannot tell. A payee that holds an HTLC to this height makes the hop
+    /// before it go on chain to take it back (bipnip #67).
+    async fn hold_htlc_expiry(&self, payment_hash: &str) -> Result<Option<u32>, BackendError> {
+        let _ = payment_hash;
+        Ok(None)
+    }
+
     /// Starts paying a BOLT 11 invoice and waits up to `wait_secs` for it to finish. A payment to a
     /// hold invoice stays [`PaymentState::InFlight`] until the payee settles or cancels, so callers
     /// follow it with [`LightningBackend::payment_state`]. Returning `InFlight` never cancels the
