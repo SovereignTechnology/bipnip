@@ -1555,6 +1555,42 @@ async fn a_buyer_whose_payment_comes_back_before_the_channel_report_ends() {
 }
 
 #[tokio::test]
+async fn a_buyer_that_never_learned_the_sellers_key_ends_when_its_payment_comes_back() {
+    // The channel report reached the buyer, but the seller's trade key never did, so there is
+    // nobody to release the preimage to. Once the seller gives the payment back at the end of its
+    // lock (#67), the buyer's own node ends the run all the same.
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let out = stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await;
+    assert!(out.expect("peer key").is_empty());
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    let report = stage.open(&mut seller).await;
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    assert_eq!(buyer.state(), BuyerState::Verifying);
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!(seller.state(), SellerState::Canceled);
+
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert!(buyer.ended());
+}
+
+#[tokio::test]
 async fn a_seller_whose_node_cannot_tell_the_expiry_keeps_waiting() {
     // No expiry from the node, no guess: the payment stays locked until the preimage or the
     // node's own timeout.

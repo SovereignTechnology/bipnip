@@ -1748,10 +1748,8 @@ impl BuyerRun {
         if self.state != BuyerState::Verifying {
             return Ok(Vec::new());
         }
-        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
-        else {
-            return Ok(Vec::new());
-        };
+        // Our node first: the payment can come back while we still wait for the seller's trade
+        // key, and then there is nobody left to wait for.
         match self.lease.payment_state(backend).await? {
             PaymentState::InFlight => {}
             // The seller gave the payment back, or it timed out: there is nothing to release for.
@@ -1765,6 +1763,10 @@ impl BuyerRun {
                 ));
             }
         }
+        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
+        else {
+            return Ok(Vec::new());
+        };
         match self.lease.verify_channel(backend, &outpoint).await {
             Ok(proof) => {
                 let secret = self.lease.release(&proof)?;
