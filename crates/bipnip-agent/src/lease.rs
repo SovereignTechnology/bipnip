@@ -47,6 +47,13 @@ pub const DEFAULT_SELLER_CLTV_DELTA: u32 = 144;
 /// its first confirmation, and for the node to settle before it gives a held payment back. A hold
 /// invoice with less room could expire after the channel is open and before the preimage arrives.
 pub const SELLER_SETTLE_MARGIN_BLOCKS: u32 = 36;
+/// How close to the expiry of the buyer's locked HTLC a seller still waiting for the preimage gives
+/// the payment back itself (#67). Waiting longer is waiting for nothing: at the expiry the hop
+/// before the seller must go on chain to take the HTLC back, a force close. Above the nodes' own
+/// go-on-chain deltas (LND's is 10 blocks), and half of [`SELLER_SETTLE_MARGIN_BLOCKS`], so a
+/// preimage that arrives late in the window can still be settled.
+pub const SELLER_CANCEL_MARGIN_BLOCKS: u32 = 18;
+const _: () = assert!(SELLER_CANCEL_MARGIN_BLOCKS < SELLER_SETTLE_MARGIN_BLOCKS);
 
 /// Why a lease step was refused.
 #[derive(Debug)]
@@ -587,9 +594,43 @@ impl SellerLease {
 
     /// Cancels the hold invoice: the buyer's locked payment goes back at once.
     pub async fn cancel(&self, backend: &dyn LightningBackend) -> Result<(), LeaseStepError> {
+        // Once is enough: the run can come here twice (it gave the payment back before its lock
+        // ran out, then a bond claim ends), and a node may refuse to cancel twice.
+        if backend
+            .hold_invoice_state(&self.contract.payment_hash)
+            .await?
+            == HoldState::Canceled
+        {
+            return Ok(());
+        }
         Ok(backend
             .cancel_hold_invoice(&self.contract.payment_hash)
             .await?)
+    }
+
+    /// True once the hold invoice is canceled: the buyer's payment is back. A run of ours that
+    /// gave it back and stopped before that was saved finds it so (#67).
+    pub async fn given_back(&self, backend: &dyn LightningBackend) -> Result<bool, LeaseStepError> {
+        Ok(backend
+            .hold_invoice_state(&self.contract.payment_hash)
+            .await?
+            == HoldState::Canceled)
+    }
+
+    /// True once our node is within [`SELLER_CANCEL_MARGIN_BLOCKS`] of the expiry of the buyer's
+    /// locked HTLC (#67). False while it is further off, and when our node cannot tell the expiry.
+    pub async fn lock_running_out(
+        &self,
+        backend: &dyn LightningBackend,
+    ) -> Result<bool, LeaseStepError> {
+        let Some(expiry) = backend
+            .hold_htlc_expiry(&self.contract.payment_hash)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let height = backend.node_info().await?.block_height;
+        Ok(height.saturating_add(SELLER_CANCEL_MARGIN_BLOCKS) >= expiry)
     }
 }
 
