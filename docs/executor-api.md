@@ -82,8 +82,25 @@ connection, then a stream of status lines. No network listener.
 ```
 
 Phase 1 of the CoinJoin channel cycle (ADR 0012): `rounds` taker rounds one after another, each into the
-next mixdepth, each leaving out the makers (nick and bond) already used in this intent. Status lines as
-for `OpenIntent`, with `"round": n` and the round's txid on each `broadcast`, and `"state": "done"` at the end.
+next mixdepth, each leaving out the makers (nick and bond) already used in this intent. The status lines are
+`OpenIntent`'s, with `"round": n` added, the round's txid on each `broadcast`, and `"state": "done"` at the end.
+Each round follows these rules:
+
+- **Depth.** A round is `confirmed` when its transaction has five confirmations, the depth makers ask of the
+  coin the next round commits to. It is `conflicted` when a transaction spending one of its inputs has five
+  confirmations. Until then it stays `broadcast`, and a reorg restarts the count, as for `OpenIntent`. The
+  depth is fixed: a `MixIntent` carries no `conflict_confirmations`.
+- **A round that ends `failed` or `conflicted` ends the intent.** No later round runs, since each round spends
+  the coin the one before it makes. The rounds before it stay done. The coins stay in the mixdepth the last
+  confirmed round paid them to, or in `from_mixdepth` if no round confirmed.
+- **No retry inside an intent.** bipnip may send a new `MixIntent` from that mixdepth. The makers of every
+  round that reached its broadcast, a conflicted round's included, stay out of later rounds for a week
+  (vortex-ng's avoid ledger). The makers of a round that failed before its broadcast are not recorded and may
+  be chosen again.
+- **The deadline** stops rounds that have not started. A round already broadcast is followed to `confirmed`
+  or `conflicted`. If rounds then remain, the intent ends `failed` with the reason `deadline`.
+
+`RemixIntent` (below) follows the same rules, its `outpoint` standing for `from_mixdepth`.
 
 ## `Address` and `RemixIntent`: the way out of a channel
 
