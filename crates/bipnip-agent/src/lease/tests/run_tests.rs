@@ -2157,6 +2157,48 @@ async fn a_claim_set_aside_on_a_refusal_is_still_watched_and_its_payment_ends_th
 }
 
 #[tokio::test]
+async fn a_preimage_after_the_bond_was_taken_is_not_settled_and_the_bond_ends_the_lease() {
+    // Once the instance gave us the buyer's bond, settling a late preimage would take the fee as
+    // well, once one of our claims is paid (#75): the preimage is declined, the claims stay
+    // watched, and the bond ends the lease.
+    let (stage, house) = bonded_stage();
+    let (mut seller, mut buyer) = stage.opened().await;
+    let contract = seller.contract().expect("contract").clone();
+    let (first, _refusal) = owed_a_bond(&stage, &mut seller).await;
+    stage.confirm(&seller);
+    let released = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Released);
+    let late = stage.peer_to_seller(&mut seller, &released[0]).await;
+    assert!(matches!(late, Err(RunError::BondTaken)), "{late:?}");
+    assert_eq!(seller.state(), SellerState::Opened);
+    let held = |stage: &Stage| {
+        stage
+            .world
+            .lock()
+            .expect("world")
+            .invoices
+            .get(&contract.payment_hash)
+            .copied()
+    };
+    assert_eq!(held(&stage), Some(HoldState::Accepted), "not settled");
+
+    // The instance pays the claim: the lease ends with the bond, and the payment goes back.
+    house.pay_invoice(&first, 0, 0).await.expect("the payout");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(
+        (seller.state(), seller.bond_status()),
+        (SellerState::Canceled, "paid")
+    );
+    assert_eq!(held(&stage), Some(HoldState::Canceled));
+}
+
+#[tokio::test]
 async fn a_seller_claims_no_more_than_it_can_watch_until_a_claim_set_aside_expires() {
     let (stage, _house) = bonded_stage();
     let (mut seller, _buyer) = stage.opened().await;

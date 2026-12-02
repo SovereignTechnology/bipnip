@@ -170,6 +170,9 @@ pub enum RunError {
     Refused(Option<CantDoReason>),
     /// Our node could not pay the upfront invoice; the reason is the node's.
     PaymentFailed(String),
+    /// A preimage that came after the instance gave us the buyer's bond: the bond is the lease's
+    /// outcome, so the upfront payment is not settled as well.
+    BondTaken,
 }
 
 impl std::fmt::Display for RunError {
@@ -183,6 +186,10 @@ impl std::fmt::Display for RunError {
             RunError::Refused(Some(reason)) => write!(f, "the instance refused: {reason:?}"),
             RunError::Refused(None) => write!(f, "the instance refused"),
             RunError::PaymentFailed(reason) => write!(f, "the upfront payment failed: {reason}"),
+            RunError::BondTaken => write!(
+                f,
+                "the instance gave us the buyer's bond: the lease ends with the bond, not the fee"
+            ),
         }
     }
 }
@@ -942,6 +949,13 @@ impl SellerRun {
             ) => {
                 learn_peer(&mut self.buyer_trade, trade_key)?;
                 Ok(Vec::new())
+            }
+            (Incoming::Preimage { .. }, SellerState::Opened) if self.bond_owed => {
+                // The instance gave us the buyer's bond: that is this lease's outcome. Settling the
+                // upfront payment too would take the fee as well, once the instance pays one of our
+                // claims, now or later (#75). The run stays here, its claims watched, until one is
+                // paid; the payment goes back then, or before its lock runs out.
+                Err(RunError::BondTaken)
             }
             (Incoming::Preimage { preimage, .. }, SellerState::Opened) => {
                 let lease = self
