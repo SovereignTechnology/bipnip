@@ -57,6 +57,25 @@ impl Relayer {
         )
     }
 
+    /// Everything waiting for the instance goes unread, as for an instance that was down when it
+    /// came: `bipnipd` reads from the present on after a restart, and refuses a request older
+    /// than ten seconds (#72). Returns how many messages were missed.
+    async fn miss(&mut self) -> usize {
+        let filter = Filter::new()
+            .kind(Kind::PrivateDirectMessage)
+            .pubkey(self.keys.public_key());
+        let events = self
+            .client
+            .fetch_events(filter)
+            .timeout(std::time::Duration::from_secs(5))
+            .await
+            .expect("fetch");
+        events
+            .iter()
+            .filter(|event| self.done.insert(event.id))
+            .count()
+    }
+
     async fn step(&mut self) {
         let filter = Filter::new()
             .kind(Kind::PrivateDirectMessage)
@@ -378,6 +397,163 @@ async fn an_answer_that_is_owed_is_sent_at_the_next_step() {
     }
     assert_eq!(seller.state(), SellerState::Open);
     assert_eq!(seller.order_id(), Some(wired.stage.order_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_report_the_instance_missed_while_down_goes_out_again_and_the_lease_goes_on() {
+    // Soak run 3 (#72): the channel report reached a relay forty seconds after the instance was
+    // killed. The instance never read it, the buyer never heard of the channel, and the seller
+    // waited for a preimage that could not come.
+    let mut wired = Wired::new("missed").await;
+    let start = super::super::NOW;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+        .await
+        .expect("launch");
+    for _ in 0..20 {
+        wired.instance.step().await;
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            start,
+        )
+        .await
+        .expect("step");
+        if seller.state() == SellerState::Open {
+            break;
+        }
+    }
+    assert_eq!(seller.state(), SellerState::Open);
+    let (mut buyer, take) = BuyerRun::take(
+        &wired.stage.buyer_node,
+        wired.stage.instance_key(),
+        wired.stage.take_request(),
+        BUYER,
+        start,
+    )
+    .await
+    .expect("take");
+    let mut buyer_link = wired.buyer_link().await;
+    launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
+        .await
+        .expect("launch");
+
+    // Up to the channel report, which reaches a relay while the instance is down.
+    for round in 0..60 {
+        wired.instance.step().await;
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            start,
+        )
+        .await
+        .expect("step");
+        if seller.state() == SellerState::Opened {
+            break;
+        }
+        wired.instance.step().await;
+        step_buyer(
+            &mut buyer,
+            &mut buyer_link,
+            &wired.stage.buyer_node,
+            &wired.buyer_store,
+            start,
+        )
+        .await
+        .expect("step");
+        assert!(round < 59, "the channel was not opened: {seller:?}");
+    }
+    assert_eq!(wired.instance.miss().await, 1, "the channel report, unread");
+    wired.confirm_channels();
+
+    // Until the wait is over nothing goes out again, and the buyer never hears of the channel.
+    for _ in 0..3 {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            start + 599,
+        )
+        .await
+        .expect("step");
+        assert_eq!(report.sent, 0);
+        wired.instance.step().await;
+        step_buyer(
+            &mut buyer,
+            &mut buyer_link,
+            &wired.stage.buyer_node,
+            &wired.buyer_store,
+            start + 599,
+        )
+        .await
+        .expect("step");
+    }
+    assert_eq!(
+        (seller.state(), buyer.state()),
+        (SellerState::Opened, BuyerState::Paid)
+    );
+
+    // Then the report goes out again, and the lease goes on.
+    let later = start + 600;
+    let report = step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        later,
+    )
+    .await
+    .expect("step");
+    assert_eq!((report.sent, report.problems.len()), (1, 0), "{report:?}");
+    for round in 0..60 {
+        wired.instance.step().await;
+        step_buyer(
+            &mut buyer,
+            &mut buyer_link,
+            &wired.stage.buyer_node,
+            &wired.buyer_store,
+            later,
+        )
+        .await
+        .expect("step");
+        wired.instance.step().await;
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            later,
+        )
+        .await
+        .expect("step");
+        if seller.state() == SellerState::Active && buyer.state() == BuyerState::Active {
+            break;
+        }
+        assert!(round < 59, "the lease did not go on: {seller:?} {buyer:?}");
+    }
+    assert_eq!(wired.stage.hold_state(&buyer).await, HoldState::Settled);
+    assert_eq!(
+        wired.instance.saw,
+        vec![
+            Action::LeaseOffer,
+            Action::TakeLease,
+            Action::LeaseInvoice,
+            Action::LeaseChannelOpened,
+            Action::LeaseActive,
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

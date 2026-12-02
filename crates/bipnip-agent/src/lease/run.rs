@@ -83,6 +83,33 @@ use crate::ring::bond::{self, BondClaim, BondPayment};
 const CLAIM_INVOICE_EXPIRY_SECS: u32 = 3_600;
 /// How many looks at the node a seller waits before claiming again after a refused claim.
 const CLAIM_RETRY_TICKS: u32 = 12;
+/// Most claims set aside on a refusal and still watched; each expires within
+/// [`CLAIM_INVOICE_EXPIRY_SECS`].
+const MAX_SET_ASIDE_CLAIMS: usize = 8;
+
+/// How long a seller waits before it sends what its state owes the instance again, while the
+/// lease has not moved on: the first wait, doubled after each repeat up to
+/// [`SEND_AGAIN_MAX_SECS`]. A relay that took a message does not mean the instance read it: an
+/// instance that was down when it came never does (#72).
+const SEND_AGAIN_FIRST_SECS: u64 = 600;
+/// The longest wait between repeats: a day, for a lease that stays active for weeks.
+const SEND_AGAIN_MAX_SECS: u64 = 86_400;
+
+/// The wait before the next repeat, after `again` repeats in the same state.
+fn send_again_wait(again: u32) -> u64 {
+    // 600 s doubled eight times is past a day: the shift stays far inside 64 bits.
+    (SEND_AGAIN_FIRST_SECS << again.min(8)).min(SEND_AGAIN_MAX_SECS)
+}
+
+/// When the message the seller's state owes the instance last went out, and how many times it
+/// went out again in that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentAt {
+    state: SellerState,
+    at: u64,
+    again: u32,
+}
 
 /// How long the buyer's node may take over the completion payment before the run looks again.
 const COMPLETION_PAY_WAIT_SECS: u32 = 30;
@@ -143,6 +170,9 @@ pub enum RunError {
     Refused(Option<CantDoReason>),
     /// Our node could not pay the upfront invoice; the reason is the node's.
     PaymentFailed(String),
+    /// A preimage that came after the instance gave us the buyer's bond: the bond is the lease's
+    /// outcome, so the upfront payment is not settled as well.
+    BondTaken,
 }
 
 impl std::fmt::Display for RunError {
@@ -156,6 +186,10 @@ impl std::fmt::Display for RunError {
             RunError::Refused(Some(reason)) => write!(f, "the instance refused: {reason:?}"),
             RunError::Refused(None) => write!(f, "the instance refused"),
             RunError::PaymentFailed(reason) => write!(f, "the upfront payment failed: {reason}"),
+            RunError::BondTaken => write!(
+                f,
+                "the instance gave us the buyer's bond: the lease ends with the bond, not the fee"
+            ),
         }
     }
 }
@@ -308,6 +342,9 @@ pub struct SellerRun {
     bond_owed: bool,
     /// Our invoice for that bond.
     bond_claim: Option<BondClaim>,
+    /// Earlier claims set aside on a refusal, still payable until they expire: a refusal does not
+    /// say which message it answers, so the instance may have taken and paid one of them (#75).
+    set_aside_claims: Vec<BondClaim>,
     /// Looks at the node still to wait before claiming again.
     claim_wait_ticks: u32,
     /// What our node has shown of the leased channel since the lease went active.
@@ -320,6 +357,8 @@ pub struct SellerRun {
     outcome_sent: bool,
     /// True when the answer the current state implies has not reached a relay.
     unsent: bool,
+    /// When what the current state owes the instance last reached a relay.
+    sent_at: Option<SentAt>,
 }
 
 /// A seller's run as stored. Nothing in it is secret.
@@ -348,6 +387,8 @@ struct SellerRecord {
     #[serde(default)]
     bond_claim: Option<BondClaim>,
     #[serde(default)]
+    set_aside_claims: Vec<BondClaim>,
+    #[serde(default)]
     claim_wait_ticks: u32,
     #[serde(default)]
     watch: Watch,
@@ -358,6 +399,8 @@ struct SellerRecord {
     #[serde(default)]
     outcome_sent: bool,
     unsent: bool,
+    #[serde(default)]
+    sent_at: Option<SentAt>,
 }
 
 /// The version of the stored records.
@@ -409,12 +452,14 @@ impl SellerRun {
             completion_invoice: None,
             bond_owed: false,
             bond_claim: None,
+            set_aside_claims: Vec::new(),
             claim_wait_ticks: 0,
             watch: Watch::default(),
             ended_at: None,
             completion_issued: 0,
             outcome_sent: false,
             unsent: false,
+            sent_at: None,
         };
         (run, Outgoing::ToInstance(message))
     }
@@ -451,12 +496,14 @@ impl SellerRun {
             completion_invoice: self.completion_invoice.clone(),
             bond_owed: self.bond_owed,
             bond_claim: self.bond_claim.clone(),
+            set_aside_claims: self.set_aside_claims.clone(),
             claim_wait_ticks: self.claim_wait_ticks,
             watch: self.watch,
             ended_at: self.ended_at,
             completion_issued: self.completion_issued,
             outcome_sent: self.outcome_sent,
             unsent: self.unsent,
+            sent_at: self.sent_at,
         })
     }
 
@@ -534,12 +581,14 @@ impl SellerRun {
             completion_invoice: record.completion_invoice,
             bond_owed: record.bond_owed,
             bond_claim: record.bond_claim,
+            set_aside_claims: record.set_aside_claims,
             claim_wait_ticks: record.claim_wait_ticks,
             watch: record.watch,
             ended_at: record.ended_at,
             completion_issued,
             outcome_sent: record.outcome_sent,
             unsent: record.unsent,
+            sent_at: record.sent_at,
         })
     }
 
@@ -630,6 +679,53 @@ impl SellerRun {
     /// Records whether the current state's answer still has to be sent. Stored with the run.
     pub fn set_unsent(&mut self, unsent: bool) {
         self.unsent = unsent;
+    }
+
+    /// Records that what the current state owes the instance reached a relay at `now` (unix
+    /// seconds): for the first time in this state, or again. Stored with the run.
+    pub fn note_sent(&mut self, now: u64) {
+        let again = match self.sent_at {
+            Some(sent) if sent.state == self.state => sent.again.saturating_add(1),
+            _ => 0,
+        };
+        self.sent_at = Some(SentAt {
+            state: self.state,
+            at: now,
+            again,
+        });
+    }
+
+    /// True when what the current state owes the instance should go out again at `now` (unix
+    /// seconds). That is the upfront invoice, the channel report, the active notice or the
+    /// completion invoice: the instance must act on each before the lease can go on, and one that
+    /// reached a relay while the instance was down is never read (#72). The wait since it last
+    /// went out grows with each repeat ([`SEND_AGAIN_FIRST_SECS`], doubling up to a day). The
+    /// instance refuses a message it already acted on, and a refusal leaves these states as they
+    /// are. Never while offering (a refusal there ends the run), while the buyer's bond is owed
+    /// or claimed (a refusal drops an unpaid claim), or once the instance canceled the lease.
+    pub fn send_again_due(&self, now: u64) -> bool {
+        let waits_on_instance = matches!(
+            self.state,
+            SellerState::Invoiced
+                | SellerState::Opened
+                | SellerState::Active
+                | SellerState::Completing
+        );
+        if !waits_on_instance
+            || self.bond_owed
+            || self.bond_claim.is_some()
+            || self.canceled_by_instance
+        {
+            return false;
+        }
+        match self.sent_at {
+            Some(sent) if sent.state == self.state => {
+                now >= sent.at.saturating_add(send_again_wait(sent.again))
+            }
+            // Nothing on record for this state: a run stored before this was kept. Once now,
+            // and on the record from then on.
+            _ => true,
+        }
     }
 
     /// True when nothing more will happen in this run: it was canceled, the lease ran its
@@ -729,7 +825,8 @@ impl SellerRun {
     /// The message the current state implies, made again: the offer while it is unanswered, the
     /// hold invoice once a take was accepted, the channel report once the channel is opening,
     /// the active notice once settled, and the completion invoice once the lease has run. Empty for states that say nothing. The instance
-    /// refuses a message it already acted on, so sending one twice changes nothing.
+    /// refuses a message it already acted on, so sending one twice changes nothing: it is sent
+    /// again when no relay took it, and while [`Self::send_again_due`].
     pub fn pending(&self) -> Result<Vec<Outgoing>, RunError> {
         let message = match (self.state, self.order_id, self.contract()) {
             (SellerState::Offering, _, _) => {
@@ -795,10 +892,12 @@ impl SellerRun {
                 if self.state == SellerState::Offering {
                     self.state = SellerState::Canceled;
                 }
-                // A bond claim the instance refused (it may not have settled the bond yet) is
-                // dropped; a new one goes out after a while.
-                if self.bond_claim.as_ref().is_some_and(|claim| !claim.paid) {
-                    self.bond_claim = None;
+                // A bond claim the instance refused (it may not have settled the bond yet) is set
+                // aside, and a new one goes out after a while. The refusal may answer another
+                // message, a step sent again say, and the instance may still pay this claim: its
+                // invoice stays watched until it is paid or expires (#75).
+                if let Some(claim) = self.bond_claim.take_if(|claim| !claim.paid) {
+                    self.set_aside_claims.push(claim);
                     self.claim_wait_ticks = CLAIM_RETRY_TICKS;
                 }
                 return Err(RunError::Refused(reason.clone()));
@@ -850,6 +949,13 @@ impl SellerRun {
             ) => {
                 learn_peer(&mut self.buyer_trade, trade_key)?;
                 Ok(Vec::new())
+            }
+            (Incoming::Preimage { .. }, SellerState::Opened) if self.bond_owed => {
+                // The instance gave us the buyer's bond: that is this lease's outcome. Settling the
+                // upfront payment too would take the fee as well, once the instance pays one of our
+                // claims, now or later (#75). The run stays here, its claims watched, until one is
+                // paid; the payment goes back then, or before its lock runs out.
+                Err(RunError::BondTaken)
             }
             (Incoming::Preimage { preimage, .. }, SellerState::Opened) => {
                 let lease = self
@@ -995,6 +1101,31 @@ impl SellerRun {
         order_id: Uuid,
         backend: &dyn LightningBackend,
     ) -> Result<Vec<Outgoing>, RunError> {
+        // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
+        // it were the current one. One that expired can no longer be paid and is forgotten.
+        let mut index = 0;
+        while let Some(claim) = self.set_aside_claims.get(index).cloned() {
+            let seen = backend
+                .invoice_state(&claim.invoice)
+                .await
+                .map_err(LeaseStepError::from)?;
+            match seen {
+                InvoiceStatus::Paid => {
+                    lease.cancel(backend).await?;
+                    self.bond_claim = Some(BondClaim {
+                        paid: true,
+                        ..claim
+                    });
+                    self.set_aside_claims.clear();
+                    self.state = SellerState::Canceled;
+                    return Ok(Vec::new());
+                }
+                InvoiceStatus::Expired => {
+                    self.set_aside_claims.remove(index);
+                }
+                InvoiceStatus::Unpaid => index += 1,
+            }
+        }
         if let Some(claim) = self.bond_claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer.
             let seen = backend
@@ -1017,6 +1148,11 @@ impl SellerRun {
         }
         if self.claim_wait_ticks > 0 {
             self.claim_wait_ticks -= 1;
+            return Ok(Vec::new());
+        }
+        // With as many claims set aside as we watch, the next waits until one of them expires:
+        // every invoice that may still be paid stays watched.
+        if self.set_aside_claims.len() >= MAX_SET_ASIDE_CLAIMS {
             return Ok(Vec::new());
         }
         let amount_msat = payout_sat(self.offer.bond_sat).saturating_mul(1_000);

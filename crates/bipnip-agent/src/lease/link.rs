@@ -349,11 +349,15 @@ pub async fn step_seller(
     now: u64,
 ) -> Result<StepReport, StoreError> {
     let mut report = StepReport::default();
-    if run.unsent() {
+    // What the state owes goes out again when no relay took it, and also when a relay did but
+    // the lease has not moved on for a while: the instance may have been down when it came, and
+    // then never reads it (#72).
+    if run.unsent() || run.send_again_due(now) {
         match run.pending() {
             Ok(owed) => {
                 if send_all(link, &owed, &mut report).await {
                     run.set_unsent(false);
+                    run.note_sent(now);
                     store.save_seller(run)?;
                 }
             }
@@ -377,6 +381,9 @@ pub async fn step_seller(
                         if !send_all(link, &outgoing, &mut report).await {
                             run.set_unsent(true);
                             store.save_seller(run)?;
+                        } else if !outgoing.is_empty() {
+                            run.note_sent(now);
+                            store.save_seller(run)?;
                         }
                     }
                     Err(e) => {
@@ -396,6 +403,9 @@ pub async fn step_seller(
             store.save_seller(run)?;
             if !send_all(link, &outgoing, &mut report).await {
                 run.set_unsent(true);
+                store.save_seller(run)?;
+            } else if !outgoing.is_empty() {
+                run.note_sent(now);
                 store.save_seller(run)?;
             }
         }
