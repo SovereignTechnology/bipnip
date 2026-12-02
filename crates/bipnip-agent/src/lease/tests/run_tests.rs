@@ -2092,6 +2092,105 @@ async fn a_seller_owed_the_buyers_bond_claims_it_and_then_gives_the_upfront_paym
     assert_eq!(again.bond_status(), "paid");
 }
 
+/// A seller owed the buyer's bond, its first look at the node done: the claim it sent, and the
+/// refusal the instance sends for a claim it does not take.
+async fn owed_a_bond(stage: &Stage, seller: &mut SellerRun) -> (String, Message) {
+    let contract = seller.contract().expect("contract").clone();
+    let owed = Message::new_order(
+        Some(stage.order_id),
+        None,
+        None,
+        Action::LeaseBondClaim,
+        None,
+    );
+    stage
+        .to_seller(seller, &stage.canceled())
+        .await
+        .expect("canceled");
+    stage.to_seller(seller, &owed).await.expect("owed");
+    let first = claimed(
+        seller.tick(&stage.seller_node, NOW).await.expect("tick"),
+        &contract.id(),
+    );
+    let refusal = Message::cant_do(
+        Some(stage.order_id),
+        None,
+        Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+    );
+    (first, refusal)
+}
+
+#[tokio::test]
+async fn a_claim_set_aside_on_a_refusal_is_still_watched_and_its_payment_ends_the_lease() {
+    // A refusal does not say which message it answers. One that answers a step sent again can
+    // reach the seller after its claim went out, and the instance pays that claim all the same
+    // (#75): dropping it would leave the seller paid and still claiming.
+    let (stage, house) = bonded_stage();
+    let (mut seller, _buyer) = stage.opened().await;
+    let contract = seller.contract().expect("contract").clone();
+    let (first, refusal) = owed_a_bond(&stage, &mut seller).await;
+    let refused = stage.to_seller(&mut seller, &refusal).await;
+    assert!(matches!(refused, Err(RunError::Refused(_))), "{refused:?}");
+    assert_eq!(seller.bond_status(), "owed");
+
+    // Set aside and still watched, also across a restart; the instance pays it.
+    let mut seller = SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+    house.pay_invoice(&first, 0, 0).await.expect("the payout");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.bond_status(), "paid");
+    assert_eq!(seller.state(), SellerState::Canceled);
+    // Paid the bond: the buyer's upfront payment goes back.
+    let held = stage
+        .world
+        .lock()
+        .expect("world")
+        .invoices
+        .get(&contract.payment_hash)
+        .copied();
+    assert_eq!(held, Some(HoldState::Canceled));
+}
+
+#[tokio::test]
+async fn a_seller_claims_no_more_than_it_can_watch_until_a_claim_set_aside_expires() {
+    let (stage, _house) = bonded_stage();
+    let (mut seller, _buyer) = stage.opened().await;
+    let contract = seller.contract().expect("contract").clone();
+    let node = &stage.seller_node;
+    let (_first, refusal) = owed_a_bond(&stage, &mut seller).await;
+    // Eight claims refused one after another: each is set aside, and a new one goes out.
+    for _ in 0..7 {
+        let _ = stage.to_seller(&mut seller, &refusal).await;
+        let out = next_claim(&mut seller, node).await.expect("claimed again");
+        claimed(out, &contract.id());
+    }
+    let _ = stage.to_seller(&mut seller, &refusal).await;
+    // Eight set aside, each still payable: no ninth claim, however long the seller waits.
+    assert!(next_claim(&mut seller, node).await.is_none());
+    // Once they expire, they are forgotten and the seller claims again.
+    stage.set_clock(NOW + 3_601);
+    let out = next_claim(&mut seller, node)
+        .await
+        .expect("claimed once they expired");
+    claimed(out, &contract.id());
+}
+
+/// The seller's next bond claim within a hundred looks at its node, if it makes one.
+async fn next_claim(seller: &mut SellerRun, node: &Node) -> Option<Vec<Outgoing>> {
+    for _ in 0..100 {
+        let out = seller.tick(node, NOW).await.expect("tick");
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
 #[tokio::test]
 async fn a_seller_takes_no_word_that_it_is_owed_a_bond_it_never_asked_for() {
     let owed = |stage: &Stage| {
