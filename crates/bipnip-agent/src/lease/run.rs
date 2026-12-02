@@ -95,6 +95,13 @@ const SEND_AGAIN_FIRST_SECS: u64 = 600;
 /// The longest wait between repeats: a day, for a lease that stays active for weeks.
 const SEND_AGAIN_MAX_SECS: u64 = 86_400;
 
+/// How long a seller waits before it tries again an open the buyer's node refused (one with a
+/// channel already pending refuses every other, say): doubled after each refusal, up to
+/// [`OPEN_RETRY_MAX_SECS`] (#73).
+const OPEN_RETRY_FIRST_SECS: u64 = 30;
+/// The longest wait between tries of a refused open.
+const OPEN_RETRY_MAX_SECS: u64 = 600;
+
 /// The wait before the next repeat, after `again` repeats in the same state.
 fn send_again_wait(again: u32) -> u64 {
     // 600 s doubled eight times is past a day: the shift stays far inside 64 bits.
@@ -359,6 +366,9 @@ pub struct SellerRun {
     unsent: bool,
     /// When what the current state owes the instance last reached a relay.
     sent_at: Option<SentAt>,
+    /// After a refused open: when to try again, unix seconds, and how many were refused. Not
+    /// stored: a run taken up again tries at once.
+    open_wait: Option<(u64, u32)>,
 }
 
 /// A seller's run as stored. Nothing in it is secret.
@@ -460,6 +470,7 @@ impl SellerRun {
             outcome_sent: false,
             unsent: false,
             sent_at: None,
+            open_wait: None,
         };
         (run, Outgoing::ToInstance(message))
     }
@@ -589,6 +600,7 @@ impl SellerRun {
             outcome_sent: record.outcome_sent,
             unsent: record.unsent,
             sent_at: record.sent_at,
+            open_wait: None,
         })
     }
 
@@ -1050,14 +1062,27 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             SellerState::Opening => {
+                // A refused open is tried again after a growing wait, not at every look (#73).
+                if self.open_wait.is_some_and(|(until, _)| now < until) {
+                    return Ok(Vec::new());
+                }
                 let outpoint = match self.already_opened(&lease, backend).await? {
                     Some(outpoint) => outpoint,
-                    None => {
-                        lease
-                            .open(backend, self.buyer_addr.clone(), self.config.feerate_sat_vb)
-                            .await?
-                    }
+                    None => match lease
+                        .open(backend, self.buyer_addr.clone(), self.config.feerate_sat_vb)
+                        .await
+                    {
+                        Ok(outpoint) => outpoint,
+                        Err(e) => {
+                            let refused = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
+                            let wait = (OPEN_RETRY_FIRST_SECS << (refused - 1).min(5))
+                                .min(OPEN_RETRY_MAX_SECS);
+                            self.open_wait = Some((now.saturating_add(wait), refused));
+                            return Err(e.into());
+                        }
+                    },
                 };
+                self.open_wait = None;
                 self.state = SellerState::Opened;
                 self.outpoint = Some(outpoint.clone());
                 Ok(vec![Outgoing::ToInstance(lease_wire::channel_opened(

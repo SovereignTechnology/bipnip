@@ -672,6 +672,40 @@ async fn each_state_can_make_its_message_again() {
     assert_eq!(wire(&stored.pending().expect("pending")), wire(&active));
 }
 
+#[tokio::test]
+async fn a_refused_open_is_tried_again_after_a_growing_wait() {
+    // Soak run 3 (#73): a buyer's node with a channel already pending refused the seller's open
+    // about every 2 s, 1,300 times. Each refusal now waits longer before the next try.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opening);
+    stage.world.lock().expect("world").refuse_opens = 3;
+    let left = |stage: &Stage| stage.world.lock().expect("world").refuse_opens;
+
+    // Refused at NOW: nothing is tried for 30 s, then 60, then 120.
+    assert!(seller.tick(node, NOW).await.is_err());
+    for (at, waited) in [(NOW + 29, 2), (NOW + 30 + 59, 1), (NOW + 90 + 119, 0)] {
+        let before = left(&stage);
+        assert!(
+            seller.tick(node, at).await.expect("waiting").is_empty(),
+            "a try at {at}"
+        );
+        assert_eq!(left(&stage), before, "no open tried while waiting");
+        assert_eq!(left(&stage), waited);
+        if waited > 0 {
+            assert!(seller.tick(node, at + 1).await.is_err(), "refused again");
+        }
+    }
+    assert_eq!(seller.state(), SellerState::Opening);
+
+    // The next try goes through.
+    let report = seller.tick(node, NOW + 210).await.expect("tick");
+    assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
+}
+
 /// The first moment at or after `from` when the run sends again, looked for up to two days on.
 fn next_send(seller: &SellerRun, from: u64) -> Option<u64> {
     (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at))
