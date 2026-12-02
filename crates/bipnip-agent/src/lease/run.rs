@@ -84,6 +84,30 @@ const CLAIM_INVOICE_EXPIRY_SECS: u32 = 3_600;
 /// How many looks at the node a seller waits before claiming again after a refused claim.
 const CLAIM_RETRY_TICKS: u32 = 12;
 
+/// How long a seller waits before it sends what its state owes the instance again, while the
+/// lease has not moved on: the first wait, doubled after each repeat up to
+/// [`SEND_AGAIN_MAX_SECS`]. A relay that took a message does not mean the instance read it: an
+/// instance that was down when it came never does (#72).
+const SEND_AGAIN_FIRST_SECS: u64 = 600;
+/// The longest wait between repeats: a day, for a lease that stays active for weeks.
+const SEND_AGAIN_MAX_SECS: u64 = 86_400;
+
+/// The wait before the next repeat, after `again` repeats in the same state.
+fn send_again_wait(again: u32) -> u64 {
+    // 600 s doubled eight times is past a day: the shift stays far inside 64 bits.
+    (SEND_AGAIN_FIRST_SECS << again.min(8)).min(SEND_AGAIN_MAX_SECS)
+}
+
+/// When the message the seller's state owes the instance last went out, and how many times it
+/// went out again in that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentAt {
+    state: SellerState,
+    at: u64,
+    again: u32,
+}
+
 /// How long the buyer's node may take over the completion payment before the run looks again.
 const COMPLETION_PAY_WAIT_SECS: u32 = 30;
 /// Most completion invoices a seller sends for one lease; each stays payable a day.
@@ -320,6 +344,8 @@ pub struct SellerRun {
     outcome_sent: bool,
     /// True when the answer the current state implies has not reached a relay.
     unsent: bool,
+    /// When what the current state owes the instance last reached a relay.
+    sent_at: Option<SentAt>,
 }
 
 /// A seller's run as stored. Nothing in it is secret.
@@ -358,6 +384,8 @@ struct SellerRecord {
     #[serde(default)]
     outcome_sent: bool,
     unsent: bool,
+    #[serde(default)]
+    sent_at: Option<SentAt>,
 }
 
 /// The version of the stored records.
@@ -415,6 +443,7 @@ impl SellerRun {
             completion_issued: 0,
             outcome_sent: false,
             unsent: false,
+            sent_at: None,
         };
         (run, Outgoing::ToInstance(message))
     }
@@ -457,6 +486,7 @@ impl SellerRun {
             completion_issued: self.completion_issued,
             outcome_sent: self.outcome_sent,
             unsent: self.unsent,
+            sent_at: self.sent_at,
         })
     }
 
@@ -540,6 +570,7 @@ impl SellerRun {
             completion_issued,
             outcome_sent: record.outcome_sent,
             unsent: record.unsent,
+            sent_at: record.sent_at,
         })
     }
 
@@ -630,6 +661,53 @@ impl SellerRun {
     /// Records whether the current state's answer still has to be sent. Stored with the run.
     pub fn set_unsent(&mut self, unsent: bool) {
         self.unsent = unsent;
+    }
+
+    /// Records that what the current state owes the instance reached a relay at `now` (unix
+    /// seconds): for the first time in this state, or again. Stored with the run.
+    pub fn note_sent(&mut self, now: u64) {
+        let again = match self.sent_at {
+            Some(sent) if sent.state == self.state => sent.again.saturating_add(1),
+            _ => 0,
+        };
+        self.sent_at = Some(SentAt {
+            state: self.state,
+            at: now,
+            again,
+        });
+    }
+
+    /// True when what the current state owes the instance should go out again at `now` (unix
+    /// seconds). That is the upfront invoice, the channel report, the active notice or the
+    /// completion invoice: the instance must act on each before the lease can go on, and one that
+    /// reached a relay while the instance was down is never read (#72). The wait since it last
+    /// went out grows with each repeat ([`SEND_AGAIN_FIRST_SECS`], doubling up to a day). The
+    /// instance refuses a message it already acted on, and a refusal leaves these states as they
+    /// are. Never while offering (a refusal there ends the run), while the buyer's bond is owed
+    /// or claimed (a refusal drops an unpaid claim), or once the instance canceled the lease.
+    pub fn send_again_due(&self, now: u64) -> bool {
+        let waits_on_instance = matches!(
+            self.state,
+            SellerState::Invoiced
+                | SellerState::Opened
+                | SellerState::Active
+                | SellerState::Completing
+        );
+        if !waits_on_instance
+            || self.bond_owed
+            || self.bond_claim.is_some()
+            || self.canceled_by_instance
+        {
+            return false;
+        }
+        match self.sent_at {
+            Some(sent) if sent.state == self.state => {
+                now >= sent.at.saturating_add(send_again_wait(sent.again))
+            }
+            // Nothing on record for this state: a run stored before this was kept. Once now,
+            // and on the record from then on.
+            _ => true,
+        }
     }
 
     /// True when nothing more will happen in this run: it was canceled, the lease ran its
@@ -729,7 +807,8 @@ impl SellerRun {
     /// The message the current state implies, made again: the offer while it is unanswered, the
     /// hold invoice once a take was accepted, the channel report once the channel is opening,
     /// the active notice once settled, and the completion invoice once the lease has run. Empty for states that say nothing. The instance
-    /// refuses a message it already acted on, so sending one twice changes nothing.
+    /// refuses a message it already acted on, so sending one twice changes nothing: it is sent
+    /// again when no relay took it, and while [`Self::send_again_due`].
     pub fn pending(&self) -> Result<Vec<Outgoing>, RunError> {
         let message = match (self.state, self.order_id, self.contract()) {
             (SellerState::Offering, _, _) => {

@@ -672,6 +672,110 @@ async fn each_state_can_make_its_message_again() {
     assert_eq!(wire(&stored.pending().expect("pending")), wire(&active));
 }
 
+/// The first moment at or after `from` when the run sends again, looked for up to two days on.
+fn next_send(seller: &SellerRun, from: u64) -> Option<u64> {
+    (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at))
+}
+
+#[tokio::test]
+async fn a_seller_sends_what_the_instance_has_not_acted_on_again_less_and_less_often() {
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+
+    // The upfront invoice reached a relay: again after ten minutes, then after twice as long
+    // each time, up to a day.
+    seller.note_sent(NOW);
+    let mut at = NOW;
+    let mut waits = Vec::new();
+    for _ in 0..10 {
+        let next = next_send(&seller, at + 1).expect("sent again within two days");
+        waits.push(next - at);
+        seller.note_sent(next);
+        at = next;
+    }
+    assert_eq!(
+        waits,
+        [
+            600, 1_200, 2_400, 4_800, 9_600, 19_200, 38_400, 76_800, 86_400, 86_400
+        ]
+    );
+
+    // A new state starts over: the channel report waits ten minutes, not a day.
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let report = stage.open(&mut seller).await;
+    assert!(matches!(
+        report.get_inner_message_kind().action,
+        Action::LeaseChannelOpened
+    ));
+    seller.note_sent(at);
+    assert_eq!(next_send(&seller, at), Some(at + 600));
+
+    // The wait is part of the stored run.
+    let stored = SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+    assert_eq!(next_send(&stored, at), Some(at + 600));
+
+    // A run stored before the wait was kept sends once at its next step.
+    let mut old: serde_json::Value =
+        serde_json::from_str(&seller.to_json().expect("json")).expect("json");
+    old.as_object_mut().expect("object").remove("sent_at");
+    let old = SellerRun::from_json(&old.to_string()).expect("an older seller record");
+    assert!(old.send_again_due(at));
+}
+
+#[tokio::test]
+async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
+    let stage = Stage::new();
+    let late = NOW + 10 * 86_400;
+
+    // Offering: a refusal of the offer ends the run. Open and opening owe nothing.
+    let (mut seller, _offer) =
+        SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    seller.note_sent(NOW);
+    assert!(!seller.send_again_due(late), "offering");
+    let mut seller = stage.offered().await;
+    assert_eq!(seller.state(), SellerState::Open);
+    assert!(!seller.send_again_due(late), "open");
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await
+        .expect("peer key");
+    stage
+        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
+        .await
+        .expect("peer key");
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opening);
+    assert!(!seller.send_again_due(late), "opening");
+    let report = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
+    seller.note_sent(NOW);
+    assert!(seller.send_again_due(late), "opened");
+
+    // A bond owed: a refusal would drop an unpaid claim.
+    let mut owed: serde_json::Value =
+        serde_json::from_str(&seller.to_json().expect("json")).expect("json");
+    owed["bond_owed"] = serde_json::Value::Bool(true);
+    let owed = SellerRun::from_json(&owed.to_string()).expect("a run owed a bond");
+    assert!(!owed.send_again_due(late), "bond owed");
+
+    // Canceled by the instance: it acts on nothing more for this lease.
+    stage
+        .to_seller(&mut seller, &stage.canceled())
+        .await
+        .expect("canceled");
+    assert!(seller.canceled_by_instance());
+    assert!(!seller.send_again_due(late), "canceled by the instance");
+}
+
 #[tokio::test]
 async fn the_completion_share_is_billed_once_the_lease_has_run_and_paid_while_the_channel_stands() {
     let stage = Stage::new(); // half the fee upfront, 4 320 blocks
