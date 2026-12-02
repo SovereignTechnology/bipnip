@@ -96,8 +96,8 @@ Each round follows these rules:
   in the mixdepth the last confirmed round paid them to, or in `from_mixdepth` if no round confirmed. A
   conflicting transaction that spent one of the round's own inputs was signed with the executor wallet's keys,
   by another spend of those coins (vortex-ng's `<wallet>.claims` keeps its own commands off a coin while a
-  round holds it): those coins have left the mixdepth, and the `conflicted` line names that transaction's txid
-  in `reason`. The executor does not follow them.
+  round holds it): those inputs are spent, and the `conflicted` line names that transaction's txid in
+  `reason`. The executor does not track that transaction's outputs, which may pay back into the same wallet.
 - **No retry inside an intent.** bipnip may send a new `MixIntent` from that mixdepth. The makers of every
   round that reached its broadcast, a conflicted round's included, stay out of later rounds for a week
   (vortex-ng's avoid ledger). The makers of a round that failed before its broadcast are not recorded and may
