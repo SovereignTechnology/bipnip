@@ -254,6 +254,20 @@ def lease():
         note("lease-not-taken", buyer=buyer, order=order, error=answer.get("error"))
 
 
+# bipnipd closes a ring with bonds whose window ended only once this many blocks have passed it
+# (`bond_grace_blocks`, its default, which the soak's instance keeps): the bonds wait for its
+# graph to show the channels.
+RING_BOND_GRACE_BLOCKS = 6
+
+
+def ring_deadline(create):
+    """How long a ring created with `create` may run before it counts as stuck: its window, then the
+    bond grace (blocks are random, so three times their mean, as for a lease), then an hour. A ring
+    that ends `partial` takes all of it, and is not stuck for that (#77)."""
+    grace = RING_BOND_GRACE_BLOCKS * BLOCK * 3 if "bond_sat" in create else 0
+    return create["open_window_secs"] + grace + 3600
+
+
 def ring():
     members = rng.sample(AGENTS, rng.choice([2, 3, 4]))
     creator = members[0]
@@ -262,7 +276,7 @@ def ring():
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
     answer = ask(creator, "ring.create", create)
-    run_id = track(creator, answer, "ring", 1800 + 3600)
+    run_id = track(creator, answer, "ring", ring_deadline(create))
     if not run_id:
         note("ring-not-started", creator=creator, error=answer.get("error"))
         return
@@ -272,7 +286,7 @@ def ring():
         return
     for member in members[1:]:
         answer = ask(member, "ring.join", {"order_id": order, "feerate_sat_vb": 2, "node_address": ADDRS[member]})
-        track(member, answer, "ring", 1800 + 3600)
+        track(member, answer, "ring", ring_deadline(create))
     stats["rings"] += 1
     note("ring", members=",".join(members), order=order)
 
