@@ -72,9 +72,25 @@ def check_a_failing_audit_does_not_end_the_soak():
         assert driver.findings[0]["money"] is False
 
 
+def check_a_ring_with_bonds_is_given_its_bond_grace():
+    """A ring with bonds that ends `partial` is closed only once bipnipd's bond grace is past its
+    window: its deadline covers that, so it is not stuck for it (#77). Without bonds, the window."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        create = {"open_window_secs": 1800}
+        assert driver.ring_deadline(create) == 1800 + 3600
+        # 6 blocks at three times the mean (30 s here), as a lease's blocks are counted.
+        bonded = driver.ring_deadline({**create, "bond_sat": 20_000})
+        assert bonded == 1800 + 6 * 30 * 3 + 3600, bonded
+        # Run 3's ring took 1 h 56 min at 600 s blocks: inside its deadline at that block time.
+        driver.BLOCK = 600
+        assert driver.ring_deadline({**create, "bond_sat": 20_000}) > 116 * 60
+
+
 if __name__ == "__main__":
     failed = 0
-    for check in (check_run_past_its_deadline, check_a_failing_audit_does_not_end_the_soak):
+    for check in (check_run_past_its_deadline, check_a_failing_audit_does_not_end_the_soak,
+                  check_a_ring_with_bonds_is_given_its_bond_grace):
         try:
             check()
             print(f"ok   {check.__name__}", flush=True)
