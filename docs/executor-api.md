@@ -91,8 +91,13 @@ Each round follows these rules:
   confirmations. Until then it stays `broadcast`, and a reorg restarts the count, as for `OpenIntent`. The
   depth is fixed: a `MixIntent` carries no `conflict_confirmations`.
 - **A round that ends `failed` or `conflicted` ends the intent.** No later round runs, since each round spends
-  the coin the one before it makes. The rounds before it stay done. The coins stay in the mixdepth the last
-  confirmed round paid them to, or in `from_mixdepth` if no round confirmed.
+  the coin the one before it makes. The rounds before it stay done. A failed round spent nothing, and neither
+  did a conflicted one whose conflicting transaction spent only makers' inputs: the round's own coins stay
+  in the mixdepth the last confirmed round paid them to, or in `from_mixdepth` if no round confirmed. A
+  conflicting transaction that spent one of the round's own inputs was signed with the executor wallet's keys,
+  by another spend of those coins (vortex-ng's `<wallet>.claims` keeps its own commands off a coin while a
+  round holds it): those coins have left the mixdepth, and the `conflicted` line names that transaction's txid
+  in `reason`. The executor does not follow them.
 - **No retry inside an intent.** bipnip may send a new `MixIntent` from that mixdepth. The makers of every
   round that reached its broadcast, a conflicted round's included, stay out of later rounds for a week
   (vortex-ng's avoid ledger). The makers of a round that failed before its broadcast are not recorded and may
