@@ -44,6 +44,12 @@ Signed Message:" ‖ msg)))` (LND, Core Lightning's `zbase` field, LDK, ldk-node
 - Verification needs no Lightning node and works in the browser (the code is pure and wasm-clean).
 - A node key compromise is fatal to the binding (as it is to the node).
 
+## Addendum (2026-12-01): the CoinJoin channel cycle
+
+ADR 0012 routes a fiat trade's payout to a lease buyer's node, which the instance then sees in the payout
+invoice. That run is opt-in, a private lease sends its binding only to the seller, and the docs advise a
+different instance for the lease than for the trade. ADR 0012's "Privacy" section has the rest.
+
 ## Note (2026-11-15): where the liquidity identity comes from
 
 The agent derives the liquidity identity from the same mnemonic as the Mostro keys, on its own NIP-06

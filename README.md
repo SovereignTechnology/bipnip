@@ -213,7 +213,8 @@ Upstream Mostro apps keep working against a `bipnipd` instance for fiat trades.
 
 - Decisions: `docs/decisions/` (fork and licenses, roles, lease payment, node binding, event kinds,
   Lightning backends, rings, reputation, web-client security, the agent daemon and its local API, key
-  roles and pairing web pages)
+  roles and pairing web pages, and the CoinJoin channel cycle in
+  [ADR 0012](docs/decisions/0012-coinjoin-channel-cycle.md), with a diagram)
 - `docs/agent-api.md`: the daemon's unix-socket protocol, which `bipnip` speaks
 - Specs (drafts): `docs/nips/node-binding.md`, `docs/nips/liquidity-leases.md`,
   `docs/nips/liquidity-rings.md`
