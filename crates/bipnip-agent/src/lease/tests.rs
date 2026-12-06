@@ -39,6 +39,8 @@ pub(crate) struct World {
     pub(crate) clock: Option<u64>,
     /// Channels that closed, by funding outpoint.
     pub(crate) closed: HashMap<String, bipnip_ln::ClosedChannel>,
+    /// The nodes cannot list their closed channels (the call fails).
+    pub(crate) closed_lookup_fails: bool,
     /// What the public graph shows of a node, by node key: public channels and capacity. A
     /// node not here is not in the graph.
     pub(crate) graph: HashMap<String, (u32, u64)>,
@@ -331,6 +333,9 @@ impl LightningBackend for Node {
         outpoint: &str,
     ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
         let w = self.world.lock().expect("world");
+        if w.closed_lookup_fails {
+            return Err(BackendError::Rejected("closed channels unavailable".into()));
+        }
         Ok(w.closed.get(outpoint).copied())
     }
     async fn add_invoice(
