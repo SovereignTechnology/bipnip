@@ -1062,9 +1062,24 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             SellerState::Opening => {
+                // Nothing is open yet. With the buyer's payment back, or its lock running out, the
+                // payment goes back and the lease ends, as in `Opened`: waiting on (a buyer's node
+                // that refuses every open, say) would make the hop before us go on chain for it
+                // (#81). A channel this run opened before it stopped is looked for first, and
+                // then the run carries on to `Opened`, which ends it the same way.
+                //
                 // A channel our node has for this lease is found at every look, during a wait too:
                 // an open can fund the channel and still come back as an error (an answer lost).
-                let outpoint = match self.already_opened(&lease, backend).await? {
+                // One look decides both, so they cannot disagree.
+                let existing = self.already_opened(&lease, backend).await?;
+                if existing.is_none()
+                    && (lease.given_back(backend).await? || lease.lock_running_out(backend).await?)
+                {
+                    lease.cancel(backend).await?;
+                    self.state = SellerState::Canceled;
+                    return Ok(Vec::new());
+                }
+                let outpoint = match existing {
                     Some(outpoint) => outpoint,
                     None => {
                         // A refused open is tried again after a growing wait, not at every look
