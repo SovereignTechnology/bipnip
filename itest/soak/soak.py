@@ -216,10 +216,11 @@ def mine_apart(n):
 
 def send_again(txs):
     """Sends `txs` (raw, parents first where known) to bitcoind again; a child listed before its
-    parent goes on the next pass. Those the node still has are taken as they are, and those it refuses
-    for good (a conflict, already mined) are left. How many it holds now."""
+    parent goes on the next pass, and passes go on while one gets a transaction in, so a chain listed
+    child first still arrives whole. Those the node still has are taken as they are, and those it
+    refuses for good (a conflict, already mined) are left. How many it holds now."""
     held, left = 0, list(txs)
-    for _ in range(3):
+    while left:
         later = []
         for tx in left:
             code, _, err = run([*BCLI, "sendrawtransaction", tx])
@@ -227,7 +228,7 @@ def send_again(txs):
                 held += 1
             elif "missingorspent" in err or "missing-inputs" in err:
                 later.append(tx)
-        if not later or len(later) == len(left):
+        if len(later) == len(left):
             break
         left = later
     return held

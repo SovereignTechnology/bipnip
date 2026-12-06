@@ -81,6 +81,32 @@ def main():
     assert b("getblockhash", str(height + 2)) != tip, "the block was not replaced"
     print("ok: a reorg straight after a block replaces it")
 
+    # A chain listed child first, as the mempool may list it: every link must get back in.
+    def spend(prev):
+        """An unsent payment to the wallet, from `prev`'s (txid, vout, spk, amount), or funded if None."""
+        to = b("getnewaddress")
+        if prev is None:
+            raw = b("createrawtransaction", "[]", json.dumps({to: 1}))
+            signed = json.loads(b("signrawtransactionwithwallet", json.loads(b("fundrawtransaction", raw))["hex"]))
+        else:
+            txid, vout, spk, amount = prev
+            raw = b("createrawtransaction", json.dumps([{"txid": txid, "vout": vout}]),
+                    json.dumps({to: round(amount - 0.0001, 8)}))
+            signed = json.loads(b("signrawtransactionwithwallet", raw, json.dumps(
+                [{"txid": txid, "vout": vout, "scriptPubKey": spk, "amount": amount}])))
+        assert signed["complete"], signed
+        tx = json.loads(b("decoderawtransaction", signed["hex"]))
+        out = next(o for o in tx["vout"] if o["scriptPubKey"].get("address") == to)
+        return signed["hex"], (tx["txid"], out["n"], out["scriptPubKey"]["hex"], float(out["value"]))
+
+    chain, prev = [], None
+    for _ in range(4):
+        raw, prev = spend(prev)
+        chain.append(raw)
+    held = driver.send_again(list(reversed(chain)))
+    assert held == len(chain), f"{held} of a {len(chain)}-link chain listed child first got back in"
+    print(f"ok: a {len(chain)}-link chain listed child first gets back in whole")
+
 
 if __name__ == "__main__":
     main()
