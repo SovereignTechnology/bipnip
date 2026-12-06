@@ -292,8 +292,9 @@ fn learn_peer(known: &mut Option<PublicKey>, trade_key: PublicKey) -> Result<(),
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SellerState {
-    /// The offer is sent; the instance has not answered. Ends `Canceled` an hour after the offer
-    /// expires ([`SellerRun::expire_unanswered`]).
+    /// The offer is sent; the instance has not answered. From an hour past the offer's expiry the
+    /// run may end `Canceled`, on the first step whose relay fetch works
+    /// ([`SellerRun::expire_unanswered`]).
     Offering,
     /// The offer is open.
     Open,
