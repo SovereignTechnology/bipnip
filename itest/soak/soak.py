@@ -522,7 +522,8 @@ def audit(procs, final=False):
                 r["done"] = True
                 state = (seen or {}).get("state")
                 # A lease still offering holds nothing: no invoice is made before the instance
-                # answers. Stuck, but not money; the agent ends it once the offer expires (#83).
+                # answers. Stuck, but not money; the agent ends it an hour after the offer
+                # expires (#83).
                 money = not (r["kind"] == "lease" and state == "offering")
                 # run_kind, not kind: kind is finding()'s own first argument (#68).
                 finding("run-stuck", money, agent=r["agent"], run=r["run"], run_kind=r["kind"],

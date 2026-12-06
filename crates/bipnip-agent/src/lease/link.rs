@@ -396,6 +396,11 @@ pub async fn step_seller(
                     }
                 }
             }
+            // Only after a fetch that worked, and after what it brought: an unanswered offer
+            // must not end on a round that could not read its answer (#83).
+            if run.expire_unanswered(now) {
+                store.save_seller(run)?;
+            }
         }
     }
     match run.tick(backend, now).await {

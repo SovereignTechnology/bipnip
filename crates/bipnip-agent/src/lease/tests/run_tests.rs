@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret};
 use crate::lease::run::{
-    BondTerms, BuyerConfig, BuyerRun, BuyerState, Outgoing, RunError, SellerConfig, SellerRun,
-    SellerState, TakeRequest,
+    BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
+    SellerConfig, SellerRun, SellerState, TakeRequest,
 };
 use crate::lease::watch::Ending;
 use crate::lease::{
@@ -1231,31 +1231,34 @@ async fn a_lease_paid_all_upfront_is_watched_to_its_end() {
     assert!(seller.ended() && buyer.ended());
 }
 
-/// An offer the instance never answered ends the run once the offer expires (#83). One that
-/// reached a relay while the instance was down is never read, and the run waited in `Offering`
-/// for good. Nothing is locked while offering, so nothing is lost by it.
+/// An offer the instance never answered ends the run an hour after the offer expires (#83). One
+/// that reached a relay while the instance was down is never read, and the run waited in
+/// `Offering` for good. Nothing is locked while offering, so nothing is lost by it. The hour
+/// leaves room for an answer sent in time that reaches us late; `tick` never ends it.
 #[tokio::test]
-async fn a_seller_whose_offer_is_never_answered_ends_when_the_offer_expires() {
+async fn a_seller_whose_offer_is_never_answered_ends_an_hour_after_the_offer_expires() {
     let stage = Stage::new();
     let (mut run, _offer) =
         SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
-    let expires_at = stage.offer.expires_at;
+    let given_up_at = stage.offer.expires_at + OFFER_ANSWER_GRACE_SECS;
     assert!(
-        run.tick(&stage.seller_node, expires_at - 1)
+        run.tick(&stage.seller_node, given_up_at)
             .await
             .expect("tick")
             .is_empty()
     );
     assert_eq!(run.state(), SellerState::Offering);
-    assert!(
-        run.tick(&stage.seller_node, expires_at)
-            .await
-            .expect("tick")
-            .is_empty()
-    );
+    assert!(!run.expire_unanswered(given_up_at - 1));
+    assert_eq!(run.state(), SellerState::Offering);
+    assert!(run.expire_unanswered(given_up_at));
     assert_eq!(run.state(), SellerState::Canceled);
     assert!(run.finished());
     assert!(run.pending().expect("pending").is_empty());
+
+    // An answered offer is the instance's to end, not ours.
+    let mut open = stage.offered().await;
+    assert!(!open.expire_unanswered(given_up_at));
+    assert_eq!(open.state(), SellerState::Open);
 }
 
 /// A seller checks its offer's rules on its own node's graph when a take arrives: the instance

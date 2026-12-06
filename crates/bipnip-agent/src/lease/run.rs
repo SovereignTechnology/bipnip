@@ -95,6 +95,10 @@ const SEND_AGAIN_FIRST_SECS: u64 = 600;
 /// The longest wait between repeats: a day, for a lease that stays active for weeks.
 const SEND_AGAIN_MAX_SECS: u64 = 86_400;
 
+/// How long past its expiry an unanswered offer still waits for the instance's answer before its
+/// run ends: an answer sent in time can reach us late, after a relay outage or failed fetches.
+pub const OFFER_ANSWER_GRACE_SECS: u64 = 3_600;
+
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
 /// [`OPEN_RETRY_MAX_SECS`] (#73).
@@ -288,7 +292,8 @@ fn learn_peer(known: &mut Option<PublicKey>, trade_key: PublicKey) -> Result<(),
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SellerState {
-    /// The offer is sent; the instance has not answered. Ends `Canceled` once the offer expires.
+    /// The offer is sent; the instance has not answered. Ends `Canceled` an hour after the offer
+    /// expires ([`SellerRun::expire_unanswered`]).
     Offering,
     /// The offer is open.
     Open,
@@ -761,6 +766,23 @@ impl SellerRun {
         self.ended() && !self.outcome_owed()
     }
 
+    /// Ends the run when the instance never answered its offer and the offer expired at least
+    /// [`OFFER_ANSWER_GRACE_SECS`] ago (#83): an offer that reached a relay while the instance
+    /// was down is never read. Nothing is locked while offering, so nothing is lost. The caller
+    /// asks only in a round whose relay fetch succeeded, after that round's messages: an answer
+    /// the instance sent in time is applied first. True when it ended the run.
+    pub fn expire_unanswered(&mut self, now: u64) -> bool {
+        let given_up_at = self
+            .offer
+            .expires_at
+            .saturating_add(OFFER_ANSWER_GRACE_SECS);
+        if self.state != SellerState::Offering || now < given_up_at {
+            return false;
+        }
+        self.state = SellerState::Canceled;
+        true
+    }
+
     /// True once the run is over, whether or not its outcome is published yet.
     pub fn ended(&self) -> bool {
         matches!(
@@ -1059,13 +1081,6 @@ impl SellerRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
-        // An offer the instance never answered ends once it can no longer be taken: one that
-        // reached a relay while the instance was down is never read (#83). Nothing is locked
-        // while offering, so nothing is lost.
-        if self.state == SellerState::Offering && now >= self.offer.expires_at {
-            self.state = SellerState::Canceled;
-            return Ok(Vec::new());
-        }
         let (Some(lease), Some(order_id)) = (self.lease.clone(), self.order_id) else {
             return Ok(Vec::new());
         };
