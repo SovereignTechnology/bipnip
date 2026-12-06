@@ -1622,6 +1622,56 @@ async fn a_seller_gives_the_payment_back_before_its_lock_runs_out() {
 }
 
 #[tokio::test]
+async fn a_seller_whose_channel_closed_before_the_preimage_gives_the_payment_back_at_once() {
+    // Soak run 3 (#85): the buyer's node force-closed the channel on a reorganisation deeper than
+    // its funding, before the buyer had verified it. Nothing can come of the lease, and the lock
+    // was still far off.
+    let stage = Stage::new();
+    let (mut seller, mut buyer) = stage.opened().await;
+    stage.lock_expires_at(&buyer, 400);
+    stage.at_height(200);
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opened);
+
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.ended());
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+
+    // The buyer sees its payment back and ends, with nothing released.
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+}
+
+#[tokio::test]
+async fn a_seller_whose_node_cannot_list_closed_channels_still_gives_the_payment_back_in_time() {
+    // The look for a closed channel (#85) must never hold up the one at the payment's lock (#67).
+    let stage = Stage::new();
+    let (mut seller, buyer) = stage.opened().await;
+    stage.world.lock().expect("world").closed_lookup_fails = true;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+    let node = &stage.seller_node;
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opened);
+
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+}
+
+#[tokio::test]
 async fn a_buyer_whose_preimage_came_too_late_ends_when_its_payment_comes_back() {
     // The channel confirms in the last blocks of the lock: the buyer releases the preimage, but
     // the seller has already given the payment back (#67). The buyer's run must still end.

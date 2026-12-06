@@ -626,6 +626,21 @@ impl SellerRun {
             .map(|channel| channel.funding_outpoint))
     }
 
+    /// True when our node knows this run's channel as closing or closed (#85). A node that cannot
+    /// say counts as not knowing: the look at the payment's lock before it must never be held up
+    /// by this one.
+    async fn channel_closed(&self, lease: &SellerLease, backend: &dyn LightningBackend) -> bool {
+        let Some(outpoint) = self.outpoint.as_deref() else {
+            return false;
+        };
+        matches!(
+            backend
+                .closed_channel(&lease.contract().buyer_node.to_string(), outpoint)
+                .await,
+            Ok(Some(_))
+        )
+    }
+
     /// Where the run stands.
     pub fn state(&self) -> SellerState {
         self.state
@@ -1108,7 +1123,14 @@ impl SellerRun {
                 // it back ourselves first (#67). A run that gave it back and stopped before that
                 // was saved finds it already back, and ends the same way: its node reports no
                 // lock left to wait for. A bond claim under way still ends on its own.
-                if lease.given_back(backend).await? || lease.lock_running_out(backend).await? {
+                //
+                // A channel our node knows as closing or closed is no lease either, whoever closed
+                // it (the buyer's node does, on a reorganisation deeper than its funding, say):
+                // the payment goes back now, not when its lock runs out (#85).
+                if lease.given_back(backend).await?
+                    || lease.lock_running_out(backend).await?
+                    || self.channel_closed(&lease, backend).await
+                {
                     lease.cancel(backend).await?;
                     if !self.bond_owed {
                         self.state = SellerState::Canceled;
