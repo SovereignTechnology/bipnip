@@ -49,6 +49,8 @@ pub(crate) struct World {
     pub(crate) lock_expiry: HashMap<String, u32>,
     /// How many channel opens to refuse next, as a peer with a pending channel already does.
     pub(crate) refuse_opens: u32,
+    /// How many channel opens to fund and then answer with an error, as an answer lost on the way.
+    pub(crate) lose_open_answers: u32,
 }
 
 pub(crate) struct Node {
@@ -371,6 +373,10 @@ impl LightningBackend for Node {
             announced: req.announce,
             confirmations: 0,
         });
+        if w.lose_open_answers > 0 {
+            w.lose_open_answers -= 1;
+            return Err(BackendError::Rejected("the answer was lost".into()));
+        }
         Ok(outpoint)
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
