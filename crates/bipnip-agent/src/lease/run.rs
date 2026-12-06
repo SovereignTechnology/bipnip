@@ -1067,16 +1067,19 @@ impl SellerRun {
                 // that refuses every open, say) would make the hop before us go on chain for it
                 // (#81). A channel this run opened before it stopped is looked for first, and
                 // then the run carries on to `Opened`, which ends it the same way.
-                if (lease.given_back(backend).await? || lease.lock_running_out(backend).await?)
-                    && self.already_opened(&lease, backend).await?.is_none()
+                //
+                // A channel our node has for this lease is found at every look, during a wait too:
+                // an open can fund the channel and still come back as an error (an answer lost).
+                // One look decides both, so they cannot disagree.
+                let existing = self.already_opened(&lease, backend).await?;
+                if existing.is_none()
+                    && (lease.given_back(backend).await? || lease.lock_running_out(backend).await?)
                 {
                     lease.cancel(backend).await?;
                     self.state = SellerState::Canceled;
                     return Ok(Vec::new());
                 }
-                // A channel our node has for this lease is found at every look, during a wait too:
-                // an open can fund the channel and still come back as an error (an answer lost).
-                let outpoint = match self.already_opened(&lease, backend).await? {
+                let outpoint = match existing {
                     Some(outpoint) => outpoint,
                     None => {
                         // A refused open is tried again after a growing wait, not at every look
