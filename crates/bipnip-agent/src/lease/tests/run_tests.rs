@@ -1231,6 +1231,33 @@ async fn a_lease_paid_all_upfront_is_watched_to_its_end() {
     assert!(seller.ended() && buyer.ended());
 }
 
+/// An offer the instance never answered ends the run once the offer expires (#83). One that
+/// reached a relay while the instance was down is never read, and the run waited in `Offering`
+/// for good. Nothing is locked while offering, so nothing is lost by it.
+#[tokio::test]
+async fn a_seller_whose_offer_is_never_answered_ends_when_the_offer_expires() {
+    let stage = Stage::new();
+    let (mut run, _offer) =
+        SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    let expires_at = stage.offer.expires_at;
+    assert!(
+        run.tick(&stage.seller_node, expires_at - 1)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(run.state(), SellerState::Offering);
+    assert!(
+        run.tick(&stage.seller_node, expires_at)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(run.state(), SellerState::Canceled);
+    assert!(run.finished());
+    assert!(run.pending().expect("pending").is_empty());
+}
+
 /// A seller checks its offer's rules on its own node's graph when a take arrives: the instance
 /// checked them on its graph, which the seller does not take on its word.
 #[tokio::test]

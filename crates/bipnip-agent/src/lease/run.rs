@@ -288,7 +288,7 @@ fn learn_peer(known: &mut Option<PublicKey>, trade_key: PublicKey) -> Result<(),
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SellerState {
-    /// The offer is sent; the instance has not answered.
+    /// The offer is sent; the instance has not answered. Ends `Canceled` once the offer expires.
     Offering,
     /// The offer is open.
     Open,
@@ -1059,6 +1059,13 @@ impl SellerRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
+        // An offer the instance never answered ends once it can no longer be taken: one that
+        // reached a relay while the instance was down is never read (#83). Nothing is locked
+        // while offering, so nothing is lost.
+        if self.state == SellerState::Offering && now >= self.offer.expires_at {
+            self.state = SellerState::Canceled;
+            return Ok(Vec::new());
+        }
         let (Some(lease), Some(order_id)) = (self.lease.clone(), self.order_id) else {
             return Ok(Vec::new());
         };
