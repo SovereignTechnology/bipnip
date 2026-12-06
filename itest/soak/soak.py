@@ -178,12 +178,59 @@ def miner():
 
 
 def reorg(depth):
+    """Replaces the last `depth` blocks with `depth` + 1 new ones, as a longer competing chain would.
+
+    invalidateblock lowers the tip first, and bitcoind cleans its mempool at that lower height. A
+    transaction whose locktime is the old tip (anti-fee-sniping: Core Lightning's funding transactions,
+    for one) is not final there, so it was dropped, whether it sat in a replaced block or in the
+    mempool. Nothing sends it again, and its channel waited for it forever (#82). A real reorganisation
+    switches chains before it cleans the mempool, at full height. So the transactions of the replaced
+    blocks and of the mempool are sent again here once the chain is back at its old height, and the
+    last block takes them. The new blocks never repeat the old ones (`mine_apart`)."""
     with chain_lock:
         height = int(bcli("getblockcount"))
         first = bcli("getblockhash", str(height - depth + 1))
+        txs = []
+        for h in range(height - depth + 1, height + 1):
+            block_hash = bcli("getblockhash", str(h))
+            for tx in json.loads(bcli("getblock", block_hash, "2"))["tx"][1:]:  # not the coinbase
+                txs.append(tx.get("hex") or bcli("getrawtransaction", tx["txid"], "false", block_hash))
+        for txid in json.loads(bcli("getrawmempool")):
+            code, out, _ = run([*BCLI, "getrawtransaction", txid])
+            if code == 0:  # not mined or replaced since the list was read
+                txs.append(out.strip())
         bcli("invalidateblock", first)
-        mine(depth + 1)
-    note("fault", what="reorg", depth=depth, from_height=height)
+        mine_apart(depth)
+        sent = send_again(txs)
+        mine(1)
+    note("fault", what="reorg", depth=depth, from_height=height, sent_again=sent)
+
+
+def mine_apart(n):
+    """Mines `n` blocks whose coinbase pays a one-off script (an OP_RETURN), so that none can be
+    the very block just taken out: mined to the same address in the same second with the same
+    transactions, it would be, and bitcoind refuses it ("block not accepted")."""
+    bcli("generatetodescriptor", str(n), f"raw(6a08{os.urandom(8).hex()})")
+    stats["blocks"] += n
+
+
+def send_again(txs):
+    """Sends `txs` (raw, parents first where known) to bitcoind again; a child listed before its
+    parent goes on the next pass. Those the node still has are taken as they are, and those it refuses
+    for good (a conflict, already mined) are left. How many it holds now."""
+    held, left = 0, list(txs)
+    for _ in range(3):
+        later = []
+        for tx in left:
+            code, _, err = run([*BCLI, "sendrawtransaction", tx])
+            if code == 0:
+                held += 1
+            elif "missingorspent" in err or "missing-inputs" in err:
+                later.append(tx)
+        if not later or len(later) == len(left):
+            break
+        left = later
+    return held
 
 
 # --- the workload ---------------------------------------------------------------------------------
