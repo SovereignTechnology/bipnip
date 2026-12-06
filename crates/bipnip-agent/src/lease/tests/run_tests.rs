@@ -673,6 +673,46 @@ async fn each_state_can_make_its_message_again() {
 }
 
 #[tokio::test]
+async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock_runs_out() {
+    // Soak run 3 (#81): a buyer's node kept refusing the seller's opens, the seller stayed in
+    // `Opening` with the buyer's payment locked, and the HTLC ran into its own expiry.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opening);
+    stage.world.lock().expect("world").refuse_opens = u32::MAX;
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+
+    // One block before the margin the seller still tries, and is refused.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+    assert!(seller.tick(node, NOW).await.is_err());
+    assert_eq!(seller.state(), SellerState::Opening);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+
+    // Within it, even while it waits to try again, the payment goes back and the lease is over,
+    // with no channel opened.
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.ended());
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+    assert_eq!(stage.channels(), 0);
+
+    // The buyer sees its payment back and ends too.
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+}
+
+#[tokio::test]
 async fn a_refused_open_is_tried_again_after_a_growing_wait() {
     // Soak run 3 (#73): a buyer's node with a channel already pending refused the seller's open
     // about every 2 s, 1,300 times. Each refusal now waits longer before the next try.
