@@ -1062,25 +1062,35 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             SellerState::Opening => {
-                // A refused open is tried again after a growing wait, not at every look (#73).
-                if self.open_wait.is_some_and(|(until, _)| now < until) {
-                    return Ok(Vec::new());
-                }
+                // A channel our node has for this lease is found at every look, during a wait too:
+                // an open can fund the channel and still come back as an error (an answer lost).
                 let outpoint = match self.already_opened(&lease, backend).await? {
                     Some(outpoint) => outpoint,
-                    None => match lease
-                        .open(backend, self.buyer_addr.clone(), self.config.feerate_sat_vb)
-                        .await
-                    {
-                        Ok(outpoint) => outpoint,
-                        Err(e) => {
-                            let refused = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
-                            let wait = (OPEN_RETRY_FIRST_SECS << (refused - 1).min(5))
-                                .min(OPEN_RETRY_MAX_SECS);
-                            self.open_wait = Some((now.saturating_add(wait), refused));
-                            return Err(e.into());
+                    None => {
+                        // A refused open is tried again after a growing wait, not at every look
+                        // (#73).
+                        if self.open_wait.is_some_and(|(until, _)| now < until) {
+                            return Ok(Vec::new());
                         }
-                    },
+                        let attempt = std::time::Instant::now();
+                        match lease
+                            .open(backend, self.buyer_addr.clone(), self.config.feerate_sat_vb)
+                            .await
+                        {
+                            Ok(outpoint) => outpoint,
+                            Err(e) => {
+                                // The wait counts from the refusal: the open itself can take a
+                                // while after `now` was read.
+                                let refused_at = now.saturating_add(attempt.elapsed().as_secs());
+                                let refused =
+                                    self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
+                                let wait = (OPEN_RETRY_FIRST_SECS << (refused - 1).min(5))
+                                    .min(OPEN_RETRY_MAX_SECS);
+                                self.open_wait = Some((refused_at.saturating_add(wait), refused));
+                                return Err(e.into());
+                            }
+                        }
+                    }
                 };
                 self.open_wait = None;
                 self.state = SellerState::Opened;

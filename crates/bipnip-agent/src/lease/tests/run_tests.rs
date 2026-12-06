@@ -673,6 +673,25 @@ async fn each_state_can_make_its_message_again() {
 }
 
 #[tokio::test]
+async fn a_channel_funded_by_an_open_that_came_back_as_an_error_is_found_during_the_wait() {
+    // The node funded the channel but its answer was lost: the seller must not hide that channel
+    // behind the wait for its next try, which can outlast the buyer's lock.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.world.lock().expect("world").lose_open_answers = 1;
+    assert!(seller.tick(node, NOW).await.is_err());
+    assert_eq!(stage.channels(), 1, "funded, though the answer said no");
+
+    // One second later, inside the wait: the channel is found and reported, nothing opened again.
+    let report = seller.tick(node, NOW + 1).await.expect("tick");
+    assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
+    assert_eq!(stage.channels(), 1);
+}
+
+#[tokio::test]
 async fn a_refused_open_is_tried_again_after_a_growing_wait() {
     // Soak run 3 (#73): a buyer's node with a channel already pending refused the seller's open
     // about every 2 s, 1,300 times. Each refusal now waits longer before the next try.

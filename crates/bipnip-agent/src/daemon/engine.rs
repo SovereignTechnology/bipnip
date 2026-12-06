@@ -667,7 +667,9 @@ impl Engine {
             }
         }
         for index in 0..self.entries.len() {
-            self.step(index, now).await;
+            // Each run reads the clock when its turn comes: the runs before it may have taken a
+            // while, and a run times its waits by it.
+            self.step(index, unix_now()).await;
         }
         // Finished runs stay on disk; the engine lets go of them.
         self.entries
