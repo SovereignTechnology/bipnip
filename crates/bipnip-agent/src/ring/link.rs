@@ -28,14 +28,15 @@ async fn send_in_order(link: &Link, messages: &[Message], report: &mut StepRepor
     Vec::new()
 }
 
-/// Sends a saved run's new answers, behind whatever it still owes, and saves the run again if
-/// anything is left owed.
+/// Sends a saved run's new answers at `now`, behind whatever it still owes, and saves the run
+/// again: with what is left owed, or with when they went out.
 async fn send_or_owe(
     run: &mut RingRun,
     messages: Vec<Message>,
     link: &Link,
     store: &RingStore,
     report: &mut StepReport,
+    now: u64,
 ) -> Result<(), StoreError> {
     if messages.is_empty() {
         return Ok(());
@@ -45,13 +46,14 @@ async fn send_or_owe(
     } else {
         messages
     };
-    if !left.is_empty() {
+    if left.is_empty() {
+        run.note_sent(now, false);
+    } else {
         let mut owed = run.unsent().to_vec();
         owed.extend(left);
         run.set_unsent(owed);
-        store.save(run)?;
     }
-    Ok(())
+    store.save(run)
 }
 
 /// Saves a new run, then sends its first message (the offer or the take). If no relay takes
@@ -64,7 +66,8 @@ pub async fn launch(
 ) -> Result<StepReport, StoreError> {
     store.save(run)?;
     let mut report = StepReport::default();
-    send_or_owe(run, vec![first.clone()], link, store, &mut report).await?;
+    // The offer or the take is never sent again once a relay took it: the time is not kept.
+    send_or_owe(run, vec![first.clone()], link, store, &mut report, 0).await?;
     Ok(report)
 }
 
@@ -82,6 +85,9 @@ pub async fn step(
         let owed = run.unsent().to_vec();
         let left = send_in_order(link, &owed, &mut report).await;
         if left.len() != owed.len() {
+            if left.is_empty() {
+                run.note_sent(now, false);
+            }
             run.set_unsent(left);
             store.save(run)?;
         }
@@ -99,7 +105,7 @@ pub async fn step(
                         store.save(run)?;
                         link.mark_done(id);
                         report.handled += 1;
-                        send_or_owe(run, messages, link, store, &mut report).await?;
+                        send_or_owe(run, messages, link, store, &mut report, now).await?;
                     }
                     Err(e) => {
                         // A refusal can still change the run (a refused take ends it).
@@ -114,10 +120,24 @@ pub async fn step(
             }
         }
     }
+    // What the instance must still act on goes out again after a wait, although a relay took
+    // it: an instance that was down when it came never reads it (#74). After the messages, so
+    // that what they answered is not sent again.
+    if run.send_again_due(now) {
+        match run.repeats(link.identity(), now) {
+            Ok(again) => {
+                if send_in_order(link, &again, &mut report).await.is_empty() {
+                    run.note_sent(now, true);
+                    store.save(run)?;
+                }
+            }
+            Err(e) => report.problems.push(format!("cannot send again: {e}")),
+        }
+    }
     match run.tick(backend, now).await {
         Ok(messages) => {
             store.save(run)?;
-            send_or_owe(run, messages, link, store, &mut report).await?;
+            send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
         Err(e) => report.problems.push(format!("node: {e}")),
     }
