@@ -47,6 +47,10 @@ pub(crate) struct World {
     /// When an accepted hold invoice's HTLC expires, by payment hash. A hash not here is one
     /// whose expiry the node cannot tell.
     pub(crate) lock_expiry: HashMap<String, u32>,
+    /// How many channel opens to refuse next, as a peer with a pending channel already does.
+    pub(crate) refuse_opens: u32,
+    /// How many channel opens to fund and then answer with an error, as an answer lost on the way.
+    pub(crate) lose_open_answers: u32,
 }
 
 pub(crate) struct Node {
@@ -354,6 +358,12 @@ impl LightningBackend for Node {
     }
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
+        if w.refuse_opens > 0 {
+            w.refuse_opens -= 1;
+            return Err(BackendError::Rejected(
+                "Number of pending channels exceed maximum".into(),
+            ));
+        }
         let outpoint = format!("{}:{}", "cd".repeat(32), w.channels.len());
         w.channels.push(Channel {
             opener: self.id(),
@@ -363,6 +373,10 @@ impl LightningBackend for Node {
             announced: req.announce,
             confirmations: 0,
         });
+        if w.lose_open_answers > 0 {
+            w.lose_open_answers -= 1;
+            return Err(BackendError::Rejected("the answer was lost".into()));
+        }
         Ok(outpoint)
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
