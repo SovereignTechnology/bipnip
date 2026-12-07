@@ -9,6 +9,7 @@ use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44}
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
 
+use super::super::NOW;
 use super::{BUYER, SELLER, Stage};
 use crate::lease::link::{Link, launch_buyer, launch_seller, step_buyer, step_seller};
 use crate::lease::run::{
@@ -221,7 +222,7 @@ async fn a_lease_runs_over_a_relay_and_survives_both_agents_restarting() {
         SELLER,
     );
     let mut seller_link = wired.seller_link().await;
-    let report = launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+    let report = launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
         .await
         .expect("launch");
     assert_eq!((report.sent, report.problems.len()), (1, 0));
@@ -352,7 +353,7 @@ async fn an_unanswered_offer_ends_on_a_step_an_hour_past_its_expiry() {
         SELLER,
     );
     let mut seller_link = wired.seller_link().await;
-    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
         .await
         .expect("launch");
     let expires_at = wired.stage.offer.expires_at;
@@ -389,7 +390,7 @@ async fn an_answer_sent_in_time_and_read_late_is_still_applied() {
         SELLER,
     );
     let mut seller_link = wired.seller_link().await;
-    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
         .await
         .expect("launch");
     wired.instance.step().await;
@@ -407,6 +408,96 @@ async fn an_answer_sent_in_time_and_read_late_is_still_applied() {
     assert_eq!(seller.order_id(), Some(wired.stage.order_id));
 }
 
+/// An offer that reached a relay while the instance was down goes out again after the wait, and
+/// the instance's answer to it opens the run (#83). When both copies are answered, the second
+/// answer is no news: no problem, and not read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_the_instance_missed_while_down_goes_out_again_and_is_answered() {
+    let mut wired = Wired::new("offer-missed").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(wired.instance.miss().await, 1, "the instance was down");
+    let mut sent = Vec::new();
+    for now in [NOW + 599, NOW + 600] {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            now,
+        )
+        .await
+        .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 1], "sent again after ten minutes");
+    wired.instance.step().await;
+    assert_eq!(wired.instance.saw, vec![Action::LeaseOffer]);
+    step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW + 601,
+    )
+    .await
+    .expect("step");
+    assert_eq!(
+        (seller.state(), seller.order_id()),
+        (SellerState::Open, Some(wired.stage.order_id))
+    );
+
+    // Both copies answered: the first opens the run, the second is no news.
+    let mut wired = Wired::new("offer-twice").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    let mut seen = Vec::new();
+    for now in [NOW + 600, NOW + 601, NOW + 602] {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            now,
+        )
+        .await
+        .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        seen.push((report.sent, report.handled));
+        wired.instance.step().await;
+    }
+    // Sent again before the first answer was read; each answer handled once.
+    assert_eq!(seen, vec![(1, 1), (0, 1), (0, 0)]);
+    assert_eq!(
+        wired.instance.saw,
+        vec![Action::LeaseOffer, Action::LeaseOffer]
+    );
+    assert_eq!(
+        (seller.state(), seller.order_id()),
+        (SellerState::Open, Some(wired.stage.order_id))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_is_owed_is_sent_at_the_next_step() {
     let mut wired = Wired::new("owed").await;
@@ -418,7 +509,7 @@ async fn an_answer_that_is_owed_is_sent_at_the_next_step() {
         SELLER,
     );
     let mut seller_link = wired.seller_link().await;
-    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
         .await
         .expect("launch");
     assert!(!seller.unsent());
@@ -485,7 +576,7 @@ async fn a_channel_report_the_instance_missed_while_down_goes_out_again_and_the_
         SELLER,
     );
     let mut seller_link = wired.seller_link().await;
-    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
         .await
         .expect("launch");
     for _ in 0..20 {

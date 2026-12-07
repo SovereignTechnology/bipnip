@@ -305,20 +305,24 @@ fn retry_later(error: &RunError) -> bool {
     matches!(error, RunError::OutOfOrder(_) | RunError::PaymentFailed(_))
 }
 
-/// Saves a seller's new run, then sends its offer. If no relay takes it, the run is saved again
-/// as owing it, and the next step sends it.
+/// Saves a seller's new run, then sends its offer at `now` (unix seconds). If no relay takes it,
+/// the run is saved again as owing it, and the next step sends it. If one does, the run is saved
+/// with when, so the offer goes out again only after the wait ([`SellerRun::send_again_due`]).
 pub async fn launch_seller(
     run: &mut SellerRun,
     offer: &Outgoing,
     link: &Link,
     store: &LeaseStore,
+    now: u64,
 ) -> Result<StepReport, StoreError> {
     store.save_seller(run)?;
     let mut report = StepReport::default();
-    if !send_all(link, std::slice::from_ref(offer), &mut report).await {
+    if send_all(link, std::slice::from_ref(offer), &mut report).await {
+        run.note_sent(now);
+    } else {
         run.set_unsent(true);
-        store.save_seller(run)?;
     }
+    store.save_seller(run)?;
     Ok(report)
 }
 
