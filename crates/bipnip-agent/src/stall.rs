@@ -63,8 +63,8 @@ pub struct Dial {
 
 impl Dial {
     /// At `now`: if our channel with `peer` funded at `outpoint` is confirmed but not active,
-    /// dials `address`, at most every [`DIAL_GAP_SECS`]. A node connected already says so; a dial that failed is
-    /// tried again after the gap.
+    /// dials `address`, at most every [`DIAL_GAP_SECS`]. A node connected already says so; a dial
+    /// that failed is tried again after the gap.
     pub async fn keep(
         &mut self,
         backend: &dyn LightningBackend,
