@@ -342,7 +342,8 @@ pub trait LightningBackend: Send + Sync {
     /// never active (#92). Every channel with the peer stops for that moment, so a backend does
     /// it at most once every [`RECONNECT_GAP`] for one peer, whichever run asks ([`ReconnectGap`]),
     /// and refuses an ask sooner. A dial after the drop that fails says the drop happened
-    /// ([`BackendError::after_drop`]). A backend without it answers `Unsupported`.
+    /// ([`BackendError::after_drop`]), and the next reconnect dials that peer again, with no
+    /// drop where it is no longer connected. A backend without it answers `Unsupported`.
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         let _ = remote_pubkey;
         Err(BackendError::Unsupported("reconnecting a peer"))
@@ -403,9 +404,119 @@ impl ReconnectGap {
     }
 }
 
+/// The address a backend dials a peer at after dropping it, kept until a dial is accepted.
+/// Dropping a peer makes the node forget the address it dialed it on (LND its persistent
+/// request, LDK Server its stored peer), and the node keeps one again only once a dial is
+/// accepted: a dial that failed, or never started while the old connection was still closing,
+/// would otherwise lose the only copy, and nothing would dial the peer again (CodeRabbit on #96).
+/// Shared by a backend's clones; kept in memory only.
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Redial(Arc<Mutex<HashMap<String, String>>>);
+
+/// What one reconnect does.
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reset {
+    /// Drop the connection first.
+    pub drop: bool,
+    /// Then dial this address, where our node is the side that dials.
+    pub dial: Option<String>,
+}
+
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+impl Redial {
+    /// Before a reconnect: `connected` says whether the node is connected to the peer now, and
+    /// `stored` is the address the node dialed it on, if it did. That address is kept until
+    /// [`Redial::dialed`]. A peer that an earlier dial left unconnected is dialed again at the
+    /// kept address, with nothing to drop. Any other peer is dropped first; where the node
+    /// knows nothing of it, its own answer to the drop says so.
+    pub(crate) fn plan(&self, peer: &str, connected: bool, stored: Option<String>) -> Reset {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(address) = stored {
+            kept.insert(peer.to_string(), address);
+        }
+        let dial = kept.get(peer).cloned();
+        Reset {
+            drop: connected || dial.is_none(),
+            dial,
+        }
+    }
+
+    /// The node accepted a dial, and keeps the address itself again.
+    pub(crate) fn dialed(&self, peer: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(peer);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn the_address_to_dial_again_outlives_a_dial_that_failed() {
+        let redial = Redial::default();
+        let address = "203.0.113.7:9735".to_string();
+        let drop_and_dial = Reset {
+            drop: true,
+            dial: Some(address.clone()),
+        };
+        // Connected on an address our node dialed: dropped, then dialed there.
+        assert_eq!(
+            redial.plan("peer", true, Some(address.clone())),
+            drop_and_dial
+        );
+        // That dial failed, so the node no longer has the address. Connected again (the peer
+        // dialed us): dropped, and dialed at the kept address. Through a clone too.
+        assert_eq!(redial.clone().plan("peer", true, None), drop_and_dial);
+        // Once a dial is accepted, nothing is kept here: the node has the address again.
+        redial.dialed("peer");
+        assert_eq!(
+            redial.plan("peer", true, None),
+            Reset {
+                drop: true,
+                dial: None
+            }
+        );
+        // A peer that dialed us is dropped, and never dialed by us.
+        assert_eq!(
+            redial.plan("inbound", true, None),
+            Reset {
+                drop: true,
+                dial: None
+            }
+        );
+    }
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn a_peer_a_failed_dial_left_unconnected_is_dialed_without_another_drop() {
+        let redial = Redial::default();
+        let address = "203.0.113.7:9735".to_string();
+        redial.plan("peer", true, Some(address.clone()));
+        // The dial after the drop failed, or LND refused it while the old connection closed:
+        // nothing dials the peer, and there is nothing to drop.
+        assert_eq!(
+            redial.plan("peer", false, None),
+            Reset {
+                drop: false,
+                dial: Some(address.clone())
+            }
+        );
+        // With nothing kept, a peer not connected goes to the node's drop as before.
+        redial.dialed("peer");
+        assert_eq!(
+            redial.plan("peer", false, None),
+            Reset {
+                drop: true,
+                dial: None
+            }
+        );
+    }
 
     #[test]
     fn a_dial_that_failed_after_the_drop_says_the_connection_was_dropped() {

@@ -50,6 +50,7 @@ const ROUTE_TIMEOUT_SECS: i32 = 60;
 pub struct LndBackend {
     client: Client,
     gap: crate::ReconnectGap,
+    redial: crate::Redial,
 }
 
 fn status_error(s: Status) -> BackendError {
@@ -153,6 +154,7 @@ impl LndBackend {
         Ok(LndBackend {
             client,
             gap: crate::ReconnectGap::default(),
+            redial: crate::Redial::default(),
         })
     }
 
@@ -461,30 +463,34 @@ impl LightningBackend for LndBackend {
         node_key(remote_pubkey)?;
         let mut c = self.client.clone();
         // LND forgets a peer it is told to drop and never dials it again by itself. So where our
-        // node made the connection, it dials the same address afterwards; where the peer made
-        // it, the peer's side dials again (its agent knows the address).
+        // node made the connection, it dials the same address afterwards (kept until LND accepts
+        // the dial: `Redial`); where the peer made it, the peer's side dials again (its agent
+        // knows the address).
         let peers = call(
             RPC_TIMEOUT,
             c.lightning()
                 .list_peers(ListPeersRequest { latest_error: true }),
         )
         .await?;
-        let dial = peers
-            .peers
-            .iter()
-            .find(|p| p.pub_key == remote_pubkey && !p.inbound)
-            .map(|p| p.address.clone());
-        // The gap is taken right before the drop, so it lies between drops however long the
-        // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
-        self.gap.take(remote_pubkey, std::time::Instant::now())?;
-        call(
-            RPC_TIMEOUT,
-            c.lightning().disconnect_peer(DisconnectPeerRequest {
-                pub_key: remote_pubkey.to_string(),
-            }),
-        )
-        .await?;
-        let Some(host) = dial else {
+        let peer = peers.peers.iter().find(|p| p.pub_key == remote_pubkey);
+        let reset = self.redial.plan(
+            remote_pubkey,
+            peer.is_some(),
+            peer.filter(|p| !p.inbound).map(|p| p.address.clone()),
+        );
+        if reset.drop {
+            // The gap is taken right before the drop, so it lies between drops however long the
+            // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+            self.gap.take(remote_pubkey, std::time::Instant::now())?;
+            call(
+                RPC_TIMEOUT,
+                c.lightning().disconnect_peer(DisconnectPeerRequest {
+                    pub_key: remote_pubkey.to_string(),
+                }),
+            )
+            .await?;
+        }
+        let Some(host) = reset.dial else {
             return Ok(());
         };
         let req = ConnectPeerRequest {
@@ -496,7 +502,9 @@ impl LightningBackend for LndBackend {
             perm: true,
             timeout: 0,
         };
-        // The disconnect finishes in the background; until it has, the peer is still connected.
+        // The disconnect finishes in the background; until it has, the peer is still connected,
+        // and LND refuses the dial before it records it. A refusal that outlasts the tries
+        // leaves the address kept, for the next reconnect to dial.
         let mut tries = 0;
         loop {
             match call(RPC_TIMEOUT, c.lightning().connect_peer(req.clone())).await {
@@ -504,7 +512,11 @@ impl LightningBackend for LndBackend {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                done => return done.map(|_| ()).map_err(BackendError::after_drop),
+                Ok(_) => {
+                    self.redial.dialed(remote_pubkey);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.after_drop()),
             }
         }
     }

@@ -129,37 +129,7 @@ const NO_HOLD: &str = "LDK Server cannot yet hold a payment safely for a seller:
 pub struct LdkBackend {
     client: LdkServerClient,
     gap: crate::ReconnectGap,
-    redial: Redial,
-}
-
-/// The address to dial a peer at after dropping it. A disconnect takes the peer out of the
-/// server's peer store, and the server stores it again only once a dial worked: so the address
-/// is kept here until then, or a dial that failed would lose the only copy, and the next
-/// reconnect would not dial at all (CodeRabbit on #96). Kept in memory only.
-#[derive(Debug, Default)]
-struct Redial(std::sync::Mutex<HashMap<String, String>>);
-
-impl Redial {
-    /// Before the peer is dropped: keeps the address the store had for it, if any, and returns
-    /// the one to dial afterwards (that, or one kept from a dial that failed).
-    fn before_drop(&self, peer: &str, stored: Option<String>) -> Option<String> {
-        let mut kept = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(address) = stored {
-            kept.insert(peer.to_string(), address);
-        }
-        kept.get(peer).cloned()
-    }
-
-    /// The dial worked and the server stored the peer again.
-    fn dialed(&self, peer: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(peer);
-    }
+    redial: crate::Redial,
 }
 
 impl LdkBackend {
@@ -179,7 +149,7 @@ impl LdkBackend {
         Ok(LdkBackend {
             client,
             gap: crate::ReconnectGap::default(),
-            redial: Redial::default(),
+            redial: crate::Redial::default(),
         })
     }
 
@@ -426,22 +396,25 @@ impl LightningBackend for LdkBackend {
         node_key(remote_pubkey)?;
         // A disconnect also takes the peer out of the node's peer store, so the node would not
         // dial it again. Where the store had it, with the address the node dials, it is put back
-        // and dialed; where it did not, the peer made the connection, and its side dials again.
+        // and dialed (the address kept until a dial works: `Redial`); where it did not, the peer
+        // made the connection, and its side dials again.
         let peers = call(self.client.list_peers(ListPeersRequest {})).await?;
-        let stored = peers
-            .peers
-            .iter()
-            .find(|p| p.node_id == remote_pubkey && p.is_persisted)
-            .map(|p| p.address.clone());
-        // The gap is taken right before the drop, so it lies between drops however long the
-        // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
-        self.gap.take(remote_pubkey, std::time::Instant::now())?;
-        let dial = self.redial.before_drop(remote_pubkey, stored);
-        call(self.client.disconnect_peer(DisconnectPeerRequest {
-            node_pubkey: remote_pubkey.to_string(),
-        }))
-        .await?;
-        let Some(address) = dial else {
+        let peer = peers.peers.iter().find(|p| p.node_id == remote_pubkey);
+        let reset = self.redial.plan(
+            remote_pubkey,
+            peer.is_some_and(|p| p.is_connected),
+            peer.filter(|p| p.is_persisted).map(|p| p.address.clone()),
+        );
+        if reset.drop {
+            // The gap is taken right before the drop, so it lies between drops however long the
+            // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+            self.gap.take(remote_pubkey, std::time::Instant::now())?;
+            call(self.client.disconnect_peer(DisconnectPeerRequest {
+                node_pubkey: remote_pubkey.to_string(),
+            }))
+            .await?;
+        }
+        let Some(address) = reset.dial else {
             return Ok(());
         };
         let request = ConnectPeerRequest {
@@ -580,28 +553,5 @@ impl LightningBackend for LdkBackend {
         Err(BackendError::Unsupported(
             "LDK Server's graph names channels by short channel id, not by funding outpoint",
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Redial;
-
-    #[test]
-    fn the_address_to_dial_again_outlives_a_dial_that_failed() {
-        let redial = Redial::default();
-        let address = "203.0.113.7:9735".to_string();
-        // The store had it: dialed at that address.
-        assert_eq!(
-            redial.before_drop("peer", Some(address.clone())),
-            Some(address.clone())
-        );
-        // The dial failed, so the store no longer has it; the next reconnect still dials.
-        assert_eq!(redial.before_drop("peer", None), Some(address.clone()));
-        // Once a dial worked, the store has it again, and nothing is kept here.
-        redial.dialed("peer");
-        assert_eq!(redial.before_drop("peer", None), None);
-        // A peer that dialed us is never dialed by us.
-        assert_eq!(redial.before_drop("inbound", None), None);
     }
 }
