@@ -36,8 +36,9 @@ use serde_json::{Value, json};
 
 use crate::hexutil::{hash32, node_key};
 use crate::{
-    BackendError, ChannelView, ClosedChannel, Closer, GraphChannel, HoldInvoiceRequest, HoldState,
-    InvoiceStatus, LightningBackend, NodeInfo, OpenRequest, PaymentState,
+    BackendError, ChannelType, ChannelView, ClosedChannel, Closer, GraphChannel,
+    HoldInvoiceRequest, HoldState, InvoiceStatus, LightningBackend, NodeInfo, OpenRequest,
+    PaymentState,
 };
 
 /// Deadline for one RPC.
@@ -493,6 +494,7 @@ impl LightningBackend for ClnBackend {
                     confirmations,
                     active: state == "CHANNELD_NORMAL"
                         && channel["peer_connected"].as_bool() == Some(true),
+                    channel_type: channel_type(&channel["channel_type"]),
                 })
             })
             .collect())
@@ -576,9 +578,41 @@ impl LightningBackend for ClnBackend {
     }
 }
 
+/// The channel type in `listpeerchannels`' `channel_type`: its feature bits. A channel without
+/// one (a node too old to say) is of a type not reported.
+fn channel_type(channel_type: &Value) -> ChannelType {
+    let Some(bits) = channel_type["bits"].as_array() else {
+        return ChannelType::Unknown;
+    };
+    let mut read = Vec::with_capacity(bits.len());
+    for bit in bits {
+        match bit.as_u64().and_then(|bit| u32::try_from(bit).ok()) {
+            Some(bit) => read.push(bit),
+            None => return ChannelType::Unknown,
+        }
+    }
+    ChannelType::from_feature_bits(read)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_types_come_from_the_feature_bits() {
+        let anchors = json!({"bits": [12, 22], "names": ["static_remotekey/even", "anchors/even"]});
+        assert_eq!(channel_type(&anchors), ChannelType::Anchors);
+        assert_eq!(
+            channel_type(&json!({"bits": [12]})),
+            ChannelType::Other("static_remotekey")
+        );
+        assert_eq!(
+            channel_type(&json!({"bits": []})),
+            ChannelType::Other("legacy")
+        );
+        assert_eq!(channel_type(&Value::Null), ChannelType::Unknown);
+        assert_eq!(channel_type(&json!({"bits": ["22"]})), ChannelType::Unknown);
+    }
 
     #[test]
     fn outpoints_and_closers_are_read_strictly() {

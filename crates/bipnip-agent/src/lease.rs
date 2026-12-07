@@ -25,8 +25,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use bipnip_ln::{
-    BackendError, ChannelView, HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest,
-    PaymentState, hexutil,
+    BackendError, ChannelType, ChannelView, HoldInvoiceRequest, HoldState, LightningBackend,
+    OpenRequest, PaymentState, hexutil,
 };
 use lightning_invoice::{Bolt11Invoice, Currency};
 use mostro_core::lease::{LeaseContract, LeaseError, LeaseTerms, MAX_HOLD_SECS};
@@ -247,6 +247,17 @@ pub fn check_channel(
             }
             .into(),
         );
+    }
+    // An offer can name only these two types (`channel_type` in the leases NIP), so no lease is
+    // for any other. Until contracts name the type, either will do.
+    if !matches!(
+        view.channel_type,
+        ChannelType::Anchors | ChannelType::Taproot
+    ) {
+        return refuse(format!(
+            "its type is {}, a lease is for an anchors or taproot channel",
+            view.channel_type
+        ));
     }
     if view.confirmations < terms.min_confirmations {
         return refuse(format!(

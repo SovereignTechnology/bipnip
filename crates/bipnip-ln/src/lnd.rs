@@ -23,9 +23,9 @@ use fedimint_tonic_lnd::lnrpc::channel_point::FundingTxid;
 use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
-    ClosedChannelsRequest, ConnectPeerRequest, DisconnectPeerRequest, GetInfoRequest, Initiator,
-    Invoice, InvoiceHtlcState, LightningAddress, ListChannelsRequest, ListPeersRequest,
-    NodeInfoRequest, OpenChannelRequest, PayReqString, Payment, PaymentHash,
+    ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, DisconnectPeerRequest,
+    GetInfoRequest, Initiator, Invoice, InvoiceHtlcState, LightningAddress, ListChannelsRequest,
+    ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PayReqString, Payment, PaymentHash,
     PendingChannelsRequest, SignMessageRequest,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
@@ -33,8 +33,9 @@ use fedimint_tonic_lnd::tonic::{Code, Status};
 
 use crate::hexutil::{self, hash32, node_key};
 use crate::{
-    BackendError, ChannelView, ClosedChannel, Closer, GraphChannel, HoldInvoiceRequest, HoldState,
-    InvoiceStatus, LightningBackend, NodeInfo, OpenRequest, PaymentState,
+    BackendError, ChannelType, ChannelView, ClosedChannel, Closer, GraphChannel,
+    HoldInvoiceRequest, HoldState, InvoiceStatus, LightningBackend, NodeInfo, OpenRequest,
+    PaymentState,
 };
 
 /// Deadline for an ordinary RPC.
@@ -524,6 +525,7 @@ impl LightningBackend for LndBackend {
                 announced: !ch.private,
                 confirmations: confirmations_from_scid(ch.chan_id, tip),
                 active: ch.active,
+                channel_type: channel_type(ch.commitment_type),
             })
             .collect();
         let pending = call(
@@ -545,6 +547,7 @@ impl LightningBackend for LndBackend {
                 announced: !ch.private,
                 confirmations: 0,
                 active: false,
+                channel_type: channel_type(ch.commitment_type),
             });
         }
         Ok(out)
@@ -657,9 +660,47 @@ impl LightningBackend for LndBackend {
     }
 }
 
+/// The channel type LND's `commitment_type` names.
+fn channel_type(commitment_type: i32) -> ChannelType {
+    match CommitmentType::try_from(commitment_type) {
+        Ok(CommitmentType::Anchors) => ChannelType::Anchors,
+        Ok(CommitmentType::SimpleTaproot) => ChannelType::Taproot,
+        Ok(CommitmentType::Legacy) => ChannelType::Other("legacy"),
+        Ok(CommitmentType::StaticRemoteKey) => ChannelType::Other("static_remotekey"),
+        Ok(CommitmentType::ScriptEnforcedLease) => ChannelType::Other("script_enforced_lease"),
+        Ok(CommitmentType::SimpleTaprootOverlay) => ChannelType::Other("taproot_overlay"),
+        Ok(CommitmentType::UnknownCommitmentType) | Err(_) => ChannelType::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commitment_types_name_channel_types() {
+        let of = |t: CommitmentType| channel_type(t as i32);
+        assert_eq!(of(CommitmentType::Anchors), ChannelType::Anchors);
+        assert_eq!(of(CommitmentType::SimpleTaproot), ChannelType::Taproot);
+        assert_eq!(of(CommitmentType::Legacy), ChannelType::Other("legacy"));
+        assert_eq!(
+            of(CommitmentType::StaticRemoteKey),
+            ChannelType::Other("static_remotekey")
+        );
+        assert_eq!(
+            of(CommitmentType::ScriptEnforcedLease),
+            ChannelType::Other("script_enforced_lease")
+        );
+        assert_eq!(
+            of(CommitmentType::SimpleTaprootOverlay),
+            ChannelType::Other("taproot_overlay")
+        );
+        assert_eq!(
+            of(CommitmentType::UnknownCommitmentType),
+            ChannelType::Unknown
+        );
+        assert_eq!(channel_type(99), ChannelType::Unknown);
+    }
 
     #[test]
     fn mainnet_is_named_bitcoin() {

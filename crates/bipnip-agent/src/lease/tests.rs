@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bipnip_ln::NodeInfo;
+use bipnip_ln::{ChannelType, NodeInfo};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use lightning_invoice::{InvoiceBuilder, PaymentSecret};
@@ -27,6 +27,8 @@ pub(crate) struct Channel {
     pub(crate) confirmations: u32,
     /// Confirmed but never active, until a reconnect (#92).
     pub(crate) stalled: bool,
+    /// What the node reports: anchors, unless a test says otherwise.
+    pub(crate) channel_type: ChannelType,
 }
 
 #[derive(Default)]
@@ -406,6 +408,7 @@ impl LightningBackend for Node {
             announced: req.announce,
             confirmations: 0,
             stalled: false,
+            channel_type: ChannelType::Anchors,
         });
         if w.lose_open_answers > 0 {
             w.lose_open_answers -= 1;
@@ -429,6 +432,7 @@ impl LightningBackend for Node {
                 announced: c.announced,
                 confirmations: c.confirmations,
                 active: c.confirmations > 0 && !c.stalled,
+                channel_type: c.channel_type,
             })
             .collect())
     }
@@ -693,7 +697,7 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
     let (seller, buyer, world) = pair();
     let (b, _s) = locked(&seller, &buyer).await;
     let stranger = pubkey(&secret(9));
-    let push = |opener: &str, peer: &str, capacity_sat: u64, announced: bool| {
+    let typed = |opener: &str, peer: &str, capacity_sat: u64, announced: bool, kind| {
         let mut w = world.lock().expect("world");
         let outpoint = format!("{}:{}", "cd".repeat(32), w.channels.len());
         w.channels.push(Channel {
@@ -704,14 +708,31 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
             announced,
             confirmations: 6,
             stalled: false,
+            channel_type: kind,
         });
         outpoint
+    };
+    let push = |opener: &str, peer: &str, capacity_sat: u64, announced: bool| {
+        typed(opener, peer, capacity_sat, announced, ChannelType::Anchors)
     };
     let small = push(&seller.id(), &buyer.id(), 1_999_999, true);
     let private = push(&seller.id(), &buyer.id(), 2_000_000, false);
     let ours = push(&buyer.id(), &seller.id(), 2_000_000, true);
     let elsewhere = push(&stranger, &buyer.id(), 2_000_000, true);
+    // An offer can name only anchors or taproot (#91): no lease is for any other type, and a
+    // type the node does not report cannot be checked.
+    let (seller_id, buyer_id) = (seller.id(), buyer.id());
+    let of_type = |kind| typed(&seller_id, &buyer_id, 2_000_000, true, kind);
+    let legacy = of_type(ChannelType::Other("legacy"));
+    let remotekey = of_type(ChannelType::Other("static_remotekey"));
+    let unreported = of_type(ChannelType::Unknown);
     for (outpoint, what) in [
+        (legacy.as_str(), "a legacy channel"),
+        (remotekey.as_str(), "a static_remotekey channel"),
+        (
+            unreported.as_str(),
+            "a channel whose type the node does not report",
+        ),
         (small.as_str(), "capacity"),
         (private.as_str(), "unannounced"),
         (ours.as_str(), "funded by the buyer"),
@@ -721,9 +742,11 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
         let err = b.verify_channel(&buyer, outpoint).await.expect_err(what);
         assert!(matches!(err, LeaseStepError::Channel(_)), "{what}: {err}");
     }
-    // A larger channel than agreed is fine.
+    // A larger channel than agreed is fine, and so is a taproot one.
     let larger = push(&seller.id(), &buyer.id(), 2_500_000, true);
     assert!(b.verify_channel(&buyer, &larger).await.is_ok());
+    let taproot = of_type(ChannelType::Taproot);
+    assert!(b.verify_channel(&buyer, &taproot).await.is_ok());
 }
 
 #[tokio::test]
