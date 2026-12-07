@@ -59,8 +59,8 @@ use ldk_server_client::{
 
 use crate::hexutil::{hash32, node_key};
 use crate::{
-    BackendError, ChannelView, ClosedChannel, GraphChannel, HoldInvoiceRequest, HoldState,
-    InvoiceStatus, LightningBackend, NodeInfo, OpenRequest, PaymentState,
+    BackendError, ChannelType, ChannelView, ClosedChannel, GraphChannel, HoldInvoiceRequest,
+    HoldState, InvoiceStatus, LightningBackend, NodeInfo, OpenRequest, PaymentState,
 };
 
 /// Deadline for one RPC.
@@ -443,6 +443,12 @@ impl LightningBackend for LdkBackend {
                     announced: channel.is_announced,
                     confirmations: channel.confirmations.unwrap_or(0),
                     active: channel.is_usable,
+                    // Empty until the channel's negotiation settles its type.
+                    channel_type: if channel.channel_type.is_empty() {
+                        ChannelType::Unknown
+                    } else {
+                        ChannelType::from_feature_bits(channel.channel_type.keys().copied())
+                    },
                 })
             })
             .collect())

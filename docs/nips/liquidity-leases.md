@@ -39,7 +39,9 @@ unless noted):
 
 Implemented so far (`bipnip-core`, `lease`, `lease_message` and `lease_order`): `node`, `network`,
 `capacity`, `duration`, `fee`, `split`, `confs`, `announce`, `bond`, `rules` and the expiry. `fee_caps` and
-`channel_type` are not part of the v1 contract yet. The rules are not in the contract text: they decide who
+`channel_type` are not part of the v1 contract yet. Until the contract names a type, the buyer's agent takes
+an anchors or a taproot channel, the only types an offer can name, and refuses any other, or one whose type
+its node does not report. The rules are not in the contract text: they decide who
 may take the offer, not what is leased. The buyer's bond works as described under
 [The buyer's bond](#the-buyers-bond): the `bond` tag and the offer's `bond_sat` (0, or at least 1 000 sat,
 at most the smallest capacity on offer, announced channels only). The bond is not in the contract text:

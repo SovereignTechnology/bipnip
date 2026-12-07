@@ -151,6 +151,56 @@ pub struct ChannelView {
     pub confirmations: u32,
     /// True when the channel is open and usable.
     pub active: bool,
+    /// The channel's commitment type, as the node reports it.
+    pub channel_type: ChannelType,
+}
+
+/// A channel's commitment type. A lease offer can name only [`ChannelType::Anchors`] or
+/// [`ChannelType::Taproot`]; every other type is told by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelType {
+    /// Anchor outputs with zero-fee HTLC transactions (`option_anchors_zero_fee_htlc_tx`; LND's
+    /// `ANCHORS`).
+    Anchors,
+    /// Simple taproot channels (`option_simple_taproot`; LND's `SIMPLE_TAPROOT`).
+    Taproot,
+    /// Any other type: `legacy`, `static_remotekey`, `anchor_outputs` (anchors with fees on the
+    /// HTLC transactions), or LND's `script_enforced_lease` and `taproot_overlay`.
+    Other(&'static str),
+    /// The node does not report the type, or has not settled it yet.
+    Unknown,
+}
+
+impl ChannelType {
+    /// The type a negotiated `channel_type` names by its BOLT 9 feature bits, of either parity.
+    /// No bits is a legacy channel.
+    pub fn from_feature_bits(bits: impl IntoIterator<Item = u32>) -> Self {
+        let even: Vec<u32> = bits.into_iter().map(|bit| bit & !1).collect();
+        let has = |bit: u32| even.contains(&bit);
+        // 80 is the taproot channels draft's bit, 180 the staging bit LND signals.
+        if has(80) || has(180) {
+            Self::Taproot
+        } else if has(22) {
+            Self::Anchors
+        } else if has(20) {
+            Self::Other("anchor_outputs")
+        } else if has(12) {
+            Self::Other("static_remotekey")
+        } else {
+            Self::Other("legacy")
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Anchors => "anchors",
+            Self::Taproot => "taproot",
+            Self::Other(name) => name,
+            Self::Unknown => "not reported",
+        })
+    }
 }
 
 /// A public channel of some node, as the local node's graph knows it. This is what the rest of
@@ -302,6 +352,24 @@ mod tests {
             e.to_string(),
             "not supported by this backend: hold invoices"
         );
+    }
+
+    #[test]
+    fn channel_types_are_read_from_feature_bits_of_either_parity() {
+        let of = |bits: &[u32]| ChannelType::from_feature_bits(bits.iter().copied());
+        assert_eq!(of(&[12, 22]), ChannelType::Anchors);
+        assert_eq!(of(&[13, 23]), ChannelType::Anchors);
+        // scid_alias and zero-conf ride along without changing the type.
+        assert_eq!(of(&[12, 22, 46, 50]), ChannelType::Anchors);
+        assert_eq!(of(&[12, 180]), ChannelType::Taproot);
+        assert_eq!(of(&[181]), ChannelType::Taproot);
+        assert_eq!(of(&[80]), ChannelType::Taproot);
+        assert_eq!(of(&[12, 20]), ChannelType::Other("anchor_outputs"));
+        assert_eq!(of(&[12]), ChannelType::Other("static_remotekey"));
+        assert_eq!(of(&[]), ChannelType::Other("legacy"));
+        assert_eq!(of(&[46]), ChannelType::Other("legacy"));
+        assert_eq!(ChannelType::Unknown.to_string(), "not reported");
+        assert_eq!(of(&[12]).to_string(), "static_remotekey");
     }
 
     #[test]
