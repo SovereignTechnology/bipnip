@@ -23,9 +23,10 @@ use fedimint_tonic_lnd::lnrpc::channel_point::FundingTxid;
 use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
-    ClosedChannelsRequest, ConnectPeerRequest, GetInfoRequest, Initiator, Invoice,
-    InvoiceHtlcState, LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest,
-    PayReqString, Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest,
+    ClosedChannelsRequest, ConnectPeerRequest, DisconnectPeerRequest, GetInfoRequest, Initiator,
+    Invoice, InvoiceHtlcState, LightningAddress, ListChannelsRequest, ListPeersRequest,
+    NodeInfoRequest, OpenChannelRequest, PayReqString, Payment, PaymentHash,
+    PendingChannelsRequest, SignMessageRequest,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::tonic::{Code, Status};
@@ -449,6 +450,55 @@ impl LightningBackend for LndBackend {
         };
         let point = call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await?;
         outpoint(point.funding_txid, point.output_index)
+    }
+
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        node_key(remote_pubkey)?;
+        let mut c = self.client.clone();
+        // LND forgets a peer it is told to drop and never dials it again by itself. So where our
+        // node made the connection, it dials the same address afterwards; where the peer made
+        // it, the peer dials again, as it does for a peer it has a channel with.
+        let peers = call(
+            RPC_TIMEOUT,
+            c.lightning()
+                .list_peers(ListPeersRequest { latest_error: true }),
+        )
+        .await?;
+        let dial = peers
+            .peers
+            .iter()
+            .find(|p| p.pub_key == remote_pubkey && !p.inbound)
+            .map(|p| p.address.clone());
+        call(
+            RPC_TIMEOUT,
+            c.lightning().disconnect_peer(DisconnectPeerRequest {
+                pub_key: remote_pubkey.to_string(),
+            }),
+        )
+        .await?;
+        let Some(host) = dial else {
+            return Ok(());
+        };
+        let req = ConnectPeerRequest {
+            addr: Some(LightningAddress {
+                pubkey: remote_pubkey.to_string(),
+                host,
+            }),
+            // Persistent: LND dials in the background, and again whenever the peer drops.
+            perm: true,
+            timeout: 0,
+        };
+        // The disconnect finishes in the background; until it has, the peer is still connected.
+        let mut tries = 0;
+        loop {
+            match call(RPC_TIMEOUT, c.lightning().connect_peer(req.clone())).await {
+                Err(BackendError::Rejected(m)) if m.contains("already connected") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                done => return done.map(|_| ()),
+            }
+        }
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {

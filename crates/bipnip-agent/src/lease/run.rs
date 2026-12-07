@@ -57,6 +57,7 @@
 //! closed it. The buyer pays one completion invoice per lease: a second is taken only after the
 //! first expired with no payment for it out or made.
 
+use crate::stall::Stall;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -1491,6 +1492,8 @@ pub struct BuyerRun {
     channels_before: Vec<String>,
     outpoint: Option<String>,
     waiting_on: Option<String>,
+    /// How long the leased channel has been confirmed but not active (#92). Not stored.
+    stall: Stall,
     /// Our node binding event and node address, kept so the take can be sent again.
     binding: String,
     node_address: Option<String>,
@@ -1624,6 +1627,7 @@ impl BuyerRun {
             channels_before: record.channels_before,
             outpoint: record.outpoint,
             waiting_on: None,
+            stall: Stall::default(),
             binding: record.binding,
             node_address: record.node_address,
             bond_terms: record.bond_terms,
@@ -1680,6 +1684,7 @@ impl BuyerRun {
             channels_before,
             outpoint: None,
             waiting_on: None,
+            stall: Stall::default(),
             binding: request.binding,
             node_address: request.node_address,
             bond_terms: request.bond,
@@ -2010,7 +2015,13 @@ impl BuyerRun {
                 }])
             }
             Err(LeaseStepError::Channel(why)) => {
+                self.stall.clear();
                 self.waiting_on = Some(why);
+                Ok(Vec::new())
+            }
+            Err(LeaseStepError::Inactive) => {
+                let seller = self.lease.contract().seller_node.to_string();
+                self.waiting_on = Some(self.stall.nudge(backend, &seller, now).await);
                 Ok(Vec::new())
             }
             Err(e) => Err(e.into()),

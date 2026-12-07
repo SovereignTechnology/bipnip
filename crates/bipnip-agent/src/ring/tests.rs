@@ -2068,3 +2068,51 @@ async fn a_finished_ring_run_is_put_away_once_it_is_old() {
     assert!(dir.join("done").join(format!("{name}.json")).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_member_whose_channel_never_turns_active_has_its_node_reconnect() {
+    // As for a lease's buyer (#92): the channel opened to us is confirmed, but the two nodes
+    // stopped setting it up. After a wait our node reconnects to the previous member's.
+    use crate::stall::STALL_WAIT_SECS;
+
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let mut reports = Vec::new();
+    for (i, run) in runs.iter_mut().enumerate() {
+        let out = run
+            .tick(&table.members[i].node, NOW + 10)
+            .await
+            .expect("tick");
+        reports.push(out[0].clone());
+    }
+    let mut run = runs.remove(0);
+    table
+        .deliver(&mut run, 0, Table::relayed(&reports[2]))
+        .await
+        .expect("report to us");
+    table.confirm_all();
+    for c in table.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    let node = &table.members[0].node;
+    let reconnects = || table.world.lock().expect("world").reconnects;
+    let at = NOW + 40;
+    for now in [at, at + STALL_WAIT_SECS - 1] {
+        assert!(run.tick(node, now).await.expect("tick").is_empty());
+        assert_eq!(run.waiting_on(), Some("it is not active yet"));
+    }
+    assert_eq!(reconnects(), 0, "not before the wait");
+    assert!(
+        run.tick(node, at + STALL_WAIT_SECS)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(reconnects(), 1);
+    let out = run
+        .tick(node, at + STALL_WAIT_SECS + 1)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1, "our verification");
+    assert_eq!(run.waiting_on(), None);
+}

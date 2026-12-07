@@ -428,6 +428,14 @@ impl LightningBackend for ClnBackend {
         .map(|_| ())
     }
 
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        node_key(remote_pubkey)?;
+        // Core Lightning connects again by itself to a peer it has a channel with.
+        self.rpc("disconnect", json!({"id": remote_pubkey, "force": true}))
+            .await
+            .map(|_| ())
+    }
+
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         node_key(&req.remote_pubkey)?;
         if let Some(address) = &req.remote_addr {

@@ -43,8 +43,9 @@ use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::open_channel_request::Amount;
 use ldk_server_client::ldk_server_grpc::api::{
     Bolt11ReceiveRequest, Bolt11SendRequest, ConnectPeerRequest, DecodeInvoiceRequest,
-    GetNodeInfoRequest, GetPaymentDetailsRequest, GraphGetChannelRequest, GraphGetNodeRequest,
-    ListChannelsRequest, ListPaymentsRequest, OpenChannelRequest, SignMessageRequest,
+    DisconnectPeerRequest, GetNodeInfoRequest, GetPaymentDetailsRequest, GraphGetChannelRequest,
+    GraphGetNodeRequest, ListChannelsRequest, ListPaymentsRequest, ListPeersRequest,
+    OpenChannelRequest, SignMessageRequest,
 };
 use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description::Kind as DescriptionKind;
 use ldk_server_client::ldk_server_grpc::types::payment_kind::Kind as PaymentKindOf;
@@ -381,6 +382,32 @@ impl LightningBackend for LdkBackend {
             node_pubkey: remote_pubkey.to_string(),
             address: remote_addr.to_string(),
             persist: false,
+        };
+        call(self.client.connect_peer(request)).await.map(|_| ())
+    }
+
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        node_key(remote_pubkey)?;
+        // A disconnect also takes the peer out of the node's peer store, so the node would not
+        // dial it again. Where the store had it, with the address the node dials, it is put back
+        // and dialed; where it did not, the peer made the connection and dials again.
+        let peers = call(self.client.list_peers(ListPeersRequest {})).await?;
+        let dial = peers
+            .peers
+            .iter()
+            .find(|p| p.node_id == remote_pubkey && p.is_persisted)
+            .map(|p| p.address.clone());
+        call(self.client.disconnect_peer(DisconnectPeerRequest {
+            node_pubkey: remote_pubkey.to_string(),
+        }))
+        .await?;
+        let Some(address) = dial else {
+            return Ok(());
+        };
+        let request = ConnectPeerRequest {
+            node_pubkey: remote_pubkey.to_string(),
+            address,
+            persist: true,
         };
         call(self.client.connect_peer(request)).await.map(|_| ())
     }

@@ -106,6 +106,15 @@ impl Run {
         }
     }
 
+    /// What the run is waiting on, as it last looked. Kept in memory only, not with the run.
+    fn waiting_on(&self) -> Option<&str> {
+        match self {
+            Run::Seller(_) => None,
+            Run::Buyer(run) => run.waiting_on(),
+            Run::Ring(run) => run.waiting_on(),
+        }
+    }
+
     fn instance(&self) -> PublicKey {
         match self {
             Run::Seller(run) => run.instance(),
@@ -1665,6 +1674,10 @@ impl Engine {
                         value["under_way"] = json!(entry.halted.is_none() && !entry.run.watching());
                         if let Some(why) = &entry.halted {
                             value["halted"] = json!(why);
+                        }
+                        // Not stored: only the run the daemon holds knows it (#92).
+                        if let Some(why) = entry.run.waiting_on() {
+                            value["waiting_on"] = json!(why);
                         }
                     }
                     None => value["under_way"] = json!(false),

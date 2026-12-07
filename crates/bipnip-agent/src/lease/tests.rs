@@ -25,6 +25,8 @@ pub(crate) struct Channel {
     pub(crate) capacity_sat: u64,
     pub(crate) announced: bool,
     pub(crate) confirmations: u32,
+    /// Confirmed but never active, until a reconnect (#92).
+    pub(crate) stalled: bool,
 }
 
 #[derive(Default)]
@@ -32,6 +34,10 @@ pub(crate) struct World {
     pub(crate) invoices: HashMap<String, HoldState>,
     pub(crate) payments: HashMap<String, PaymentState>,
     pub(crate) channels: Vec<Channel>,
+    /// How often a node was asked to reconnect to a peer.
+    pub(crate) reconnects: u32,
+    /// Every reconnect fails, as on a node that cannot do it.
+    pub(crate) refuse_reconnects: bool,
     /// Payment hashes of plain (not hold) invoices: paying one settles it at once.
     plain: HashSet<String>,
     /// When the nodes' invoices are dated, unix seconds; [`NOW`] unless a test sets it (one
@@ -186,6 +192,9 @@ impl LightningBackend for NoHold {
     }
     async fn connect(&self, pubkey: &str, addr: &str) -> Result<(), BackendError> {
         self.0.connect(pubkey, addr).await
+    }
+    async fn reconnect(&self, pubkey: &str) -> Result<(), BackendError> {
+        self.0.reconnect(pubkey).await
     }
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         self.0.open_channel(req).await
@@ -361,6 +370,21 @@ impl LightningBackend for Node {
     async fn connect(&self, _: &str, _: &str) -> Result<(), BackendError> {
         Ok(())
     }
+    /// Sets up again every stalled channel with the peer, and counts the reconnect.
+    async fn reconnect(&self, remote: &str) -> Result<(), BackendError> {
+        let me = self.id();
+        let mut w = self.world.lock().expect("world");
+        if w.refuse_reconnects {
+            return Err(BackendError::Unsupported("reconnecting a peer"));
+        }
+        w.reconnects += 1;
+        for c in w.channels.iter_mut().filter(|c| {
+            (c.opener == me && c.peer == remote) || (c.peer == me && c.opener == remote)
+        }) {
+            c.stalled = false;
+        }
+        Ok(())
+    }
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
         if w.refuse_opens > 0 {
@@ -377,6 +401,7 @@ impl LightningBackend for Node {
             capacity_sat: req.capacity_sat,
             announced: req.announce,
             confirmations: 0,
+            stalled: false,
         });
         if w.lose_open_answers > 0 {
             w.lose_open_answers -= 1;
@@ -399,7 +424,7 @@ impl LightningBackend for Node {
                 local_initiator: c.opener == me,
                 announced: c.announced,
                 confirmations: c.confirmations,
-                active: c.confirmations > 0,
+                active: c.confirmations > 0 && !c.stalled,
             })
             .collect())
     }
@@ -674,6 +699,7 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
             capacity_sat,
             announced,
             confirmations: 6,
+            stalled: false,
         });
         outpoint
     };

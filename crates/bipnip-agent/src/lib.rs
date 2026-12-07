@@ -14,3 +14,4 @@ pub mod relay;
 pub mod ring;
 pub mod ring_wire;
 pub mod secretfile;
+pub mod stall;

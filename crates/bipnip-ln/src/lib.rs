@@ -266,6 +266,15 @@ pub trait LightningBackend: Send + Sync {
     /// Connects to a peer.
     async fn connect(&self, remote_pubkey: &str, remote_addr: &str) -> Result<(), BackendError>;
 
+    /// Drops the connection to a peer the node has a channel with, and connects again: dialed by
+    /// the node where it made the connection, by the peer where the peer made it. Both sides then
+    /// set their channels up afresh: the way out for a channel two nodes stopped moving on,
+    /// confirmed but never active (#92). A backend without it answers `Unsupported`.
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        let _ = remote_pubkey;
+        Err(BackendError::Unsupported("reconnecting a peer"))
+    }
+
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
 

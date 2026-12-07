@@ -8,7 +8,8 @@
 //! comma-separated).
 //!
 //! What a backend may lack, and the run then says so and goes on: hold invoices as the payee,
-//! `graph_channels` and `closed_channel` (each by answering `BackendError::Unsupported`).
+//! `graph_channels`, `closed_channel` and `reconnect` (each by answering
+//! `BackendError::Unsupported`).
 //! Everything else is required, and a backend that does offer hold invoices must pass every hold
 //! step.
 //!
@@ -46,6 +47,26 @@ fn mine(n: u32) {
 
 fn step(name: &str) {
     println!("STEP {name}");
+}
+
+/// After a reconnect: the channel between `a` and `b` went down with the connection. Looks only
+/// once the drop has had time to show (else an active channel proves nothing), then waits for
+/// both sides to call it active again.
+async fn active_again(
+    a: &dyn LightningBackend,
+    a_key: &str,
+    b: &dyn LightningBackend,
+    b_key: &str,
+) {
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (side, node, peer) in [("A", a, b_key), ("B", b, a_key)] {
+        until(&format!("channel active again on {side}"), 120, || async {
+            node.channels_with(peer)
+                .await
+                .is_ok_and(|c| c.iter().any(|c| c.active))
+        })
+        .await;
+    }
 }
 
 async fn until<F, Fut>(what: &str, secs: u64, mut f: F)
@@ -387,6 +408,28 @@ async fn main() {
         on_a.confirmations >= 6 && on_b.confirmations >= 6,
         "{on_a:?} {on_b:?}"
     );
+
+    step("reconnect: B drops A, which dialed it, and A dials again, as a seller does (#92)");
+    match b.reconnect(&ia.node_pubkey).await {
+        Err(BackendError::Unsupported(why)) => {
+            println!("  not supported by B's backend ({why}); skipped");
+        }
+        done => {
+            done.expect("reconnect");
+            active_again(a, &ia.node_pubkey, b, &ib.node_pubkey).await;
+        }
+    }
+
+    step("reconnect: A drops B, the node it dialed, and dials it again (#92)");
+    match a.reconnect(&ib.node_pubkey).await {
+        Err(BackendError::Unsupported(why)) => {
+            println!("  not supported by A's backend ({why}); skipped");
+        }
+        done => {
+            done.expect("reconnect");
+            active_again(a, &ia.node_pubkey, b, &ib.node_pubkey).await;
+        }
+    }
 
     step("hold invoice on the payer's hash: held without the preimage, then settled with it");
     let hold = HoldInvoiceRequest {

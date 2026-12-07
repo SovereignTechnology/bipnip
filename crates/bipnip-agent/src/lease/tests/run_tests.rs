@@ -26,6 +26,7 @@ use crate::lease::{
     DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
 };
 use crate::lease_wire::{self, Incoming, WireError};
+use crate::stall::STALL_WAIT_SECS;
 
 mod link_tests;
 mod store_tests;
@@ -547,6 +548,110 @@ fn wire(out: &[Outgoing]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[tokio::test]
+async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconnect() {
+    // Two nodes can lose the exchange that makes a confirmed channel usable, and then wait on
+    // each other for good (soak run 4: Core Lightning waiting on LND's reestablish for five
+    // hours). The buyer's agent asks its node to reconnect to the seller's after a wait (#92).
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await
+        .expect("peer key");
+    stage
+        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
+        .await
+        .expect("peer key");
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let report = stage.open(&mut seller).await;
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    stage.confirm(&seller);
+    for c in stage.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    let reconnects = || stage.world.lock().expect("world").reconnects;
+    for now in [NOW, NOW + STALL_WAIT_SECS - 1] {
+        assert!(
+            buyer
+                .tick(&stage.buyer_node, now)
+                .await
+                .expect("tick")
+                .is_empty()
+        );
+        assert_eq!(buyer.state(), BuyerState::Verifying);
+        assert_eq!(buyer.waiting_on(), Some("it is not active yet"));
+    }
+    assert_eq!(reconnects(), 0, "not before the wait");
+    // The wait is over: the node reconnects, and the channel is set up again.
+    let at = NOW + STALL_WAIT_SECS;
+    assert!(
+        buyer
+            .tick(&stage.buyer_node, at)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(reconnects(), 1);
+    assert!(
+        buyer
+            .waiting_on()
+            .is_some_and(|why| why.contains("reconnected"))
+    );
+    let out = buyer.tick(&stage.buyer_node, at + 1).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Released);
+    assert!(matches!(out.as_slice(), [Outgoing::ToPeer { .. }]));
+
+    // A node that cannot reconnect says so, and is asked again only after another wait.
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await
+        .expect("peer key");
+    stage
+        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
+        .await
+        .expect("peer key");
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let report = stage.open(&mut seller).await;
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    stage.confirm(&seller);
+    for c in stage.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    stage.world.lock().expect("world").refuse_reconnects = true;
+    for now in [NOW, NOW + STALL_WAIT_SECS] {
+        buyer.tick(&stage.buyer_node, now).await.expect("tick");
+    }
+    assert!(
+        buyer
+            .waiting_on()
+            .is_some_and(|why| why.contains("could not reconnect")),
+        "{:?}",
+        buyer.waiting_on()
+    );
+    buyer
+        .tick(&stage.buyer_node, NOW + 2 * STALL_WAIT_SECS - 1)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.waiting_on(), Some("it is not active yet"));
+    buyer
+        .tick(&stage.buyer_node, NOW + 2 * STALL_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert!(
+        buyer
+            .waiting_on()
+            .is_some_and(|why| why.contains("could not reconnect"))
+    );
+    assert_eq!(buyer.state(), BuyerState::Verifying);
 }
 
 #[tokio::test]
