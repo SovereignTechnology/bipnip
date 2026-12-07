@@ -383,6 +383,15 @@ async fn main() {
     );
     assert!(on_a.local_initiator && !on_b.local_initiator);
     assert!(on_a.announced && on_b.announced);
+    // Both nodes report the type, and it is one a lease can be for (#91).
+    assert_eq!(on_a.channel_type, on_b.channel_type, "{on_a:?} {on_b:?}");
+    assert!(
+        matches!(
+            on_a.channel_type,
+            bipnip_ln::ChannelType::Anchors | bipnip_ln::ChannelType::Taproot
+        ),
+        "{on_a:?}"
+    );
     assert!(
         on_a.confirmations >= 6 && on_b.confirmations >= 6,
         "{on_a:?} {on_b:?}"
