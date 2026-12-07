@@ -208,6 +208,8 @@ wait_until 120 synced carol || { log "carol did not sync"; tail -20 "$W/carol/ln
 log "instance: settings and start"
 read -r INSTANCE_NSEC INSTANCE_PUB < <("$C/target/release/test-key")
 mkdir -p "$W/instance"
+# The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read (#16).
+install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
 # The daemon's own template, with this run's node, relay, key and database. The price source is
 # pointed at a closed local port: this run makes no outside calls and trades no fiat.
 python3 - "$W/bipnipd/settings.tpl.toml" "$W/instance/settings.toml" <<PY
@@ -215,7 +217,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 values = {
     "lnd_cert_file": "'$W/carol/tls.cert'",
-    "lnd_macaroon_file": "'$(mac carol)'",
+    "lnd_macaroon_file": "'$W/instance/admin.macaroon'",
     "lnd_grpc_host": "'https://127.0.0.1:${RPC[carol]}'",
     "nsec_privkey": "'$INSTANCE_NSEC'",
     "relays": "['ws://127.0.0.1:7777']",
