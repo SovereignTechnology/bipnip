@@ -104,6 +104,12 @@ A binding carried in a message must verify and bind that node, on that network, 
 sent the message. That shows the node once vouched for the key; a receiver that can reach relays still
 looks for a newer revocation.
 
+A seller with no answer to its `lease-offer` sends it again while the offer can be taken: unchanged,
+from the same identity and trade key, under the same request id. An instance that was down when the
+first copy reached the relays never reads it. The instance answers a repeat with the order its first
+copy made, so a repeat never makes a second order, and refuses it (`not_allowed_by_status`) once that
+order has ended, or was never taken and has expired.
+
 ## Flow
 
 All messages are Mostro protocol v2 messages (kind 14, NIP-44) unless marked *peer*, which go directly

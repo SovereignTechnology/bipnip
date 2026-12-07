@@ -1483,7 +1483,7 @@ impl Engine {
         self.policy.save_grant(&grant).map_err(internal)?;
         let report = match (&mut run, &first) {
             (Run::Seller(run), First::Lease(first)) => {
-                launch_seller(run, first, &link, &self.leases).await
+                launch_seller(run, first, &link, &self.leases, now).await
             }
             (Run::Buyer(run), First::Lease(first)) => {
                 launch_buyer(run, first, &link, &self.leases).await
