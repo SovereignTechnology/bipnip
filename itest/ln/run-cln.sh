@@ -98,7 +98,8 @@ for n in alice bob; do
     --bitcoind.rpchost=127.0.0.1:18443 --bitcoind.rpcuser=itest --bitcoind.rpcpass=itest \
     --bitcoind.zmqpubrawblock=tcp://127.0.0.1:28332 --bitcoind.zmqpubrawtx=tcp://127.0.0.1:28333 \
     --noseedbackup --rpclisten=127.0.0.1:${RPC[$n]} --restlisten=127.0.0.1:${REST[$n]} \
-    --listen=127.0.0.1:${P2P[$n]} --alias="$n" --trickledelay=1000 > "$W/$n/lnd.log" 2>&1 &
+    --listen=127.0.0.1:${P2P[$n]} --alias="$n" --trickledelay=1000 --debuglevel=info,SRVR=debug \
+    > "$W/$n/lnd.log" 2>&1 &
 done
 lnc() { local n=$1; shift; lncli --lnddir="$W/$n" --network=regtest --rpcserver=127.0.0.1:${RPC[$n]} "$@"; }
 synced() { [ "$(lnc "$1" getinfo | jget synced_to_chain)" = "True" ]; }
@@ -113,11 +114,31 @@ start_cln() { # name, extra options...
     --bitcoin-rpcconnect=127.0.0.1 --bitcoin-rpcport=18443 --bitcoin-rpcuser=itest \
     --bitcoin-rpcpassword=itest --bitcoin-cli="$W/bin/bitcoin-cli" \
     --addr=127.0.0.1:${CP2P[$n]} --alias="$n" --grpc-port=${CGRPC[$n]} \
-    --plugin="$HOLD" --hold-grpc-port=-1 "$@"
+    --plugin="$HOLD" --hold-grpc-port=-1 --log-level=debug "$@"
 }
 clc() { local n=$1; shift; lightning-cli --network=regtest --lightning-dir="$W/$n" "$@"; }
 cln_sock() { echo "$W/$1/regtest/lightning-rpc"; }
 cln_dump() { for n in carol frank; do tail -"${1:-40}" "$W/$n/log" 2>/dev/null | cut -c1-300 | sed "s/^/  $n: /"; done; }
+# For a failure about a connection: what each node knows of its peers and channels, and what it
+# logged about connecting and reestablishing.
+peer_dump() {
+  for n in carol frank; do
+    clc "$n" listpeerchannels 2>/dev/null | python3 -c 'import json,sys
+for c in json.load(sys.stdin).get("channels", []):
+    print("  " + sys.argv[1] + " channel:", c.get("peer_id", "")[:16], c.get("state"),
+          "connected" if c.get("peer_connected") else "NOT connected", (c.get("status") or ["-"])[-1][:200])' "$n"
+    grep -iE 'connect|reestablish|peer_in|peer_out' "$W/$n/log" 2>/dev/null | tail -30 | cut -c1-260 | sed "s/^/  $n: /"
+  done
+  for n in alice bob; do
+    lnc "$n" listpeers 2>/dev/null | python3 -c 'import json,sys
+for p in json.load(sys.stdin).get("peers", []):
+    print("  " + sys.argv[1] + " peer:", p["pub_key"][:16], "inbound" if p.get("inbound") else "outbound", p.get("address"))' "$n"
+    lnc "$n" listchannels 2>/dev/null | python3 -c 'import json,sys
+for c in json.load(sys.stdin).get("channels", []):
+    print("  " + sys.argv[1] + " channel:", c["remote_pubkey"][:16], "active" if c.get("active") else "NOT active")' "$n"
+    grep -iE 'disconnect|persistent|connection|reestablish|backoff|peer has been|offline' "$W/$n/lnd.log" 2>/dev/null | tail -40 | cut -c1-260 | sed "s/^/  $n: /"
+  done
+}
 for n in carol frank; do
   mkdir -p "$W/$n"
   # The developer switches only make a regtest run quicker (the chain is polled every second and
@@ -168,14 +189,14 @@ A_BACKEND=lnd A_ADDR=https://127.0.0.1:${RPC[alice]} A_CERT=$W/alice/tls.cert A_
 B_BACKEND=cln B_ADDR=$(cln_sock carol) \
 B_P2P=127.0.0.1:${CP2P[carol]} HASHES="$(pair),$(pair),$(pair)" \
 MINE="$W/mine.sh" CLOSE="$W/close-alice.sh" \
-  "$C/target/release/ln-conformance" || { cln_dump 60; fail "conformance with a Core Lightning payee"; }
+  "$C/target/release/ln-conformance" || { cln_dump 60; peer_dump; fail "conformance with a Core Lightning payee"; }
 
 log "conformance 2: Core Lightning pays (frank), LND is paid (bob)"
 A_BACKEND=cln A_ADDR=$(cln_sock frank) \
 B_BACKEND=lnd B_ADDR=https://127.0.0.1:${RPC[bob]} B_CERT=$W/bob/tls.cert B_MAC=$(mac bob) \
 B_P2P=127.0.0.1:${P2P[bob]} HASHES="$(pair),$(pair),$(pair)" \
 MINE="$W/mine.sh" CLOSE="$W/close-frank.sh" \
-  "$C/target/release/ln-conformance" || { cln_dump 60; fail "conformance with a Core Lightning payer"; }
+  "$C/target/release/ln-conformance" || { cln_dump 60; peer_dump; fail "conformance with a Core Lightning payer"; }
 
 log "lease end to end: an LND buyer (alice), a Core Lightning seller (carol)"
 A_BACKEND=lnd A_ADDR=https://127.0.0.1:${RPC[alice]} A_CERT=$W/alice/tls.cert A_MAC=$(mac alice) \

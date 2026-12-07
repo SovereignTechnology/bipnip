@@ -33,7 +33,7 @@
 //! another. A message no relay took is kept with the run and sent again
 //! ([`crate::ring::link`]).
 
-use crate::stall::Stall;
+use crate::stall::{Dial, Stall};
 use bipnip_ln::{InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
@@ -234,6 +234,8 @@ pub struct RingRun {
     waiting_on: Option<String>,
     /// How long the channel opened to us has been confirmed but not active (#92). Not stored.
     stall: Stall,
+    /// When we last dialed the next member's node over our channel not active (#92). Not stored.
+    dial: Dial,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -349,6 +351,7 @@ impl RingRun {
             outcome_sent: false,
             waiting_on: None,
             stall: Stall::default(),
+            dial: Dial::default(),
         }
     }
 
@@ -823,6 +826,7 @@ impl RingRun {
             outcome_sent: record.outcome_sent,
             waiting_on: None,
             stall: Stall::default(),
+            dial: Dial::default(),
         })
     }
 
@@ -1216,6 +1220,24 @@ impl RingRun {
             };
             self.out_outpoint = Some(outpoint.clone());
             out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+        }
+
+        // Until the next member has verified the channel we opened to it: its node may drop the
+        // connection to set the channel up again, and only we know where to dial (#92).
+        if let (Some(outpoint), false) = (self.out_outpoint.clone(), self.out_confirmed) {
+            let address = ring
+                .position(&next)
+                .and_then(|position| roster.seats.get(position))
+                .and_then(|seat| seat.node_address.clone());
+            self.dial
+                .keep(
+                    backend,
+                    &next.to_string(),
+                    address.as_deref(),
+                    &outpoint,
+                    now,
+                )
+                .await;
         }
 
         if let (Some(outpoint), false) = (self.in_outpoint.clone(), self.in_confirmed) {

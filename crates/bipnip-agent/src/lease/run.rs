@@ -57,7 +57,7 @@
 //! closed it. The buyer pays one completion invoice per lease: a second is taken only after the
 //! first expired with no payment for it out or made.
 
-use crate::stall::Stall;
+use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -343,6 +343,8 @@ pub struct SellerRun {
     order_id: Option<Uuid>,
     buyer_trade: Option<PublicKey>,
     buyer_addr: Option<String>,
+    /// When we last dialed the buyer's node over a channel not active (#92). Not stored.
+    dial: Dial,
     lease: Option<SellerLease>,
     /// Funding outpoints of the channels our node had with the buyer before we opened one.
     channels_before: Vec<String>,
@@ -461,6 +463,7 @@ impl SellerRun {
             order_id: None,
             buyer_trade: None,
             buyer_addr: None,
+            dial: Dial::default(),
             lease: None,
             channels_before: Vec::new(),
             outpoint: None,
@@ -591,6 +594,7 @@ impl SellerRun {
             order_id,
             buyer_trade: record.buyer_trade.as_deref().map(stored_key).transpose()?,
             buyer_addr: record.buyer_addr,
+            dial: Dial::default(),
             lease,
             channels_before: record.channels_before,
             outpoint: record.outpoint,
@@ -1187,6 +1191,14 @@ impl SellerRun {
                 }
                 if self.bond_owed {
                     return self.claim_bond(&lease, order_id, backend).await;
+                }
+                // The buyer's node may drop the connection to set a stalled channel up again, and
+                // only we know where to dial (#92).
+                if let Some(outpoint) = self.outpoint.clone() {
+                    let buyer = lease.contract().buyer_node.to_string();
+                    self.dial
+                        .keep(backend, &buyer, self.buyer_addr.as_deref(), &outpoint, now)
+                        .await;
                 }
                 Ok(Vec::new())
             }

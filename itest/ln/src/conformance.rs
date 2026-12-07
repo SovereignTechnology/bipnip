@@ -409,13 +409,22 @@ async fn main() {
         "{on_a:?} {on_b:?}"
     );
 
-    step("reconnect: B drops A, which dialed it, and A dials again, as a seller does (#92)");
+    step(
+        "reconnect: B drops A, which dialed it, and A dials B again, as a seller's agent does (#92)",
+    );
     match b.reconnect(&ia.node_pubkey).await {
         Err(BackendError::Unsupported(why)) => {
             println!("  not supported by B's backend ({why}); skipped");
         }
         done => {
             done.expect("reconnect");
+            // A's node may not dial again by itself: LND forgets the address it dialed once the
+            // peer's node announcement names none. So the agent of the node that opened the
+            // channel dials the address the peer gave.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            a.connect(&ib.node_pubkey, &env("B_P2P"))
+                .await
+                .expect("dial B again");
             active_again(a, &ia.node_pubkey, b, &ib.node_pubkey).await;
         }
     }

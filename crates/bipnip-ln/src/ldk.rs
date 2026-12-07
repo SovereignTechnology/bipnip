@@ -390,7 +390,7 @@ impl LightningBackend for LdkBackend {
         node_key(remote_pubkey)?;
         // A disconnect also takes the peer out of the node's peer store, so the node would not
         // dial it again. Where the store had it, with the address the node dials, it is put back
-        // and dialed; where it did not, the peer made the connection and dials again.
+        // and dialed; where it did not, the peer made the connection, and its side dials again.
         let peers = call(self.client.list_peers(ListPeersRequest {})).await?;
         let dial = peers
             .peers

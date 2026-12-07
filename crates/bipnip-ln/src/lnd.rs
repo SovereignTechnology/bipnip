@@ -457,7 +457,7 @@ impl LightningBackend for LndBackend {
         let mut c = self.client.clone();
         // LND forgets a peer it is told to drop and never dials it again by itself. So where our
         // node made the connection, it dials the same address afterwards; where the peer made
-        // it, the peer dials again, as it does for a peer it has a channel with.
+        // it, the peer's side dials again (its agent knows the address).
         let peers = call(
             RPC_TIMEOUT,
             c.lightning()

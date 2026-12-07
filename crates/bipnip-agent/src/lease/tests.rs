@@ -38,6 +38,8 @@ pub(crate) struct World {
     pub(crate) reconnects: u32,
     /// Every reconnect fails, as on a node that cannot do it.
     pub(crate) refuse_reconnects: bool,
+    /// Every connect a node was asked for: the peer and the address dialed.
+    pub(crate) dials: Vec<(String, String)>,
     /// Payment hashes of plain (not hold) invoices: paying one settles it at once.
     plain: HashSet<String>,
     /// When the nodes' invoices are dated, unix seconds; [`NOW`] unless a test sets it (one
@@ -367,7 +369,9 @@ impl LightningBackend for Node {
             w.clock.unwrap_or(NOW),
         ))
     }
-    async fn connect(&self, _: &str, _: &str) -> Result<(), BackendError> {
+    async fn connect(&self, peer: &str, address: &str) -> Result<(), BackendError> {
+        let mut w = self.world.lock().expect("world");
+        w.dials.push((peer.to_string(), address.to_string()));
         Ok(())
     }
     /// Sets up again every stalled channel with the peer, and counts the reconnect.

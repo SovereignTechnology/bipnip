@@ -26,7 +26,7 @@ use crate::lease::{
     DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
 };
 use crate::lease_wire::{self, Incoming, WireError};
-use crate::stall::STALL_WAIT_SECS;
+use crate::stall::{DIAL_GAP_SECS, STALL_WAIT_SECS};
 
 mod link_tests;
 mod store_tests;
@@ -652,6 +652,71 @@ async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconne
             .is_some_and(|why| why.contains("could not reconnect"))
     );
     assert_eq!(buyer.state(), BuyerState::Verifying);
+}
+
+#[tokio::test]
+async fn a_seller_dials_the_buyer_while_their_channel_is_not_active() {
+    // A buyer's node that dropped the connection to set a stalled channel up again may know no
+    // address to dial back, and the seller's node may not dial again by itself: LND forgets the
+    // address it dialed once the buyer's node announces none. So the seller's agent dials the
+    // address the buyer gave in its take, while the channel is confirmed but not active (#92).
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    stage
+        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
+        .await
+        .expect("peer key");
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    stage.open(&mut seller).await;
+    stage.confirm(&seller);
+    let dials = || stage.world.lock().expect("world").dials.clone();
+    let buyer_dialed = (stage.buyer_node.id(), "203.0.113.7:9735".to_string());
+
+    // Active: nothing to dial.
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert!(dials().is_empty());
+
+    for c in stage.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    for (now, expected) in [
+        (NOW + 1, 1),
+        (NOW + DIAL_GAP_SECS, 1),
+        (NOW + 1 + DIAL_GAP_SECS, 2),
+    ] {
+        assert!(
+            seller
+                .tick(&stage.seller_node, now)
+                .await
+                .expect("tick")
+                .is_empty()
+        );
+        assert_eq!(dials().len(), expected, "at {now}");
+    }
+    assert!(
+        dials().iter().all(|dial| *dial == buyer_dialed),
+        "{:?}",
+        dials()
+    );
+    assert_eq!(seller.state(), SellerState::Opened);
+
+    // Active again: no more dials.
+    for c in stage.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = false;
+    }
+    seller
+        .tick(&stage.seller_node, NOW + 1 + 2 * DIAL_GAP_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(dials().len(), 2);
 }
 
 #[tokio::test]

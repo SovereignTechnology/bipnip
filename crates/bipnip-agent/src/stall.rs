@@ -46,3 +46,52 @@ impl Stall {
         }
     }
 }
+
+/// How often the node that opened a channel dials its peer while the channel is not active.
+pub const DIAL_GAP_SECS: u64 = 60;
+
+/// The other side of a stall. The peer's node may drop the connection to set the channel up
+/// again and know no address to dial back (the connection was its peer's), and the node that
+/// opened the channel may not dial again by itself: LND forgets the address it dialed once the
+/// peer's node announcement names none (#92). So the agent of the node that opened the channel
+/// dials the address the peer gave, while the channel is confirmed but not active. Kept in
+/// memory only.
+#[derive(Debug, Default, Clone)]
+pub struct Dial {
+    at: Option<u64>,
+}
+
+impl Dial {
+    /// At `now`: if our channel with `peer` funded at `outpoint` is confirmed but not active,
+    /// dials `address`, at most every [`DIAL_GAP_SECS`]. A node connected already says so; a dial that failed is
+    /// tried again after the gap.
+    pub async fn keep(
+        &mut self,
+        backend: &dyn LightningBackend,
+        peer: &str,
+        address: Option<&str>,
+        outpoint: &str,
+        now: u64,
+    ) {
+        let Some(address) = address else {
+            return;
+        };
+        if self
+            .at
+            .is_some_and(|at| now < at.saturating_add(DIAL_GAP_SECS))
+        {
+            return;
+        }
+        let Ok(channels) = backend.channels_with(peer).await else {
+            return;
+        };
+        if !channels
+            .iter()
+            .any(|c| c.funding_outpoint == outpoint && c.confirmations > 0 && !c.active)
+        {
+            return;
+        }
+        self.at = Some(now);
+        let _ = backend.connect(peer, address).await;
+    }
+}
