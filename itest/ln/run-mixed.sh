@@ -39,7 +39,7 @@ HOLD_V=v0.3.3
 HOLD_SHA=f9d916430fb70a3d75089f2d1b88d5d71d4987ef79933035978c1f44aab84be5
 LDK_SERVER_REV=d7e7a2e708664af922c53c786ad6a5df622f5dd8
 # The instance: the same revision run-lnd.sh uses.
-BIPNIPD_REV=028099e547a30a929fe0dcee36ef4d15d19a3b43
+BIPNIPD_REV=c045ca9273d6eabc2de04d24970aad643cc47fb5
 
 log "tools"
 export DEBIAN_FRONTEND=noninteractive
@@ -183,6 +183,8 @@ wait_until 30 grep -q listening "$W/relay.log"
 log "instance: settings and start"
 read -r INSTANCE_NSEC INSTANCE_PUB < <("$C/target/release/test-key")
 mkdir -p "$W/instance"
+# The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read (#16).
+install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
 # The daemon's own template, with this run's node, relay, key and database. The price source is
 # pointed at a closed local port: this run makes no outside calls and trades no fiat.
 python3 - "$W/bipnipd/settings.tpl.toml" "$W/instance/settings.toml" <<PY
@@ -190,7 +192,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 values = {
     "lnd_cert_file": "'$W/carol/tls.cert'",
-    "lnd_macaroon_file": "'$(mac carol)'",
+    "lnd_macaroon_file": "'$W/instance/admin.macaroon'",
     "lnd_grpc_host": "'https://127.0.0.1:${RPC[carol]}'",
     "nsec_privkey": "'$INSTANCE_NSEC'",
     "relays": "['ws://127.0.0.1:7777']",

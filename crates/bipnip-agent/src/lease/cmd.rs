@@ -213,7 +213,7 @@ pub async fn offer(
     // Buyers look the binding up on the relays before they take the offer.
     relay::publish(&binding, &session.config.relays).await?;
     let store = store(session.config)?;
-    let report = launch_seller(&mut run, &first, &link, &store)
+    let report = launch_seller(&mut run, &first, &link, &store, unix_now())
         .await
         .map_err(|e| e.to_string())?;
     owed_note(&report, "the offer");
