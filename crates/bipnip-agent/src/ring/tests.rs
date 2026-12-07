@@ -1360,14 +1360,21 @@ async fn a_member_owed_a_bond_claims_the_exact_payout_and_sees_it_paid_on_its_ow
     assert!(run.tick(node, NOW + 30).await.expect("tick").is_empty());
     assert!(!run.finished());
 
-    // The instance refuses the claim (it has not settled the bond yet): a new one goes out, but
-    // not at once.
-    let refusal = RingIncoming::Refused {
+    // A late refusal of another message of the ring (a repeated channel report carries no
+    // request id) leaves the claim alone: the instance may be paying it (CodeRabbit on #89).
+    let claim_request = out[0].get_inner_message_kind().request_id;
+    assert!(claim_request.is_some(), "the claim goes under a request id");
+    let refusal = |request_id| RingIncoming::Refused {
         order_id: Some(table.order_id),
-        request_id: None,
+        request_id,
         reason: Some(CantDoReason::NotAllowedByStatus),
     };
-    let refused = table.deliver(&mut run, 0, refusal).await;
+    let refused = table.deliver(&mut run, 0, refusal(None)).await;
+    assert!(matches!(refused, Err(RingRunError::Refused(_))));
+    assert_eq!(run.owed_status(), "claimed");
+    // The instance refuses the claim (it has not settled the bond yet): a new one goes out, but
+    // not at once.
+    let refused = table.deliver(&mut run, 0, refusal(claim_request)).await;
     assert!(matches!(refused, Err(RingRunError::Refused(_))));
     assert_eq!(run.owed_status(), "owed");
     assert!(run.tick(node, NOW + 30).await.expect("tick").is_empty());
@@ -1832,7 +1839,9 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         as_json(&run.repeats(identity, later).expect("repeats")),
         as_json(std::slice::from_ref(verification))
     );
-    // Past the window the instance refuses edge reports: none goes out again.
+    // Past the window the instance refuses edge reports: none goes out again, and a step has
+    // nothing to do for them.
+    assert!(!run.send_again_due(ring.window_ends_at()));
     assert!(
         run.repeats(identity, ring.window_ends_at())
             .expect("repeats")

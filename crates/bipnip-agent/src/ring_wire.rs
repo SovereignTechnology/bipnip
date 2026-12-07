@@ -135,10 +135,11 @@ pub fn edge_verified(
 }
 
 /// Our invoice for a bond we are owed: the member that should have opened to us lost its own.
-pub fn bond_claim(order_id: Uuid, ring: &Ring, invoice: &str) -> Message {
+/// Under `request_id`, which the instance names when it refuses the claim.
+pub fn bond_claim(order_id: Uuid, ring: &Ring, invoice: &str, request_id: Option<u64>) -> Message {
     ring_message(
         Some(order_id),
-        None,
+        request_id,
         Action::RingBondClaim,
         RingPayload::Invoice(RingInvoice {
             ring_id: ring.id(),

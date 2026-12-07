@@ -423,13 +423,19 @@ impl RingRun {
         }
     }
 
-    /// What the instance must still act on of what this member sent: its commit while no bond
-    /// invoice shows the instance holds every commit, its channel report until the next member's
-    /// verification comes back, and its own verification while the ring is open.
-    fn owed_to_instance(&self) -> Vec<Action> {
+    /// What the instance must still act on at `now` of what this member sent: its commit while
+    /// no bond invoice shows the instance holds every commit, its channel report until the next
+    /// member's verification comes back, and its own verification while the ring is open. Edge
+    /// reports only before the window ends: the instance refuses them after it.
+    fn owed_to_instance(&self, now: u64) -> Vec<Action> {
+        let window_open = self
+            .roster
+            .as_ref()
+            .and_then(|roster| Ring::parse(&roster.ring).ok())
+            .is_some_and(|ring| now < ring.window_ends_at());
         match self.state {
             RingState::Committed if self.bond.is_none() => vec![Action::RingCommit],
-            RingState::Open => {
+            RingState::Open if window_open => {
                 let mut owed = Vec::new();
                 if self.out_outpoint.is_some() && !self.out_confirmed {
                     owed.push(Action::RingEdgeOpened);
@@ -464,18 +470,16 @@ impl RingRun {
     pub fn send_again_due(&self, now: u64) -> bool {
         self.unsent.is_empty()
             && self
-                .owed_to_instance()
+                .owed_to_instance(now)
                 .iter()
                 .any(|action| self.due(action, now))
     }
 
     /// The messages due again at `now` (unix seconds), made again: the commit, signed with
-    /// `identity`; our channel report; our verification. Edge reports only before the window
-    /// ends: the instance refuses them after it, and a refusal that reached a ring already
-    /// closed as partial would drop an unpaid bond claim.
+    /// `identity`; our channel report; our verification. No edge report once the window ended.
     pub fn repeats(&self, identity: &Keys, now: u64) -> Result<Vec<Message>, RingRunError> {
         let due: Vec<Action> = self
-            .owed_to_instance()
+            .owed_to_instance(now)
             .into_iter()
             .filter(|action| self.due(action, now))
             .collect();
@@ -486,17 +490,16 @@ impl RingRun {
             return Ok(Vec::new());
         };
         let ring = roster.validate()?;
-        let open = now < ring.window_ends_at();
         let mut out = Vec::new();
         for action in due {
             match (action, &self.out_outpoint, &self.in_outpoint) {
                 (Action::RingCommit, _, _) => {
                     out.push(ring_wire::commit(order_id, &ring, identity));
                 }
-                (Action::RingEdgeOpened, Some(outpoint), _) if open => {
+                (Action::RingEdgeOpened, Some(outpoint), _) => {
                     out.push(ring_wire::edge_opened(order_id, &ring, outpoint)?);
                 }
-                (Action::RingEdgeVerified, _, Some(outpoint)) if open => {
+                (Action::RingEdgeVerified, _, Some(outpoint)) => {
                     out.push(ring_wire::edge_verified(order_id, &ring, outpoint)?);
                 }
                 _ => {}
@@ -869,8 +872,14 @@ impl RingRun {
                     self.state = RingState::Canceled;
                 }
                 // A claim the instance refused (it may not have settled the bond yet) is
-                // dropped; a new one goes out later.
-                if self.state == RingState::Partial && self.claim.as_ref().is_some_and(|c| !c.paid)
+                // dropped; a new one goes out later. Only a refusal that names the claim's
+                // request id: a late refusal of a repeated channel report must not drop a claim
+                // the instance may be paying. A claim stored before claims had one has none.
+                let our_claim = |claim: &BondClaim| {
+                    claim.request_id.is_none() || claim.request_id == *request_id
+                };
+                if self.state == RingState::Partial
+                    && self.claim.as_ref().is_some_and(|c| !c.paid && our_claim(c))
                 {
                     self.claim = None;
                     self.claim_not_before = now.saturating_add(CLAIM_RETRY_SECS);
@@ -1121,14 +1130,20 @@ impl RingRun {
             .add_invoice(amount_msat, CLAIM_INVOICE_EXPIRY_SECS, "bipnip ring bond")
             .await?;
         let payment_hash = payment_hash_of(&invoice).map_err(RingRunError::Bond)?;
+        // The instance names it in a refusal. From the payment hash, so each claim has its own;
+        // 52 bits, which any JSON reader keeps exactly.
+        let request_id = u64::from_str_radix(&payment_hash[..13], 16).ok();
         self.claim = Some(BondClaim {
             invoice: invoice.clone(),
             payment_hash,
             expires_at: now.saturating_add(u64::from(CLAIM_INVOICE_EXPIRY_SECS)),
             paid: false,
+            request_id,
         });
         self.waiting_on = Some("the instance has not paid the bond we are owed yet".into());
-        Ok(vec![ring_wire::bond_claim(order_id, &ring, &invoice)])
+        Ok(vec![ring_wire::bond_claim(
+            order_id, &ring, &invoice, request_id,
+        )])
     }
 
     /// Looks at our node, at `now`. After our commit, in a ring with a bond: pays the bond
