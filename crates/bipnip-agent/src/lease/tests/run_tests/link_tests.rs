@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use bipnip_ln::{HoldState, LightningBackend, PaymentState};
 use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44};
-use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
 
 use super::super::NOW;
@@ -142,7 +142,7 @@ impl Relayer {
 struct Wired {
     stage: Stage,
     relays: Vec<String>,
-    _relay: MockRelay,
+    _relay: LocalRelay,
     instance: Relayer,
     seller_store: LeaseStore,
     buyer_store: LeaseStore,
@@ -151,7 +151,12 @@ struct Wired {
 
 impl Wired {
     async fn new(name: &str) -> Self {
-        let relay = MockRelay::run().await.expect("relay");
+        Self::on(name, LocalRelay::builder().build()).await
+    }
+
+    /// The same, on a relay of the test's own making (one with a write policy).
+    async fn on(name: &str, relay: LocalRelay) -> Self {
+        relay.run().await.expect("relay");
         let relays = vec![relay.url().await.to_string()];
         let stage = Stage::new();
         let instance = Relayer {
@@ -769,4 +774,240 @@ async fn steps_that_reached_the_node_before_a_crash_are_not_done_twice() {
             .expect("state"),
         HoldState::Settled
     );
+}
+
+/// Takes every event, refused or not as the test says, and takes the store away as it comes: the
+/// save after a launch's send fails, even for root.
+#[derive(Debug)]
+struct StoreGone {
+    store: PathBuf,
+    refuse: bool,
+}
+
+impl nostr_sdk::local_relay::WritePolicy for StoreGone {
+    fn admit_event<'a>(
+        &'a self,
+        _event: &'a nostr_sdk::prelude::Event,
+        _addr: &'a std::net::SocketAddr,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult> + Send + 'a,
+        >,
+    > {
+        use nostr_sdk::local_relay::WritePolicyResult;
+        use nostr_sdk::prelude::MachineReadablePrefix;
+        let _ = std::fs::remove_dir_all(&self.store);
+        let refuse = self.refuse;
+        Box::pin(async move {
+            if refuse {
+                WritePolicyResult::reject(MachineReadablePrefix::Error, "no")
+            } else {
+                WritePolicyResult::Accept
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_stands_when_the_save_after_its_send_fails() {
+    // The offer went out, so the run must stay with the daemon although it could not be saved
+    // again (CodeRabbit on #90): it knows the offer is out, and does not send it again at once.
+    let store_dir = dir("launch-unsaved-seller");
+    let store = LeaseStore::open(&store_dir).expect("store");
+    let relay = LocalRelay::builder()
+        .write_policy(StoreGone {
+            store: store_dir,
+            refuse: false,
+        })
+        .build();
+    let wired = Wired::on("launch-unsaved-seller", relay).await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let link = wired.seller_link().await;
+    let report = launch_seller(&mut seller, &offer, &link, &store, NOW)
+        .await
+        .expect("the offer is out: the launch stands");
+    assert_eq!(
+        (report.sent, report.problems.len()),
+        (1, 1),
+        "{:?}",
+        report.problems
+    );
+    assert!(!seller.unsent());
+    assert!(!seller.send_again_due(NOW + 1));
+
+    // No relay took the take, and the run could not be saved as owing it: it still owes it.
+    let store_dir = dir("launch-unsaved-buyer");
+    let store = LeaseStore::open(&store_dir).expect("store");
+    let relay = LocalRelay::builder()
+        .write_policy(StoreGone {
+            store: store_dir,
+            refuse: true,
+        })
+        .build();
+    let wired = Wired::on("launch-unsaved-buyer", relay).await;
+    let (mut buyer, take) = BuyerRun::take(
+        &wired.stage.buyer_node,
+        wired.stage.instance_key(),
+        wired.stage.take_request(),
+        BUYER,
+        NOW,
+    )
+    .await
+    .expect("take");
+    let link = wired.buyer_link().await;
+    let report = launch_buyer(&mut buyer, &take, &link, &store)
+        .await
+        .expect("the run stands");
+    assert_eq!(
+        (report.sent, report.problems.len()),
+        (0, 2),
+        "{:?}",
+        report.problems
+    );
+    assert!(buyer.unsent());
+}
+
+/// Refuses the events of the keys in its list, which the test holds too.
+#[derive(Debug, Clone, Default)]
+struct Muted(std::sync::Arc<std::sync::Mutex<Vec<PublicKey>>>);
+
+impl nostr_sdk::local_relay::WritePolicy for Muted {
+    fn admit_event<'a>(
+        &'a self,
+        event: &'a nostr_sdk::prelude::Event,
+        _addr: &'a std::net::SocketAddr,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult> + Send + 'a,
+        >,
+    > {
+        use nostr_sdk::local_relay::WritePolicyResult;
+        use nostr_sdk::prelude::MachineReadablePrefix;
+        let muted = self.0.lock().expect("muted").contains(&event.pubkey);
+        Box::pin(async move {
+            if muted {
+                WritePolicyResult::reject(MachineReadablePrefix::RateLimited, "slow down")
+            } else {
+                WritePolicyResult::Accept
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_needs_no_answer_leaves_an_owed_answer_owed() {
+    // A late answer to an offer sent again is no news, and needs no answer. It must not clear
+    // the invoice still owed for the take, or that goes out only after the wait (CodeRabbit on
+    // #90).
+    let muted = Muted::default();
+    let relay = LocalRelay::builder().write_policy(muted.clone()).build();
+    let mut wired = Wired::on("owed-kept", relay).await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    for _ in 0..20 {
+        wired.instance.step().await;
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            NOW,
+        )
+        .await
+        .expect("step");
+        if seller.state() == SellerState::Open {
+            break;
+        }
+    }
+    assert_eq!(seller.state(), SellerState::Open);
+    let (mut buyer, take) = BuyerRun::take(
+        &wired.stage.buyer_node,
+        wired.stage.instance_key(),
+        wired.stage.take_request(),
+        BUYER,
+        NOW,
+    )
+    .await
+    .expect("take");
+    let buyer_link = wired.buyer_link().await;
+    launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+
+    // From here no relay takes what the seller sends.
+    muted.0.lock().expect("muted").extend([
+        wired.stage.seller.identity.public_key(),
+        wired.stage.seller.trade.public_key(),
+    ]);
+    step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW + 1,
+    )
+    .await
+    .expect("step");
+    assert_eq!(
+        seller.state(),
+        SellerState::Invoiced,
+        "the take was accepted"
+    );
+    assert!(seller.unsent(), "its invoice is owed: no relay took it");
+
+    let Outgoing::ToInstance(sent) = &offer else {
+        panic!("an offer goes to the instance")
+    };
+    let kind = sent.get_inner_message_kind();
+    let late = Message::new_order(
+        Some(wired.stage.order_id),
+        kind.request_id,
+        None,
+        Action::LeaseOffer,
+        kind.payload.clone(),
+    );
+    let to = wired.instance.seller.expect("the seller's key");
+    wired.instance.send(to, late).await;
+    let report = step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW + 2,
+    )
+    .await
+    .expect("step");
+    assert_eq!(report.handled, 1, "the late answer was read");
+    assert!(seller.unsent(), "and the invoice is still owed");
+    assert!(wired.seller_store.load().expect("load").sellers[0].unsent());
+
+    // Once relays take the seller's messages again, the next step sends it.
+    muted.0.lock().expect("muted").clear();
+    let report = step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW + 3,
+    )
+    .await
+    .expect("step");
+    assert_eq!(report.sent, 1);
+    assert!(!seller.unsent());
 }

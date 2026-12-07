@@ -308,6 +308,9 @@ fn retry_later(error: &RunError) -> bool {
 /// Saves a seller's new run, then sends its offer at `now` (unix seconds). If no relay takes it,
 /// the run is saved again as owing it, and the next step sends it. If one does, the run is saved
 /// with when, so the offer goes out again only after the wait ([`SellerRun::send_again_due`]).
+/// Fails only when the first save fails: once the offer may be out, the run must stay with the
+/// caller, so a failed save after it is a problem in the report, and the run, which knows what
+/// was sent, is saved again when it next changes.
 pub async fn launch_seller(
     run: &mut SellerRun,
     offer: &Outgoing,
@@ -322,12 +325,17 @@ pub async fn launch_seller(
     } else {
         run.set_unsent(true);
     }
-    store.save_seller(run)?;
+    if let Err(e) = store.save_seller(run) {
+        report
+            .problems
+            .push(format!("not saved after sending: {e}"));
+    }
     Ok(report)
 }
 
 /// Saves a buyer's new run, preimage included, then sends its take. If no relay takes it, the
-/// run is saved again as owing it, and the next step sends it.
+/// run is saved again as owing it, and the next step sends it. Fails only when the first save
+/// fails, as [`launch_seller`].
 pub async fn launch_buyer(
     run: &mut BuyerRun,
     take: &Outgoing,
@@ -338,7 +346,11 @@ pub async fn launch_buyer(
     let mut report = StepReport::default();
     if !send_all(link, std::slice::from_ref(take), &mut report).await {
         run.set_unsent(true);
-        store.save_buyer(run)?;
+        if let Err(e) = store.save_buyer(run) {
+            report
+                .problems
+                .push(format!("not saved after sending: {e}"));
+        }
     }
     Ok(report)
 }
@@ -377,8 +389,11 @@ pub async fn step_seller(
                     .await
                 {
                     Ok(outgoing) => {
-                        // A new answer replaces whatever was owed before it.
-                        run.set_unsent(false);
+                        // A new answer replaces whatever was owed before it. A message that
+                        // needs none (a late answer to an offer sent again) leaves it owed.
+                        if !outgoing.is_empty() {
+                            run.set_unsent(false);
+                        }
                         store.save_seller(run)?;
                         link.mark_done(message.id);
                         report.handled += 1;
@@ -467,7 +482,10 @@ pub async fn step_buyer(
                     .await
                 {
                     Ok(outgoing) => {
-                        run.set_unsent(false);
+                        // As for the seller: only a new answer replaces what was owed.
+                        if !outgoing.is_empty() {
+                            run.set_unsent(false);
+                        }
                         store.save_buyer(run)?;
                         link.mark_done(message.id);
                         report.handled += 1;
