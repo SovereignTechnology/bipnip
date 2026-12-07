@@ -620,6 +620,12 @@ impl LightningBackend for Guard<'_> {
         self.inner.connect(remote_pubkey, remote_addr).await
     }
 
+    // Forwarded, not left to the trait's default: a granted run waiting on a stalled channel
+    // would never reach its node (#92). It opens nothing and pays nothing, so no grant limits it.
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        self.inner.reconnect(remote_pubkey).await
+    }
+
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         if !peer_allowed(self.policy, &req.remote_pubkey) {
             return Err(refused(format!(
@@ -1140,6 +1146,20 @@ mod tests {
                 network: "regtest",
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_granted_run_reaches_its_node_to_reconnect_a_peer() {
+        // Before, the guard left `reconnect` to the trait's default, `Unsupported`, so a run with
+        // a grant could never set a stalled channel going again (CodeRabbit on #96).
+        let (ours, theirs) = nodes();
+        let store = store("guard-reconnect");
+        let policy = policy();
+        let grant = Grant::new("buyer-0r".into(), 10, ask(3_000, 0, 0), false);
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        let peer = theirs.node_info().await.expect("info").node_pubkey;
+        guard.reconnect(&peer).await.expect("forwarded");
+        assert_eq!(ours.world.lock().expect("world").reconnects, 1);
     }
 
     #[tokio::test]

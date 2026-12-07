@@ -23,9 +23,10 @@ use fedimint_tonic_lnd::lnrpc::channel_point::FundingTxid;
 use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
-    ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, GetInfoRequest, Initiator, Invoice,
-    InvoiceHtlcState, LightningAddress, ListChannelsRequest, NodeInfoRequest, OpenChannelRequest,
-    PayReqString, Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest,
+    ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, DisconnectPeerRequest,
+    GetInfoRequest, Initiator, Invoice, InvoiceHtlcState, LightningAddress, ListChannelsRequest,
+    ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PayReqString, Payment, PaymentHash,
+    PendingChannelsRequest, SignMessageRequest,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::tonic::{Code, Status};
@@ -48,6 +49,8 @@ const ROUTE_TIMEOUT_SECS: i32 = 60;
 #[derive(Clone)]
 pub struct LndBackend {
     client: Client,
+    gap: crate::ReconnectGap,
+    redial: crate::Redial,
 }
 
 fn status_error(s: Status) -> BackendError {
@@ -148,7 +151,11 @@ impl LndBackend {
         )
         .await
         .map_err(|e| BackendError::Unavailable(format!("LND connection setup: {e}")))?;
-        Ok(LndBackend { client })
+        Ok(LndBackend {
+            client,
+            gap: crate::ReconnectGap::default(),
+            redial: crate::Redial::default(),
+        })
     }
 
     async fn tip(&self) -> Result<u32, BackendError> {
@@ -450,6 +457,68 @@ impl LightningBackend for LndBackend {
         };
         let point = call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await?;
         outpoint(point.funding_txid, point.output_index)
+    }
+
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        node_key(remote_pubkey)?;
+        let mut c = self.client.clone();
+        // LND forgets a peer it is told to drop and never dials it again by itself. So where our
+        // node made the connection, it dials the same address afterwards (kept until LND accepts
+        // the dial: `Redial`); where the peer made it, the peer's side dials again (its agent
+        // knows the address).
+        let peers = call(
+            RPC_TIMEOUT,
+            c.lightning()
+                .list_peers(ListPeersRequest { latest_error: true }),
+        )
+        .await?;
+        let peer = peers.peers.iter().find(|p| p.pub_key == remote_pubkey);
+        let mut reset = self.redial.plan(
+            remote_pubkey,
+            peer.is_some(),
+            peer.filter(|p| !p.inbound).map(|p| p.address.clone()),
+        )?;
+        if reset.drop {
+            // The gap is taken right before the drop, so it lies between drops however long the
+            // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+            self.gap.take(remote_pubkey, std::time::Instant::now())?;
+            call(
+                RPC_TIMEOUT,
+                c.lightning().disconnect_peer(DisconnectPeerRequest {
+                    pub_key: remote_pubkey.to_string(),
+                }),
+            )
+            .await?;
+        }
+        let Some(host) = reset.dial.take() else {
+            return Ok(());
+        };
+        let req = ConnectPeerRequest {
+            addr: Some(LightningAddress {
+                pubkey: remote_pubkey.to_string(),
+                host,
+            }),
+            // Persistent: LND dials in the background, and again whenever the peer drops.
+            perm: true,
+            timeout: 0,
+        };
+        // The disconnect finishes in the background; until it has, the peer is still connected,
+        // and LND refuses the dial before it records it. A refusal that outlasts the tries
+        // leaves the address kept, for the next reconnect to dial.
+        let mut tries = 0;
+        loop {
+            match call(RPC_TIMEOUT, c.lightning().connect_peer(req.clone())).await {
+                Err(BackendError::Rejected(m)) if m.contains("already connected") && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(_) => {
+                    self.redial.dialed(remote_pubkey, reset.ticket);
+                    return Ok(());
+                }
+                Err(e) => return Err(reset.dial_failed(e)),
+            }
+        }
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {

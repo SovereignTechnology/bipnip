@@ -2069,6 +2069,106 @@ async fn a_finished_ring_run_is_put_away_once_it_is_old() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_member_whose_channel_never_turns_active_has_its_node_reconnect() {
+    // As for a lease's buyer (#92): the channel opened to us is confirmed, but the two nodes
+    // stopped setting it up. After a wait our node reconnects to the previous member's.
+    use crate::stall::STALL_WAIT_SECS;
+
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let mut reports = Vec::new();
+    for (i, run) in runs.iter_mut().enumerate() {
+        let out = run
+            .tick(&table.members[i].node, NOW + 10)
+            .await
+            .expect("tick");
+        reports.push(out[0].clone());
+    }
+    let mut run = runs.remove(0);
+    table
+        .deliver(&mut run, 0, Table::relayed(&reports[2]))
+        .await
+        .expect("report to us");
+    table.confirm_all();
+    for c in table.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    let node = &table.members[0].node;
+    let reconnects = || table.world.lock().expect("world").reconnects;
+    let at = NOW + 40;
+    for now in [at, at + STALL_WAIT_SECS - 1] {
+        assert!(run.tick(node, now).await.expect("tick").is_empty());
+        assert_eq!(run.waiting_on(), Some("it is not active yet"));
+    }
+    assert_eq!(reconnects(), 0, "not before the wait");
+    assert!(
+        run.tick(node, at + STALL_WAIT_SECS)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(reconnects(), 1);
+    let out = run
+        .tick(node, at + STALL_WAIT_SECS + 1)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1, "our verification");
+    assert_eq!(run.waiting_on(), None);
+}
+
+#[tokio::test]
+async fn a_member_dials_the_next_while_the_channel_it_opened_is_not_active() {
+    // As a lease's seller does (#92): the next member's node may drop the connection and know no
+    // address to dial back, so the member that opened the channel dials the next member's roster
+    // address while the channel is confirmed but not active, until the next member verified it.
+    use crate::stall::DIAL_GAP_SECS;
+
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let mut run = runs.remove(0);
+    let node = &table.members[0].node;
+    assert_eq!(
+        run.tick(node, NOW + 10).await.expect("tick").len(),
+        1,
+        "our report"
+    );
+    table.confirm_all();
+    let dials = || table.world.lock().expect("world").dials.clone();
+    let before = dials().len();
+
+    assert!(run.tick(node, NOW + 20).await.expect("tick").is_empty());
+    assert_eq!(dials().len(), before, "active: nothing to dial");
+    for c in table.world.lock().expect("world").channels.iter_mut() {
+        c.stalled = true;
+    }
+    for (now, expected) in [
+        (NOW + 30, 1),
+        (NOW + 29 + DIAL_GAP_SECS, 1),
+        (NOW + 30 + DIAL_GAP_SECS, 2),
+    ] {
+        run.tick(node, now).await.expect("tick");
+        assert_eq!(dials().len() - before, expected, "at {now}");
+    }
+    // The member our channel goes to: the one our node opened it to.
+    let next = {
+        let w = table.world.lock().expect("world");
+        let ours = w
+            .channels
+            .iter()
+            .find(|c| c.opener == node.id())
+            .expect("our channel");
+        ours.peer.clone()
+    };
+    assert!(
+        dials()[before..]
+            .iter()
+            .all(|(peer, address)| *peer == next && address == "203.0.113.7:9735"),
+        "{:?}",
+        dials()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
     // As for leases (#90): once the offer was handed to the relays, the run stays with the

@@ -43,8 +43,9 @@ use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::open_channel_request::Amount;
 use ldk_server_client::ldk_server_grpc::api::{
     Bolt11ReceiveRequest, Bolt11SendRequest, ConnectPeerRequest, DecodeInvoiceRequest,
-    GetNodeInfoRequest, GetPaymentDetailsRequest, GraphGetChannelRequest, GraphGetNodeRequest,
-    ListChannelsRequest, ListPaymentsRequest, OpenChannelRequest, SignMessageRequest,
+    DisconnectPeerRequest, GetNodeInfoRequest, GetPaymentDetailsRequest, GraphGetChannelRequest,
+    GraphGetNodeRequest, ListChannelsRequest, ListPaymentsRequest, ListPeersRequest,
+    OpenChannelRequest, SignMessageRequest,
 };
 use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description::Kind as DescriptionKind;
 use ldk_server_client::ldk_server_grpc::types::payment_kind::Kind as PaymentKindOf;
@@ -127,6 +128,8 @@ const NO_HOLD: &str = "LDK Server cannot yet hold a payment safely for a seller:
 /// An LDK Server reached over gRPC.
 pub struct LdkBackend {
     client: LdkServerClient,
+    gap: crate::ReconnectGap,
+    redial: crate::Redial,
 }
 
 impl LdkBackend {
@@ -143,7 +146,11 @@ impl LdkBackend {
         // contents; they are still not passed on.
         let client = LdkServerClient::new(address.to_string(), macaroon.trim().to_string(), &cert)
             .map_err(|_| setup("the certificate or the macaroon is not usable"))?;
-        Ok(LdkBackend { client })
+        Ok(LdkBackend {
+            client,
+            gap: crate::ReconnectGap::default(),
+            redial: crate::Redial::default(),
+        })
     }
 
     async fn payment(&self, payment_id: &str) -> Result<Option<Payment>, BackendError> {
@@ -383,6 +390,43 @@ impl LightningBackend for LdkBackend {
             persist: false,
         };
         call(self.client.connect_peer(request)).await.map(|_| ())
+    }
+
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        node_key(remote_pubkey)?;
+        // A disconnect also takes the peer out of the node's peer store, so the node would not
+        // dial it again. Where the store had it, with the address the node dials, it is put back
+        // and dialed (the address kept until a dial works: `Redial`); where it did not, the peer
+        // made the connection, and its side dials again.
+        let peers = call(self.client.list_peers(ListPeersRequest {})).await?;
+        let peer = peers.peers.iter().find(|p| p.node_id == remote_pubkey);
+        let mut reset = self.redial.plan(
+            remote_pubkey,
+            peer.is_some_and(|p| p.is_connected),
+            peer.filter(|p| p.is_persisted).map(|p| p.address.clone()),
+        )?;
+        if reset.drop {
+            // The gap is taken right before the drop, so it lies between drops however long the
+            // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+            self.gap.take(remote_pubkey, std::time::Instant::now())?;
+            call(self.client.disconnect_peer(DisconnectPeerRequest {
+                node_pubkey: remote_pubkey.to_string(),
+            }))
+            .await?;
+        }
+        let Some(address) = reset.dial.take() else {
+            return Ok(());
+        };
+        let request = ConnectPeerRequest {
+            node_pubkey: remote_pubkey.to_string(),
+            address,
+            persist: true,
+        };
+        call(self.client.connect_peer(request))
+            .await
+            .map_err(|e| reset.dial_failed(e))?;
+        self.redial.dialed(remote_pubkey, reset.ticket);
+        Ok(())
     }
 
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {

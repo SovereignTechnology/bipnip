@@ -33,6 +33,7 @@
 //! another. A message no relay took is kept with the run and sent again
 //! ([`crate::ring::link`]).
 
+use crate::stall::{Dial, Stall};
 use bipnip_ln::{InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
@@ -184,6 +185,9 @@ pub struct JoinRequest {
     pub feerate_sat_vb: u64,
 }
 
+/// What the edge check says of a channel that is confirmed but not active.
+const NOT_ACTIVE: &str = "it is not active yet";
+
 /// One member's part in one ring.
 #[derive(Debug)]
 pub struct RingRun {
@@ -228,6 +232,10 @@ pub struct RingRun {
     /// True once the outcome of the edge opened to us was published, or is not to be.
     outcome_sent: bool,
     waiting_on: Option<String>,
+    /// How long the channel opened to us has been confirmed but not active (#92). Not stored.
+    stall: Stall,
+    /// When we last dialed the next member's node over our channel not active (#92). Not stored.
+    dial: Dial,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -342,6 +350,8 @@ impl RingRun {
             sent_at: Vec::new(),
             outcome_sent: false,
             waiting_on: None,
+            stall: Stall::default(),
+            dial: Dial::default(),
         }
     }
 
@@ -815,6 +825,8 @@ impl RingRun {
             sent_at: record.sent_at,
             outcome_sent: record.outcome_sent,
             waiting_on: None,
+            stall: Stall::default(),
+            dial: Dial::default(),
         })
     }
 
@@ -1210,6 +1222,24 @@ impl RingRun {
             out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
         }
 
+        // Until the next member has verified the channel we opened to it: its node may drop the
+        // connection to set the channel up again, and only we know where to dial (#92).
+        if let (Some(outpoint), false) = (self.out_outpoint.clone(), self.out_confirmed) {
+            let address = ring
+                .position(&next)
+                .and_then(|position| roster.seats.get(position))
+                .and_then(|seat| seat.node_address.clone());
+            self.dial
+                .keep(
+                    backend,
+                    &next.to_string(),
+                    address.as_deref(),
+                    &outpoint,
+                    now,
+                )
+                .await;
+        }
+
         if let (Some(outpoint), false) = (self.in_outpoint.clone(), self.in_confirmed) {
             let channels = backend.channels_with(&previous.to_string()).await?;
             let problem = match channels.iter().find(|c| c.funding_outpoint == outpoint) {
@@ -1222,16 +1252,26 @@ impl RingRun {
                     Some("its announce flag is not the ring's")
                 }
                 Some(c) if c.confirmations == 0 => Some("it is not confirmed yet"),
-                Some(c) if !c.active => Some("it is not active yet"),
+                Some(c) if !c.active => Some(NOT_ACTIVE),
                 Some(_) => None,
             };
             match problem {
                 None => {
+                    self.stall.clear();
                     self.in_confirmed = true;
                     self.waiting_on = None;
                     out.push(ring_wire::edge_verified(order_id, &ring, &outpoint)?);
                 }
-                Some(why) => self.waiting_on = Some(why.to_string()),
+                // Everything else holds: our node may need a new connection to the previous
+                // member's to set the channel up (#92).
+                Some(NOT_ACTIVE) => {
+                    let why = self.stall.nudge(backend, &previous.to_string(), now).await;
+                    self.waiting_on = Some(why);
+                }
+                Some(why) => {
+                    self.stall.clear();
+                    self.waiting_on = Some(why.to_string());
+                }
             }
         }
         Ok(out)

@@ -57,6 +57,7 @@
 //! closed it. The buyer pays one completion invoice per lease: a second is taken only after the
 //! first expired with no payment for it out or made.
 
+use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -342,6 +343,8 @@ pub struct SellerRun {
     order_id: Option<Uuid>,
     buyer_trade: Option<PublicKey>,
     buyer_addr: Option<String>,
+    /// When we last dialed the buyer's node over a channel not active (#92). Not stored.
+    dial: Dial,
     lease: Option<SellerLease>,
     /// Funding outpoints of the channels our node had with the buyer before we opened one.
     channels_before: Vec<String>,
@@ -460,6 +463,7 @@ impl SellerRun {
             order_id: None,
             buyer_trade: None,
             buyer_addr: None,
+            dial: Dial::default(),
             lease: None,
             channels_before: Vec::new(),
             outpoint: None,
@@ -590,6 +594,7 @@ impl SellerRun {
             order_id,
             buyer_trade: record.buyer_trade.as_deref().map(stored_key).transpose()?,
             buyer_addr: record.buyer_addr,
+            dial: Dial::default(),
             lease,
             channels_before: record.channels_before,
             outpoint: record.outpoint,
@@ -1187,6 +1192,14 @@ impl SellerRun {
                 if self.bond_owed {
                     return self.claim_bond(&lease, order_id, backend).await;
                 }
+                // The buyer's node may drop the connection to set a stalled channel up again, and
+                // only we know where to dial (#92).
+                if let Some(outpoint) = self.outpoint.clone() {
+                    let buyer = lease.contract().buyer_node.to_string();
+                    self.dial
+                        .keep(backend, &buyer, self.buyer_addr.as_deref(), &outpoint, now)
+                        .await;
+                }
                 Ok(Vec::new())
             }
             SellerState::Active => self.bill(&lease, order_id, backend, now).await,
@@ -1500,6 +1513,8 @@ pub struct BuyerRun {
     channels_before: Vec<String>,
     outpoint: Option<String>,
     waiting_on: Option<String>,
+    /// How long the leased channel has been confirmed but not active (#92). Not stored.
+    stall: Stall,
     /// Our node binding event and node address, kept so the take can be sent again.
     binding: String,
     node_address: Option<String>,
@@ -1633,6 +1648,7 @@ impl BuyerRun {
             channels_before: record.channels_before,
             outpoint: record.outpoint,
             waiting_on: None,
+            stall: Stall::default(),
             binding: record.binding,
             node_address: record.node_address,
             bond_terms: record.bond_terms,
@@ -1689,6 +1705,7 @@ impl BuyerRun {
             channels_before,
             outpoint: None,
             waiting_on: None,
+            stall: Stall::default(),
             binding: request.binding,
             node_address: request.node_address,
             bond_terms: request.bond,
@@ -2019,7 +2036,13 @@ impl BuyerRun {
                 }])
             }
             Err(LeaseStepError::Channel(why)) => {
+                self.stall.clear();
                 self.waiting_on = Some(why);
+                Ok(Vec::new())
+            }
+            Err(LeaseStepError::Inactive) => {
+                let seller = self.lease.contract().seller_node.to_string();
+                self.waiting_on = Some(self.stall.nudge(backend, &seller, now).await);
                 Ok(Vec::new())
             }
             Err(e) => Err(e.into()),

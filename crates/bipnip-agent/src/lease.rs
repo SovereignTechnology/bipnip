@@ -70,6 +70,9 @@ pub enum LeaseStepError {
     NotLocked(HoldState),
     /// The channel the buyer's node sees does not match the contract; the reason says how.
     Channel(String),
+    /// The channel matches the contract and is confirmed, but the buyer's node does not call it
+    /// active yet.
+    Inactive,
     /// The preimage offered does not hash to the contract's payment hash.
     WrongPreimage,
     /// The hold invoice would not outlast the buyer's confirmation wait.
@@ -97,6 +100,7 @@ impl std::fmt::Display for LeaseStepError {
                 )
             }
             LeaseStepError::Channel(why) => write!(f, "the channel is refused: {why}"),
+            LeaseStepError::Inactive => write!(f, "the channel is refused: it is not active yet"),
             LeaseStepError::WrongPreimage => write!(f, "the preimage does not match the contract"),
             LeaseStepError::HoldWindow { cltv_delta, needed } => write!(
                 f,
@@ -261,8 +265,9 @@ pub fn check_channel(
             view.confirmations, terms.min_confirmations
         ));
     }
+    // Everything else holds: what is left is the nodes', and the caller may help (#92).
     if !view.active {
-        return refuse("it is not active yet".into());
+        return Err(LeaseStepError::Inactive);
     }
     Ok(())
 }

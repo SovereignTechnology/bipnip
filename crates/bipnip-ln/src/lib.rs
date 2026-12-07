@@ -11,6 +11,10 @@
 //! Keys and identifiers cross this boundary as hex strings, so the trait does not tie callers to
 //! one secp256k1 version (rust-bitcoin 0.32 and rust-nostr 0.45 carry two).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 
 #[cfg(feature = "cln")]
@@ -43,6 +47,21 @@ impl std::fmt::Display for BackendError {
 }
 
 impl std::error::Error for BackendError {}
+
+impl BackendError {
+    /// The same error from a dial that followed a dropped connection, saying the drop happened:
+    /// otherwise it reads as if the connection were still up (CodeRabbit on #96).
+    pub fn after_drop(self) -> Self {
+        let after = |m: String| {
+            format!("the connection to the peer was dropped, but dialing it again failed: {m}")
+        };
+        match self {
+            BackendError::Unavailable(m) => BackendError::Unavailable(after(m)),
+            BackendError::Rejected(m) => BackendError::Rejected(after(m)),
+            other => other,
+        }
+    }
+}
 
 /// The node's own identity and chain view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +335,21 @@ pub trait LightningBackend: Send + Sync {
     /// Connects to a peer.
     async fn connect(&self, remote_pubkey: &str, remote_addr: &str) -> Result<(), BackendError>;
 
+    /// Drops the connection to a peer the node has a channel with, and connects again where the
+    /// node made the connection. Where the peer made it, the peer's side must dial again: its
+    /// node may, its agent does (it knows the address it dialed). Both sides then set their
+    /// channels up afresh: the way out for a channel two nodes stopped moving on, confirmed but
+    /// never active (#92). Every channel with the peer stops for that moment, so a backend does
+    /// it at most once every [`RECONNECT_GAP`] for one peer, whichever run asks ([`ReconnectGap`]),
+    /// and refuses an ask sooner. A dial after this reconnect's drop that fails says the drop
+    /// happened ([`BackendError::after_drop`]), and the next reconnect dials that peer again. A peer the
+    /// node is not connected to is never dropped: a drop could cancel the node's own dialing.
+    /// A backend without it answers `Unsupported`.
+    async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
+        let _ = remote_pubkey;
+        Err(BackendError::Unsupported("reconnecting a peer"))
+    }
+
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
 
@@ -341,9 +375,265 @@ pub trait LightningBackend: Send + Sync {
     async fn graph_channels(&self, node_pubkey: &str) -> Result<Vec<GraphChannel>, BackendError>;
 }
 
+/// How often a backend drops its connection to one peer, at most (#92).
+pub const RECONNECT_GAP: Duration = Duration::from_secs(600);
+
+/// When a backend last dropped its connection to each peer. Every run that waits on a peer asks
+/// through the same backend, so two of them cannot drop the peer twice in a row, and the second
+/// undo what the first set going. Shared by a backend's clones; kept in memory only.
+#[derive(Debug, Clone, Default)]
+pub struct ReconnectGap {
+    last: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl ReconnectGap {
+    /// Takes `peer`'s turn at `now`, or says when the last one was.
+    pub fn take(&self, peer: &str, now: Instant) -> Result<(), BackendError> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = last.get(peer) {
+            let since = now.saturating_duration_since(*at);
+            if since < RECONNECT_GAP {
+                return Err(BackendError::Rejected(format!(
+                    "it did so {} s ago, and does at most every {} s",
+                    since.as_secs(),
+                    RECONNECT_GAP.as_secs()
+                )));
+            }
+        }
+        last.insert(peer.to_string(), now);
+        Ok(())
+    }
+}
+
+/// The address a backend dials a peer at after dropping it, kept until a dial is accepted.
+/// Dropping a peer makes the node forget the address it dialed it on (LND its persistent
+/// request, LDK Server its stored peer), and the node keeps one again only once a dial is
+/// accepted: a dial that failed, or never started while the old connection was still closing,
+/// would otherwise lose the only copy, and nothing would dial the peer again (CodeRabbit on #96).
+/// Shared by a backend's clones; kept in memory only.
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Redial(Arc<Mutex<Kept>>);
+
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+#[derive(Debug, Default)]
+struct Kept {
+    /// Each peer's address, with the ticket of the last attempt that set out to dial it.
+    by_peer: HashMap<String, (String, u64)>,
+    /// The last ticket handed out.
+    last: u64,
+}
+
+/// What one reconnect does.
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reset {
+    /// Drop the connection first: the node is connected to the peer.
+    pub drop: bool,
+    /// Then dial this address, where our node is the side that dials.
+    pub dial: Option<String>,
+    /// This attempt's ticket, for [`Redial::dialed`].
+    pub ticket: u64,
+}
+
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+impl Reset {
+    /// The error of this attempt's dial: saying the connection was dropped where this attempt
+    /// dropped it ([`BackendError::after_drop`]), and as the node gave it where it only dialed
+    /// (CodeRabbit on #96).
+    pub(crate) fn dial_failed(&self, e: BackendError) -> BackendError {
+        if self.drop { e.after_drop() } else { e }
+    }
+}
+
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+impl Redial {
+    /// Before a reconnect: `connected` says whether the node is connected to the peer now, and
+    /// `stored` is the address the node dialed it on, if it did. That address is kept until a
+    /// dial is accepted ([`Redial::dialed`]). A connected peer is dropped, then dialed at the
+    /// address, if there is one. A peer not connected is never dropped: the node may be dialing
+    /// it by itself, and a drop would cancel that (CodeRabbit on #96). It is dialed at the
+    /// address instead, and with none, this node has nothing to do: the answer says so.
+    pub(crate) fn plan(
+        &self,
+        peer: &str,
+        connected: bool,
+        stored: Option<String>,
+    ) -> Result<Reset, BackendError> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !connected && stored.is_none() && !kept.by_peer.contains_key(peer) {
+            return Err(BackendError::Rejected(
+                "it is not connected to the peer and has no address of its own to dial it; the \
+                 peer's side dials again"
+                    .into(),
+            ));
+        }
+        kept.last += 1;
+        let ticket = kept.last;
+        let dial = match stored {
+            Some(address) => {
+                kept.by_peer
+                    .insert(peer.to_string(), (address.clone(), ticket));
+                Some(address)
+            }
+            None => kept.by_peer.get_mut(peer).map(|(address, at)| {
+                *at = ticket;
+                address.clone()
+            }),
+        };
+        Ok(Reset {
+            drop: connected,
+            dial,
+            ticket,
+        })
+    }
+
+    /// The node accepted the dial of the attempt holding `ticket`, and keeps the address itself
+    /// again. Kept here all the same if a later attempt set out to dial it since: that dial may
+    /// still fail after its own drop (CodeRabbit on #96).
+    pub(crate) fn dialed(&self, peer: &str, ticket: u64) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.by_peer.get(peer).is_some_and(|(_, at)| *at == ticket) {
+            kept.by_peer.remove(peer);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn the_address_to_dial_again_outlives_a_dial_that_failed() {
+        let redial = Redial::default();
+        let address = "203.0.113.7:9735".to_string();
+        // Connected on an address our node dialed: dropped, then dialed there.
+        let first = redial.plan("peer", true, Some(address.clone())).unwrap();
+        assert!(first.drop);
+        assert_eq!(first.dial.as_ref(), Some(&address));
+        // That dial failed, so the node no longer has the address. Connected again (the peer
+        // dialed us): dropped, and dialed at the kept address. Through a clone too.
+        let again = redial.clone().plan("peer", true, None).unwrap();
+        assert!(again.drop);
+        assert_eq!(again.dial.as_ref(), Some(&address));
+        // Once that dial is accepted, nothing is kept here: the node has the address again.
+        redial.dialed("peer", again.ticket);
+        let after = redial.plan("peer", true, None).unwrap();
+        assert!(after.drop);
+        assert_eq!(after.dial, None);
+        // A peer that dialed us is dropped, and never dialed by us.
+        let inbound = redial.plan("inbound", true, None).unwrap();
+        assert!(inbound.drop);
+        assert_eq!(inbound.dial, None);
+    }
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn a_peer_not_connected_is_dialed_and_never_dropped() {
+        let redial = Redial::default();
+        let address = "203.0.113.7:9735".to_string();
+        let first = redial.plan("peer", true, Some(address.clone())).unwrap();
+        // The dial after the drop failed, or LND refused it while the old connection closed:
+        // the peer is dialed at the kept address, with nothing to drop.
+        let dial_only = redial.plan("peer", false, None).unwrap();
+        assert!(!dial_only.drop);
+        assert_eq!(dial_only.dial.as_ref(), Some(&address));
+        // A peer the node stores but isn't connected to (LDK): dialed, not dropped.
+        let stored = redial.plan("stored", false, Some(address.clone())).unwrap();
+        assert!(!stored.drop);
+        assert_eq!(stored.dial.as_ref(), Some(&address));
+        // With nothing kept, a peer not connected is left alone: the node may be dialing it by
+        // itself, and a drop would cancel that.
+        redial.dialed("peer", dial_only.ticket);
+        redial.dialed("peer", first.ticket);
+        let alone = redial.plan("peer", false, None).unwrap_err();
+        assert!(alone.to_string().contains("not connected"));
+    }
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn a_dial_accepted_for_one_attempt_keeps_the_address_a_later_one_needs() {
+        let redial = Redial::default();
+        let address = "203.0.113.7:9735".to_string();
+        redial.plan("peer", true, Some(address.clone())).unwrap();
+        // The dial after the drop failed. One attempt dials the kept address; meanwhile the peer
+        // connects, and a second attempt drops it and sets out to dial the same address.
+        let first = redial.plan("peer", false, None).unwrap();
+        let second = redial.plan("peer", true, None).unwrap();
+        assert!(second.drop);
+        // The first dial is accepted: the address stays, for the second may still fail.
+        redial.dialed("peer", first.ticket);
+        let next = redial.plan("peer", false, None).unwrap();
+        assert_eq!(next.dial.as_ref(), Some(&address));
+        // The latest attempt's dial is accepted: nothing is kept.
+        redial.dialed("peer", next.ticket);
+        assert!(redial.plan("peer", false, None).is_err());
+    }
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn a_dial_without_a_drop_fails_with_the_node_s_own_error() {
+        let refused = || BackendError::Rejected("refused".into());
+        let mut reset = Reset {
+            drop: true,
+            dial: Some("203.0.113.7:9735".into()),
+            ticket: 1,
+        };
+        assert!(
+            reset
+                .dial_failed(refused())
+                .to_string()
+                .contains("the connection to the peer was dropped")
+        );
+        reset.drop = false;
+        assert!(matches!(
+            reset.dial_failed(refused()),
+            BackendError::Rejected(m) if m == "refused"
+        ));
+    }
+
+    #[test]
+    fn a_dial_that_failed_after_the_drop_says_the_connection_was_dropped() {
+        let e = BackendError::Unavailable("LND did not answer in time".into()).after_drop();
+        assert_eq!(
+            e.to_string(),
+            "lightning node unavailable: the connection to the peer was dropped, but dialing it \
+             again failed: LND did not answer in time"
+        );
+        assert!(matches!(
+            BackendError::Rejected("refused".into()).after_drop(),
+            BackendError::Rejected(m) if m.starts_with("the connection to the peer was dropped") && m.ends_with(": refused")
+        ));
+        assert!(matches!(
+            BackendError::Unsupported("reconnect").after_drop(),
+            BackendError::Unsupported("reconnect")
+        ));
+    }
+
+    #[test]
+    fn a_backend_drops_one_peer_at_most_once_a_gap() {
+        // Two runs waiting on the same peer share the turn (CodeRabbit on #96).
+        let gap = ReconnectGap::default();
+        let shared = gap.clone();
+        let t0 = Instant::now();
+        assert_eq!(
+            gap.take("peer", t0),
+            Ok(()),
+            "the first ask goes ahead at once"
+        );
+        let early = shared
+            .take("peer", t0 + RECONNECT_GAP - Duration::from_secs(1))
+            .expect_err("too soon");
+        assert!(early.to_string().contains("599 s ago"), "{early}");
+        assert_eq!(
+            gap.take("other", t0),
+            Ok(()),
+            "another peer has its own turn"
+        );
+        assert_eq!(shared.take("peer", t0 + RECONNECT_GAP), Ok(()));
+        assert!(gap.take("peer", t0 + RECONNECT_GAP).is_err());
+    }
 
     #[test]
     fn errors_display_without_secrets() {

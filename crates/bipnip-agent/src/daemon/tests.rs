@@ -554,6 +554,29 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
             Some("taking")
         );
         paused.store(false, Ordering::SeqCst);
+        // A channel the two nodes never set up: confirmed, but never active. The buyer waits on
+        // it, and its listing says on what, though that is not stored with the run (#92).
+        let mut listed = Value::Null;
+        for _ in 0..300 {
+            for channel in world.lock().expect("world").channels.iter_mut() {
+                channel.confirmations = 3;
+                channel.stalled = true;
+            }
+            listed = ok(&buyer.socket(), "lease.list", Value::Null).await;
+            if listed["runs"][0]["waiting_on"] == json!("it is not active yet") {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        assert_eq!(listed["runs"][0]["state"], json!("verifying"), "{listed}");
+        assert_eq!(
+            listed["runs"][0]["waiting_on"],
+            json!("it is not active yet"),
+            "{listed}"
+        );
+        for channel in world.lock().expect("world").channels.iter_mut() {
+            channel.stalled = false;
+        }
         wait_for_state(&buyer.socket(), "active", &world).await;
         wait_for_state(&seller.socket(), "active", &world).await;
         let mut seen = Vec::new();
