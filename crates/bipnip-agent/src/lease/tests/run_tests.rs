@@ -920,12 +920,73 @@ async fn a_seller_sends_what_the_instance_has_not_acted_on_again_less_and_less_o
     assert!(old.send_again_due(at));
 }
 
+/// An offer the instance never answered goes out again after the wait while it can still be
+/// taken: one that reached a relay while the instance was down is never read (#83). The instance
+/// answers a repeat with the order its first copy made. That answer, read once the run is open,
+/// is no news; an answer naming another order is not this run's.
+#[tokio::test]
+async fn a_seller_sends_an_unanswered_offer_again_while_it_can_be_taken() {
+    let stage = Stage::new();
+    let (mut seller, first) =
+        SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    seller.note_sent(NOW);
+    assert_eq!(next_send(&seller, NOW + 1), Some(NOW + 600));
+    assert_eq!(
+        to_instance(seller.pending().expect("pending"))
+            .as_json()
+            .expect("json"),
+        to_instance(vec![first]).as_json().expect("json"),
+        "the same offer, under the same request id"
+    );
+    // Not once the offer can no longer be taken; a run with no record yet sends before that.
+    let (unrecorded, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    assert!(unrecorded.send_again_due(stage.offer.expires_at - 1));
+    assert!(!unrecorded.send_again_due(stage.offer.expires_at));
+
+    let answer = |order_id| {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::LeaseOffer,
+            Some(Payload::Lease(LeasePayload::Offer(stage.offer.clone()))),
+        )
+    };
+    let first_answer = answer(stage.order_id);
+    assert!(
+        stage
+            .to_seller(&mut seller, &first_answer)
+            .await
+            .expect("answer")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Open);
+    // The answer to the repeat names the same order: no news.
+    assert!(
+        stage
+            .to_seller(&mut seller, &first_answer)
+            .await
+            .expect("the answer to the repeat")
+            .is_empty()
+    );
+    assert_eq!(
+        (seller.state(), seller.order_id()),
+        (SellerState::Open, Some(stage.order_id))
+    );
+    // Another order for the same offer is not this run's; it is not kept to be read again.
+    let other = stage
+        .to_seller(&mut seller, &answer(uuid::Uuid::new_v4()))
+        .await;
+    assert!(matches!(other, Err(RunError::OtherOrder)), "{other:?}");
+    assert_eq!(seller.order_id(), Some(stage.order_id));
+}
+
 #[tokio::test]
 async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
     let stage = Stage::new();
     let late = NOW + 10 * 86_400;
 
-    // Offering: a refusal of the offer ends the run. Open and opening owe nothing.
+    // Offering past the offer's expiry: it can no longer be taken. Open and opening owe nothing.
     let (mut seller, _offer) =
         SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
     seller.note_sent(NOW);

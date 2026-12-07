@@ -186,8 +186,10 @@ log "AGENT E2E PASS: init, bind, publish, verify, revoke against a real LND node
 # --- two agents lease through a real instance ---------------------------------------------------
 # bipnipd main: lease and ring handlers, the public orders, bonds on rings and leases (#7, #8; bonds
 # run on regtest, as here, and are refused on mainnet until they are read, bipnipd #9), the fresh
-# completion invoice (#10), the vetting of nodes (#11) and the instance's outcomes (#12).
-BIPNIPD_REV=028099e547a30a929fe0dcee36ef4d15d19a3b43
+# completion invoice (#10), the vetting of nodes (#11), the instance's outcomes (#12), Mostro v0.20.3 (#13),
+# bond verdicts that wait some blocks past the window (#15), sealed preimages (#18), and an offer sent
+# again that gets its first order back (#20).
+BIPNIPD_REV=c045ca9273d6eabc2de04d24970aad643cc47fb5
 log "build the instance (bipnipd ${BIPNIPD_REV:0:12})"
 git clone --quiet https://github.com/SovereignTechnology/bipnipd "$W/bipnipd"
 git -C "$W/bipnipd" checkout --quiet "$BIPNIPD_REV"
@@ -206,6 +208,8 @@ wait_until 120 synced carol || { log "carol did not sync"; tail -20 "$W/carol/ln
 log "instance: settings and start"
 read -r INSTANCE_NSEC INSTANCE_PUB < <("$C/target/release/test-key")
 mkdir -p "$W/instance"
+# The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read (#16).
+install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
 # The daemon's own template, with this run's node, relay, key and database. The price source is
 # pointed at a closed local port: this run makes no outside calls and trades no fiat.
 python3 - "$W/bipnipd/settings.tpl.toml" "$W/instance/settings.toml" <<PY
@@ -213,7 +217,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 values = {
     "lnd_cert_file": "'$W/carol/tls.cert'",
-    "lnd_macaroon_file": "'$(mac carol)'",
+    "lnd_macaroon_file": "'$W/instance/admin.macaroon'",
     "lnd_grpc_host": "'https://127.0.0.1:${RPC[carol]}'",
     "nsec_privkey": "'$INSTANCE_NSEC'",
     "relays": "['ws://127.0.0.1:7777']",
@@ -228,7 +232,8 @@ for key, value in values.items():
 # A lease buyer's bond is decided 180 seconds after the take (48 hours by default).
 # Its node (carol) starts with no peer, so its graph knows no seller yet: the seller-in-graph check
 # is the instance's unit tests' to cover; the rules on takers are checked further down.
-text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 180\nrequire_seller_in_graph = false\n"
+# A bond verdict waits six blocks past its window, as by default (bipnipd #15): grace_due below.
+text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 180\nrequire_seller_in_graph = false\nbond_grace_blocks = 6\n"
 open(sys.argv[2], "w").write(text)
 PY
 chmod 600 "$W/instance/settings.toml"
@@ -433,6 +438,18 @@ wait_until 180 ring_channels_known || { bond_dump; fail "the ring channels did n
 order_of() { grep -m1 "state=seated" "$1" | sed 's/.*order=\([^ ]*\).*/\1/'; }
 # value state pairs of a node's invoices or payments of one amount, sorted
 invoices_of() { lnc "$1" listinvoices | python3 -c 'import json,sys; print(sorted(i["state"] for i in json.load(sys.stdin)["invoices"] if i["value"] == sys.argv[1]))' "$2"; }
+# A bond verdict waits bond_grace_blocks (6) more blocks from the block at which it first fell
+# due (bipnipd #15). True once the instance has recorded that block for a ring or lease order: the
+# loops that wait for a verdict mine the grace from then on, and not before.
+GRACE=6
+grace_due() { # kind (ring | lease), order id
+  python3 - "$W/instance/mostro.db" "$1" "$2" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = db.execute("SELECT 1 FROM liquidity_verdict_waits WHERE kind = ? AND order_id = ?", (sys.argv[2], sys.argv[3])).fetchone()
+sys.exit(0 if row else 1)
+PY
+}
 payments_of() { lnc "$1" listpayments --include_incomplete | python3 -c 'import json,sys; print(sorted(p["status"] for p in json.load(sys.stdin)["payments"] if p["value_sat"] == sys.argv[1]))' "$2"; }
 
 log "bonded ring: alice proposes two 271828 sat channels with a $BOND sat bond"
@@ -507,6 +524,7 @@ t=0
 until grep -q " owed-bond=paid " "$W/bond-b-alice.out"; do
   grep -q "state=success\|state=canceled" "$W/bond-b-alice.out" && { bond_dump; fail "the ring did not end with a channel missing"; }
   if grep -q " opened=[0-9a-f]" "$W/bond-b-alice.out" && [ "${MINED:-0}" -lt 8 ]; then "$W/mine.sh" 1; MINED=$(( ${MINED:-0} + 1 )); fi
+  if [ "${GRACED:-0}" -lt "$GRACE" ] && grace_due ring "$RING_B"; then "$W/mine.sh" 1; GRACED=$(( ${GRACED:-0} + 1 )); fi
   sleep 2; t=$((t+1))
   [ "$t" -lt 240 ] || { bond_dump; fail "alice was not paid the bond bob lost"; }
 done
@@ -625,6 +643,7 @@ grep -q "state=released\|state=active" "$W/lbond-b-take.out" && { lbond_dump; fa
 t=0
 until grep -q " buyer-bond=paid" "$W/lbond-b-offer.out"; do
   kill -0 "$BOB_PID" 2>/dev/null || { lbond_dump; fail "the seller's agent stopped before it was paid the bond"; }
+  if [ "${LGRACED:-0}" -lt "$GRACE" ] && grace_due lease "$LORDER_B"; then "$W/mine.sh" 1; LGRACED=$(( ${LGRACED:-0} + 1 )); fi
   sleep 2; t=$((t+1))
   [ "$t" -lt 200 ] || { lbond_dump; fail "bob was not paid the bond alice lost"; }
 done

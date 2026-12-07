@@ -293,9 +293,9 @@ fn learn_peer(known: &mut Option<PublicKey>, trade_key: PublicKey) -> Result<(),
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SellerState {
-    /// The offer is sent; the instance has not answered. From an hour past the offer's expiry the
-    /// run may end `Canceled`, on the first step whose relay fetch works
-    /// ([`SellerRun::expire_unanswered`]).
+    /// The offer is sent; the instance has not answered. It is sent again while it can be taken
+    /// ([`SellerRun::send_again_due`]). From an hour past the offer's expiry the run may end
+    /// `Canceled`, on the first step whose relay fetch works ([`SellerRun::expire_unanswered`]).
     Offering,
     /// The offer is open.
     Open,
@@ -730,21 +730,24 @@ impl SellerRun {
     }
 
     /// True when what the current state owes the instance should go out again at `now` (unix
-    /// seconds). That is the upfront invoice, the channel report, the active notice or the
-    /// completion invoice: the instance must act on each before the lease can go on, and one that
-    /// reached a relay while the instance was down is never read (#72). The wait since it last
-    /// went out grows with each repeat ([`SEND_AGAIN_FIRST_SECS`], doubling up to a day). The
-    /// instance refuses a message it already acted on, and a refusal leaves these states as they
-    /// are. Never while offering (a refusal there ends the run), while the buyer's bond is owed
-    /// or claimed (a refusal drops an unpaid claim), or once the instance canceled the lease.
+    /// seconds). That is the offer, the upfront invoice, the channel report, the active notice or
+    /// the completion invoice: the instance must act on each before the lease can go on, and one
+    /// that reached a relay while the instance was down is never read (#72, #83). The wait since
+    /// it last went out grows with each repeat ([`SEND_AGAIN_FIRST_SECS`], doubling up to a day).
+    /// The instance refuses a message it already acted on, and a refusal leaves these states as
+    /// they are. The offer goes out again only while it can be taken: the instance answers a
+    /// repeat with the order its first copy made, and refuses it once that order ended, which
+    /// rightly ends the run. Never while the buyer's bond is owed or claimed (a refusal drops an
+    /// unpaid claim), or once the instance canceled the lease.
     pub fn send_again_due(&self, now: u64) -> bool {
-        let waits_on_instance = matches!(
-            self.state,
+        let waits_on_instance = match self.state {
+            SellerState::Offering => now < self.offer.expires_at,
             SellerState::Invoiced
-                | SellerState::Opened
-                | SellerState::Active
-                | SellerState::Completing
-        );
+            | SellerState::Opened
+            | SellerState::Active
+            | SellerState::Completing => true,
+            _ => false,
+        };
         if !waits_on_instance
             || self.bond_owed
             || self.bond_claim.is_some()
@@ -922,7 +925,13 @@ impl SellerRun {
                     return Err(RunError::OtherOrder);
                 }
                 if self.state != SellerState::Offering {
-                    return Err(RunError::OutOfOrder("the offer was already answered"));
+                    // The answer to an offer sent again, or the first answer read after it: the
+                    // order we hold is no news. Another order for the same offer would come from
+                    // an instance that does not match repeats; it is not this run's to follow.
+                    return match self.order_id {
+                        Some(ours) if ours == *order_id => Ok(Vec::new()),
+                        _ => Err(RunError::OtherOrder),
+                    };
                 }
                 self.order_id = Some(*order_id);
                 self.state = SellerState::Open;

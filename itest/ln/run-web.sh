@@ -45,7 +45,7 @@ BTC_SHA=051a18c595d9a27df23cb7187ff9fb343e90943cb142af751e12787806500c3d
 LND_V=v0.21.5-beta
 LND_SHA=2127d4794ea9cbd98e762ba16283615158743646d2d6d2a5bf88664dd6255ce7
 # bipnipd main, as run-lnd.sh builds it.
-BIPNIPD_REV=028099e547a30a929fe0dcee36ef4d15d19a3b43
+BIPNIPD_REV=c045ca9273d6eabc2de04d24970aad643cc47fb5
 # bipnip-web: the style nonce, the agent client and the Liquidity tab.
 BIPNIP_WEB_REV=${BIPNIP_WEB_REV:-4b2a6006dc33c0055d8c846d5aa421fe713dc6a1}
 # Playwright: the release W0 ran with.
@@ -66,7 +66,9 @@ git clone --quiet https://github.com/SovereignTechnology/bipnip-web "$W/web"
 git -C "$W/web" fetch --quiet origin "$BIPNIP_WEB_REV"
 git -C "$W/web" checkout --quiet --detach "$BIPNIP_WEB_REV"
 [ "$(git -C "$W/web" rev-parse HEAD)" = "$BIPNIP_WEB_REV" ]
-(cd "$W/web" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run --silent build:bipnip) \
+# npm reads its cache with many files open while cargo builds alongside: a soft limit of 1024 ran
+# out (EMFILE). The hard limit is the job's to set.
+(ulimit -n "$(ulimit -Hn)" && cd "$W/web" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run --silent build:bipnip) \
   > "$W/web-build.log" 2>&1 &
 WEB_BUILD=$!
 mkdir -p "$W/pw"
@@ -147,12 +149,14 @@ log "the test relay and the instance"
 wait_until 30 grep -q listening "$W/relay.log"
 read -r INSTANCE_NSEC INSTANCE_PUB < <("$C/target/release/test-key")
 mkdir -p "$W/instance"
+# The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read (#16).
+install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
 python3 - "$W/bipnipd/settings.tpl.toml" "$W/instance/settings.toml" <<PY
 import re, sys
 text = open(sys.argv[1]).read()
 values = {
     "lnd_cert_file": "'$W/carol/tls.cert'",
-    "lnd_macaroon_file": "'$(mac carol)'",
+    "lnd_macaroon_file": "'$W/instance/admin.macaroon'",
     "lnd_grpc_host": "'https://127.0.0.1:${RPC[carol]}'",
     "nsec_privkey": "'$INSTANCE_NSEC'",
     "relays": "['ws://127.0.0.1:7777']",
