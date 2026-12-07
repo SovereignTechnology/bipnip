@@ -57,6 +57,10 @@ async fn send_or_owe(
 
 /// Saves a new run, then sends its first message (the offer or the take). If no relay takes
 /// it, the run is saved again as owing it, and the next step sends it.
+///
+/// Fails only when the first save fails, before anything is sent. Once the message was handed
+/// to the relays it may be out, so a failed save after it is a problem in the report, and the
+/// run, which knows what it sent or still owes, stays with the caller (#93).
 pub async fn launch(
     run: &mut RingRun,
     first: &Message,
@@ -66,7 +70,11 @@ pub async fn launch(
     store.save(run)?;
     let mut report = StepReport::default();
     // The offer or the take is never sent again once a relay took it: the time is not kept.
-    send_or_owe(run, vec![first.clone()], link, store, &mut report, 0).await?;
+    if let Err(e) = send_or_owe(run, vec![first.clone()], link, store, &mut report, 0).await {
+        report
+            .problems
+            .push(format!("not saved after sending: {e}"));
+    }
     Ok(report)
 }
 

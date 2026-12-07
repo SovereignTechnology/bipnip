@@ -1011,3 +1011,37 @@ async fn a_message_that_needs_no_answer_leaves_an_owed_answer_owed() {
     assert_eq!(report.sent, 1);
     assert!(!seller.unsent());
 }
+
+#[test]
+fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
+    // A run not saved after its first message went out still runs (#93), and the command line
+    // says so: before, it told only of a message no relay took (CodeRabbit on #95).
+    use crate::lease::link::StepReport;
+
+    let owed = StepReport {
+        sent: 0,
+        problems: vec!["not sent: no relay took it".into()],
+        ..StepReport::default()
+    };
+    assert_eq!(
+        owed.launch_notes("the offer"),
+        vec![
+            "note: the offer reached no relay yet and will be sent again (not sent: no relay took it)"
+                .to_string()
+        ]
+    );
+    let unsaved = StepReport {
+        sent: 1,
+        problems: vec!["not saved after sending: the store is gone".into()],
+        ..StepReport::default()
+    };
+    assert_eq!(
+        unsaved.launch_notes("the ring"),
+        vec!["note: the ring: not saved after sending: the store is gone".to_string()]
+    );
+    let fine = StepReport {
+        sent: 1,
+        ..StepReport::default()
+    };
+    assert!(fine.launch_notes("the take").is_empty());
+}
