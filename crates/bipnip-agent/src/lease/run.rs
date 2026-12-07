@@ -95,6 +95,10 @@ const SEND_AGAIN_FIRST_SECS: u64 = 600;
 /// The longest wait between repeats: a day, for a lease that stays active for weeks.
 const SEND_AGAIN_MAX_SECS: u64 = 86_400;
 
+/// How long past its expiry an unanswered offer still waits for the instance's answer before its
+/// run ends: an answer sent in time can reach us late, after a relay outage or failed fetches.
+pub const OFFER_ANSWER_GRACE_SECS: u64 = 3_600;
+
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
 /// [`OPEN_RETRY_MAX_SECS`] (#73).
@@ -288,7 +292,9 @@ fn learn_peer(known: &mut Option<PublicKey>, trade_key: PublicKey) -> Result<(),
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SellerState {
-    /// The offer is sent; the instance has not answered.
+    /// The offer is sent; the instance has not answered. From an hour past the offer's expiry the
+    /// run may end `Canceled`, on the first step whose relay fetch works
+    /// ([`SellerRun::expire_unanswered`]).
     Offering,
     /// The offer is open.
     Open,
@@ -759,6 +765,23 @@ impl SellerRun {
     /// length (and the completion share is paid or was never paid), or the channel went first.
     pub fn finished(&self) -> bool {
         self.ended() && !self.outcome_owed()
+    }
+
+    /// Ends the run when the instance never answered its offer and the offer expired at least
+    /// [`OFFER_ANSWER_GRACE_SECS`] ago (#83): an offer that reached a relay while the instance
+    /// was down is never read. Nothing is locked while offering, so nothing is lost. The caller
+    /// asks only in a round whose relay fetch succeeded, after that round's messages: an answer
+    /// the instance sent in time is applied first. True when it ended the run.
+    pub fn expire_unanswered(&mut self, now: u64) -> bool {
+        let given_up_at = self
+            .offer
+            .expires_at
+            .saturating_add(OFFER_ANSWER_GRACE_SECS);
+        if self.state != SellerState::Offering || now < given_up_at {
+            return false;
+        }
+        self.state = SellerState::Canceled;
+        true
     }
 
     /// True once the run is over, whether or not its outcome is published yet.

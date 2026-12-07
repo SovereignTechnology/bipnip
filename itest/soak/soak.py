@@ -520,9 +520,14 @@ def audit(procs, final=False):
                 stats["finished"][key] = stats["finished"].get(key, 0) + 1
             elif now > r["deadline"]:
                 r["done"] = True
+                state = (seen or {}).get("state")
+                # A lease still offering holds nothing: no invoice is made before the instance
+                # answers. Stuck, but not money. The agent may end it from an hour past the
+                # offer's expiry, on a step whose relay fetch works (#83).
+                money = not (r["kind"] == "lease" and state == "offering")
                 # run_kind, not kind: kind is finding()'s own first argument (#68).
-                finding("run-stuck", True, agent=r["agent"], run=r["run"], run_kind=r["kind"],
-                        state=(seen or {}).get("state"), waiting_on=(seen or {}).get("waiting_on"))
+                finding("run-stuck", money, agent=r["agent"], run=r["run"], run_kind=r["kind"],
+                        state=state, waiting_on=(seen or {}).get("waiting_on"))
     # HTLCs run into their own expiry (once per node and hash). The height is read first: the
     # miner runs in its own thread, and an HTLC listed after a block was mined was still pending
     # at that height, so a finding never pairs an HTLC that resolved with a later height.
