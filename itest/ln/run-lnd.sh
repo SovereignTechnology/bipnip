@@ -232,7 +232,8 @@ for key, value in values.items():
 # A lease buyer's bond is decided 180 seconds after the take (48 hours by default).
 # Its node (carol) starts with no peer, so its graph knows no seller yet: the seller-in-graph check
 # is the instance's unit tests' to cover; the rules on takers are checked further down.
-text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 180\nrequire_seller_in_graph = false\n"
+# A bond verdict waits six blocks past its window, as by default (bipnipd #15): grace_due below.
+text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 180\nrequire_seller_in_graph = false\nbond_grace_blocks = 6\n"
 open(sys.argv[2], "w").write(text)
 PY
 chmod 600 "$W/instance/settings.toml"
@@ -437,6 +438,18 @@ wait_until 180 ring_channels_known || { bond_dump; fail "the ring channels did n
 order_of() { grep -m1 "state=seated" "$1" | sed 's/.*order=\([^ ]*\).*/\1/'; }
 # value state pairs of a node's invoices or payments of one amount, sorted
 invoices_of() { lnc "$1" listinvoices | python3 -c 'import json,sys; print(sorted(i["state"] for i in json.load(sys.stdin)["invoices"] if i["value"] == sys.argv[1]))' "$2"; }
+# A bond verdict waits bond_grace_blocks (6) more blocks from the block at which it first fell
+# due (bipnipd #15). True once the instance has recorded that block for a ring or lease order: the
+# loops that wait for a verdict mine the grace from then on, and not before.
+GRACE=6
+grace_due() { # kind (ring | lease), order id
+  python3 - "$W/instance/mostro.db" "$1" "$2" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = db.execute("SELECT 1 FROM liquidity_verdict_waits WHERE kind = ? AND order_id = ?", (sys.argv[2], sys.argv[3])).fetchone()
+sys.exit(0 if row else 1)
+PY
+}
 payments_of() { lnc "$1" listpayments --include_incomplete | python3 -c 'import json,sys; print(sorted(p["status"] for p in json.load(sys.stdin)["payments"] if p["value_sat"] == sys.argv[1]))' "$2"; }
 
 log "bonded ring: alice proposes two 271828 sat channels with a $BOND sat bond"
@@ -511,6 +524,7 @@ t=0
 until grep -q " owed-bond=paid " "$W/bond-b-alice.out"; do
   grep -q "state=success\|state=canceled" "$W/bond-b-alice.out" && { bond_dump; fail "the ring did not end with a channel missing"; }
   if grep -q " opened=[0-9a-f]" "$W/bond-b-alice.out" && [ "${MINED:-0}" -lt 8 ]; then "$W/mine.sh" 1; MINED=$(( ${MINED:-0} + 1 )); fi
+  if [ "${GRACED:-0}" -lt "$GRACE" ] && grace_due ring "$RING_B"; then "$W/mine.sh" 1; GRACED=$(( ${GRACED:-0} + 1 )); fi
   sleep 2; t=$((t+1))
   [ "$t" -lt 240 ] || { bond_dump; fail "alice was not paid the bond bob lost"; }
 done
@@ -629,6 +643,7 @@ grep -q "state=released\|state=active" "$W/lbond-b-take.out" && { lbond_dump; fa
 t=0
 until grep -q " buyer-bond=paid" "$W/lbond-b-offer.out"; do
   kill -0 "$BOB_PID" 2>/dev/null || { lbond_dump; fail "the seller's agent stopped before it was paid the bond"; }
+  if [ "${LGRACED:-0}" -lt "$GRACE" ] && grace_due lease "$LORDER_B"; then "$W/mine.sh" 1; LGRACED=$(( ${LGRACED:-0} + 1 )); fi
   sleep 2; t=$((t+1))
   [ "$t" -lt 200 ] || { lbond_dump; fail "bob was not paid the bond alice lost"; }
 done

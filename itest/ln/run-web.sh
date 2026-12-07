@@ -66,7 +66,9 @@ git clone --quiet https://github.com/SovereignTechnology/bipnip-web "$W/web"
 git -C "$W/web" fetch --quiet origin "$BIPNIP_WEB_REV"
 git -C "$W/web" checkout --quiet --detach "$BIPNIP_WEB_REV"
 [ "$(git -C "$W/web" rev-parse HEAD)" = "$BIPNIP_WEB_REV" ]
-(cd "$W/web" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run --silent build:bipnip) \
+# npm reads its cache with many files open while cargo builds alongside: a soft limit of 1024 ran
+# out (EMFILE). The hard limit is the job's to set.
+(ulimit -n "$(ulimit -Hn)" && cd "$W/web" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run --silent build:bipnip) \
   > "$W/web-build.log" 2>&1 &
 WEB_BUILD=$!
 mkdir -p "$W/pw"
