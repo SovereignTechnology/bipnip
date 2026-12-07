@@ -138,7 +138,9 @@ publishes a node binding for its own key (the node-binding draft), so members kn
   channel. `ring-closed` lists the positions whose bond was taken. The member owed sends `ring-bond-claim`
   with an invoice for the bond less a routing reserve of 1% (rounded up); the instance pays it with the fee
   capped at that reserve and keeps what is left of the reserve. A bond not claimed within seven days stays
-  with the instance.
+  with the instance. The member may send its claim under a request id of its own, which the instance names
+  when it refuses the claim. The commit and the edge reports, which a member sends again, carry none, so the
+  member can tell a refusal of its claim from a late refusal of a repeated report.
 
 Why the graph: so that one member's word can never take another member's bond. A member that opened is safe
 from a neighbour that denies the channel, because the instance looks for itself; and a member that did not

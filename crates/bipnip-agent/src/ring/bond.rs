@@ -54,6 +54,10 @@ pub struct BondClaim {
     pub expires_at: u64,
     /// True once our node shows it paid.
     pub paid: bool,
+    /// The request id the claim went under: the instance names it when it refuses the claim.
+    /// None for a claim stored before claims had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
 }
 
 /// Checks the instance's invoice for a bond of `bond_sat` on `network`. `instance_node` is the

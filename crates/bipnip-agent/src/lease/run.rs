@@ -1261,6 +1261,7 @@ impl SellerRun {
             payment_hash,
             expires_at: 0,
             paid: false,
+            request_id: None,
         });
         Ok(vec![Outgoing::ToInstance(lease_wire::bond_claim(
             order_id,

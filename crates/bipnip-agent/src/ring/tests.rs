@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
-use crate::ring::run::{JoinRequest, RingRun, RingRunError, RingState};
+use crate::ring::run::{JoinRequest, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError, RingState};
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
 const CAPACITY: u64 = 2_000_000;
@@ -1360,14 +1360,21 @@ async fn a_member_owed_a_bond_claims_the_exact_payout_and_sees_it_paid_on_its_ow
     assert!(run.tick(node, NOW + 30).await.expect("tick").is_empty());
     assert!(!run.finished());
 
-    // The instance refuses the claim (it has not settled the bond yet): a new one goes out, but
-    // not at once.
-    let refusal = RingIncoming::Refused {
+    // A late refusal of another message of the ring (a repeated channel report carries no
+    // request id) leaves the claim alone: the instance may be paying it (CodeRabbit on #89).
+    let claim_request = out[0].get_inner_message_kind().request_id;
+    assert!(claim_request.is_some(), "the claim goes under a request id");
+    let refusal = |request_id| RingIncoming::Refused {
         order_id: Some(table.order_id),
-        request_id: None,
+        request_id,
         reason: Some(CantDoReason::NotAllowedByStatus),
     };
-    let refused = table.deliver(&mut run, 0, refusal).await;
+    let refused = table.deliver(&mut run, 0, refusal(None)).await;
+    assert!(matches!(refused, Err(RingRunError::Refused(_))));
+    assert_eq!(run.owed_status(), "claimed");
+    // The instance refuses the claim (it has not settled the bond yet): a new one goes out, but
+    // not at once.
+    let refused = table.deliver(&mut run, 0, refusal(claim_request)).await;
     assert!(matches!(refused, Err(RingRunError::Refused(_))));
     assert_eq!(run.owed_status(), "owed");
     assert!(run.tick(node, NOW + 30).await.expect("tick").is_empty());
@@ -1662,6 +1669,373 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         opened.message.get_inner_message_kind().action,
         Action::RingOffer
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The JSON of each message, to compare what a run sends again with what it sent.
+fn as_json(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|m| m.as_json().expect("json"))
+        .collect()
+}
+
+/// A commit goes out again after a growing wait while the ring waits for commits: a relay took
+/// it, but an instance that was down then never reads it (#74). Not once a bond invoice came:
+/// the instance asks for bonds only when it holds every commit.
+#[tokio::test]
+async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let identity = &table.members[0].identity;
+    let mut run = runs.remove(0);
+    // A run stored before repeats has no record: once, at once.
+    assert!(run.send_again_due(NOW));
+    let first = run.repeats(identity, NOW).expect("repeats");
+    run.note_sent(NOW, &first, false);
+    assert!(!run.send_again_due(NOW + FIRST - 1));
+    assert!(run.send_again_due(NOW + FIRST));
+    let again = run.repeats(identity, NOW + FIRST).expect("repeats");
+    let [commit] = again.as_slice() else {
+        panic!("expected the commit, got {again:?}");
+    };
+    let Some(Payload::Ring(RingPayload::Commit(commit))) = &commit.get_inner_message_kind().payload
+    else {
+        panic!("not a commit");
+    };
+    commit
+        .verify(&ring, &identity.public_key())
+        .expect("the commit sent again verifies");
+    run.note_sent(NOW + FIRST, &again, true);
+    // The wait doubles, and the record survives a restart.
+    let run = restarted(run);
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
+    assert!(run.send_again_due(NOW + 3 * FIRST));
+
+    // In a bonded ring, a bond invoice shows the instance holds every commit.
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let mut run = runs.remove(0);
+    let identity = &table.members[0].identity;
+    let first = run.repeats(identity, NOW).expect("repeats");
+    run.note_sent(NOW, &first, false);
+    assert_eq!(
+        run.repeats(identity, NOW + FIRST).expect("repeats").len(),
+        1
+    );
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
+    table.deliver(&mut run, 0, invoice).await.expect("invoice");
+    assert!(!run.send_again_due(NOW + FIRST));
+    assert!(
+        run.repeats(identity, NOW + FIRST)
+            .expect("repeats")
+            .is_empty()
+    );
+}
+
+/// While the ring is open, our channel report goes out again until the next member's
+/// verification comes back, and our own verification goes out again until the ring closes; none
+/// of it once the window has ended, when the instance refuses both (#74).
+#[tokio::test]
+async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(3);
+    let order = [0, 1, 2];
+    let (mut runs, ring) = table.opened(&order).await;
+    let identity = &table.members[0].identity;
+    // Nothing to send again before our channel is opened.
+    assert!(!runs[0].send_again_due(NOW + FIRST));
+
+    let mut reports = Vec::new();
+    for (i, run) in runs.iter_mut().enumerate() {
+        let out = run
+            .tick(&table.members[i].node, NOW + 10)
+            .await
+            .expect("tick");
+        assert_eq!(out.len(), 1, "one channel report");
+        reports.push(out[0].clone());
+    }
+    let mut run = runs.remove(0);
+    run.note_sent(NOW + 10, &reports[..1], false);
+    assert!(!run.send_again_due(NOW + 10 + FIRST - 1));
+    assert!(run.send_again_due(NOW + 10 + FIRST));
+    assert_eq!(
+        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(&reports[..1])
+    );
+
+    // Member 2 opens to us (order 0, 1, 2 closes back to 0); once confirmed we verify it.
+    let incoming = Table::relayed(&reports[2]);
+    table
+        .deliver(&mut run, 0, incoming)
+        .await
+        .expect("report to us");
+    table.confirm_all();
+    let out = run
+        .tick(&table.members[0].node, NOW + 40)
+        .await
+        .expect("tick");
+    let [verification] = out.as_slice() else {
+        panic!("expected our verification, got {out:?}");
+    };
+    // A new message records only its own time: our verification's first send does not put off
+    // the report, which the instance may still not have (CodeRabbit on #89).
+    run.note_sent(NOW + 40, std::slice::from_ref(verification), false);
+    assert_eq!(
+        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(&reports[..1])
+    );
+    let at = NOW + 40 + FIRST;
+    assert!(run.send_again_due(at));
+    let both = run.repeats(identity, at).expect("repeats");
+    assert_eq!(
+        as_json(&both),
+        as_json(&[reports[0].clone(), verification.clone()])
+    );
+    // A relay took our report and refused our verification: the verification stays due at each
+    // step until a relay takes it, and the report goes again at its own doubled wait, though the
+    // verification is still refused then. Kept across a restart.
+    run.note_sent(at, &both[..1], true);
+    let mut run = restarted(run);
+    for now in [at + 1, at + 2] {
+        assert_eq!(
+            as_json(&run.repeats(identity, now).expect("repeats")),
+            as_json(std::slice::from_ref(verification))
+        );
+    }
+    assert_eq!(
+        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(&both),
+        "the report again at its own time"
+    );
+    // The verification went at the third step: each waits its own time from then on.
+    run.note_sent(at + 3, &both[1..], true);
+    assert!(!run.send_again_due(at + 4));
+    assert_eq!(
+        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(&reports[..1])
+    );
+    let later = at + 3 + 2 * FIRST;
+    assert_eq!(
+        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(&both)
+    );
+    let mut run = restarted(run);
+
+    // Member 1 verifies our channel: our report is answered.
+    let RingIncoming::EdgeOpened { edge, .. } = Table::relayed(&reports[0]) else {
+        panic!("not a channel report");
+    };
+    let verified = RingIncoming::EdgeVerified {
+        order_id: table.order_id,
+        edge,
+    };
+    table
+        .deliver(&mut run, 0, verified)
+        .await
+        .expect("verified");
+    assert_eq!(
+        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(std::slice::from_ref(verification))
+    );
+    // Past the window the instance refuses edge reports: none goes out again, and a step has
+    // nothing to do for them.
+    assert!(!run.send_again_due(ring.window_ends_at()));
+    assert!(
+        run.repeats(identity, ring.window_ends_at())
+            .expect("repeats")
+            .is_empty()
+    );
+
+    // A closed ring sends nothing again.
+    let closed = RingIncoming::Closed {
+        order_id: table.order_id,
+        closed: RingClosed {
+            ring_id: ring.id(),
+            verified: vec![0, 1, 2],
+            slashed: vec![],
+        },
+    };
+    table.deliver(&mut run, 0, closed).await.expect("closed");
+    assert!(!run.send_again_due(at + 10 * FIRST));
+    assert!(run.repeats(identity, at).expect("repeats").is_empty());
+}
+
+/// A step sends the state's message again after the wait although a relay took it the first
+/// time, and not before (#74).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
+    use std::time::Duration;
+
+    use mostro_core::prelude::unwrap_message_nip44;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Filter, Kind};
+
+    use crate::lease::link::Link;
+    use crate::relay::connected;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.committed(&[0, 1, 2]).await;
+    let mut run = runs.remove(0);
+    store.save(&run).expect("save");
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        instance,
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+
+    let mut sent = Vec::new();
+    for now in [
+        NOW,
+        NOW + 1,
+        NOW + RING_SEND_AGAIN_FIRST_SECS,
+        NOW + RING_SEND_AGAIN_FIRST_SECS + 1,
+    ] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    // A run stored before repeats has no record: once at once, then after the wait.
+    assert_eq!(sent, vec![1, 0, 1, 0]);
+    assert!(
+        store.load().expect("load").runs[0].send_again_due(NOW + 3 * RING_SEND_AGAIN_FIRST_SECS)
+    );
+
+    let client = connected(&relays).await.expect("connect");
+    let events = client
+        .fetch_events(
+            Filter::new()
+                .kind(Kind::PrivateDirectMessage)
+                .pubkey(instance),
+        )
+        .timeout(Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        let opened = unwrap_message_nip44(event, &table.instance)
+            .expect("unwrap")
+            .expect("for the instance");
+        assert_eq!(
+            opened.message.get_inner_message_kind().action,
+            Action::RingCommit
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A relay that limits bursts takes our channel report and refuses the verification behind it.
+/// The verification goes at the next step on its own; the report is not sent again before the
+/// next repeat's wait (#89 review). Sending the whole repeat again at every step would meet the
+/// same limit each time, and the verification would never go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nostr_sdk::local_relay::{LocalRelay, WritePolicy, WritePolicyResult};
+    use nostr_sdk::prelude::{Event, MachineReadablePrefix};
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    /// Refuses every second event it is sent.
+    #[derive(Debug, Default)]
+    struct EverySecondRefused(AtomicUsize);
+    impl WritePolicy for EverySecondRefused {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let refused = self.0.fetch_add(1, Ordering::SeqCst) % 2 == 1;
+            Box::pin(async move {
+                if refused {
+                    WritePolicyResult::reject(MachineReadablePrefix::RateLimited, "slow down")
+                } else {
+                    WritePolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let mut reports = Vec::new();
+    for (i, run) in runs.iter_mut().enumerate() {
+        let out = run
+            .tick(&table.members[i].node, NOW + 10)
+            .await
+            .expect("tick");
+        reports.push(out[0].clone());
+    }
+    let mut run = runs.remove(0);
+    table
+        .deliver(&mut run, 0, Table::relayed(&reports[2]))
+        .await
+        .expect("report to us");
+    table.confirm_all();
+    let out = run
+        .tick(&table.members[0].node, NOW + 40)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1, "our verification");
+    run.note_sent(NOW + 40, &[reports[0].clone(), out[0].clone()], false);
+    store.save(&run).expect("save");
+
+    let relay = LocalRelay::builder()
+        .write_policy(EverySecondRefused::default())
+        .build();
+    relay.run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let member = &table.members[0];
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    let at = NOW + 40 + FIRST;
+    let mut steps = Vec::new();
+    for now in [at, at + 1, at + 2, at + 3] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        steps.push((report.sent, report.problems.len()));
+    }
+    // The report went and the verification was refused; then the verification alone.
+    assert_eq!(steps, vec![(1, 1), (1, 0), (0, 0), (0, 0)]);
+    let stored = &store.load().expect("load").runs[0];
+    assert!(!stored.send_again_due(at + 2 * FIRST - 1));
+    assert!(stored.send_again_due(at + 2 * FIRST));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
