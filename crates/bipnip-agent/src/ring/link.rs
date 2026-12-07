@@ -44,11 +44,10 @@ async fn send_or_owe(
     let left = if run.unsent().is_empty() {
         send_in_order(link, &messages, report).await
     } else {
-        messages
+        messages.clone()
     };
-    if left.is_empty() {
-        run.note_sent(now, false);
-    } else {
+    run.note_sent(now, &messages[..messages.len() - left.len()], false);
+    if !left.is_empty() {
         let mut owed = run.unsent().to_vec();
         owed.extend(left);
         run.set_unsent(owed);
@@ -85,9 +84,7 @@ pub async fn step(
         let owed = run.unsent().to_vec();
         let left = send_in_order(link, &owed, &mut report).await;
         if left.len() != owed.len() {
-            if left.is_empty() {
-                run.note_sent(now, false);
-            }
+            run.note_sent(now, &owed[..owed.len() - left.len()], false);
             run.set_unsent(left);
             store.save(run)?;
         }
@@ -122,13 +119,20 @@ pub async fn step(
     }
     // What the instance must still act on goes out again after a wait, although a relay took
     // it: an instance that was down when it came never reads it (#74). After the messages, so
-    // that what they answered is not sent again. What a relay refused of it goes at the next
-    // step; what one took waits for the next repeat.
+    // that what they answered is not sent again. Each message waits its own time: one no relay
+    // took goes at the next step, and holds back no other.
     if run.send_again_due(now) {
         match run.repeats(link.identity(), now) {
             Ok(again) => {
-                let left = send_in_order(link, &again, &mut report).await;
-                run.note_repeat(now, &again, &left);
+                for message in &again {
+                    match link.send_to_instance(message).await {
+                        Ok(()) => {
+                            report.sent += 1;
+                            run.note_sent(now, std::slice::from_ref(message), true);
+                        }
+                        Err(e) => report.problems.push(format!("not sent: {e}")),
+                    }
+                }
                 store.save(run)?;
             }
             Err(e) => report.problems.push(format!("cannot send again: {e}")),

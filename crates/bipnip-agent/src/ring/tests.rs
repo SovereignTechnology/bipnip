@@ -1685,7 +1685,8 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let mut run = runs.remove(0);
     // A run stored before repeats has no record: once, at once.
     assert!(run.send_again_due(NOW));
-    run.note_sent(NOW, false);
+    let first = run.repeats(identity, NOW).expect("repeats");
+    run.note_sent(NOW, &first, false);
     assert!(!run.send_again_due(NOW + FIRST - 1));
     assert!(run.send_again_due(NOW + FIRST));
     let again = run.repeats(identity, NOW + FIRST).expect("repeats");
@@ -1699,7 +1700,7 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     commit
         .verify(&ring, &identity.public_key())
         .expect("the commit sent again verifies");
-    run.note_sent(NOW + FIRST, true);
+    run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let run = restarted(run);
     assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
@@ -1710,7 +1711,8 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
     let mut run = runs.remove(0);
     let identity = &table.members[0].identity;
-    run.note_sent(NOW, false);
+    let first = run.repeats(identity, NOW).expect("repeats");
+    run.note_sent(NOW, &first, false);
     assert_eq!(
         run.repeats(identity, NOW + FIRST).expect("repeats").len(),
         1
@@ -1748,7 +1750,7 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         reports.push(out[0].clone());
     }
     let mut run = runs.remove(0);
-    run.note_sent(NOW + 10, false);
+    run.note_sent(NOW + 10, &reports[..1], false);
     assert!(!run.send_again_due(NOW + 10 + FIRST - 1));
     assert!(run.send_again_due(NOW + 10 + FIRST));
     assert_eq!(
@@ -1770,37 +1772,47 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     let [verification] = out.as_slice() else {
         panic!("expected our verification, got {out:?}");
     };
-    run.note_sent(NOW + 40, false);
+    // A new message records only its own time: our verification's first send does not put off
+    // the report, which the instance may still not have (CodeRabbit on #89).
+    run.note_sent(NOW + 40, std::slice::from_ref(verification), false);
+    assert_eq!(
+        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(&reports[..1])
+    );
     let at = NOW + 40 + FIRST;
     assert!(run.send_again_due(at));
+    let both = run.repeats(identity, at).expect("repeats");
     assert_eq!(
-        as_json(&run.repeats(identity, at).expect("repeats")),
+        as_json(&both),
         as_json(&[reports[0].clone(), verification.clone()])
     );
-    // No relay took the repeat: nothing is recorded, all of it goes at the next step.
-    let both = run.repeats(identity, at).expect("repeats");
-    run.note_repeat(at, &both, &both);
-    assert!(run.send_again_due(at + 1));
-    // A relay took our report and refused our verification: the verification goes at the next
-    // step, and goes again at each step until a relay takes it; the report waits for the next
-    // repeat. Kept across a restart.
-    run.note_repeat(at, &both, &both[1..]);
+    // A relay took our report and refused our verification: the verification stays due at each
+    // step until a relay takes it, and the report goes again at its own doubled wait, though the
+    // verification is still refused then. Kept across a restart.
+    run.note_sent(at, &both[..1], true);
     let mut run = restarted(run);
     for now in [at + 1, at + 2] {
-        assert!(run.send_again_due(now));
-        let rest = run.repeats(identity, now).expect("repeats");
-        assert_eq!(as_json(&rest), as_json(std::slice::from_ref(verification)));
-        run.note_repeat(now, &rest, &rest);
+        assert_eq!(
+            as_json(&run.repeats(identity, now).expect("repeats")),
+            as_json(std::slice::from_ref(verification))
+        );
     }
-    let rest = run.repeats(identity, at + 3).expect("repeats");
-    run.note_repeat(at + 3, &rest, &[]);
-    // Both again a doubled wait after the repeat they were part of.
-    assert!(!run.send_again_due(at + 4));
-    assert!(!run.send_again_due(at + 2 * FIRST - 1));
-    assert!(run.send_again_due(at + 2 * FIRST));
     assert_eq!(
         as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
-        as_json(&[reports[0].clone(), verification.clone()])
+        as_json(&both),
+        "the report again at its own time"
+    );
+    // The verification went at the third step: each waits its own time from then on.
+    run.note_sent(at + 3, &both[1..], true);
+    assert!(!run.send_again_due(at + 4));
+    assert_eq!(
+        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(&reports[..1])
+    );
+    let later = at + 3 + 2 * FIRST;
+    assert_eq!(
+        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(&both)
     );
     let mut run = restarted(run);
 
@@ -1817,7 +1829,7 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         .await
         .expect("verified");
     assert_eq!(
-        as_json(&run.repeats(identity, at).expect("repeats")),
+        as_json(&run.repeats(identity, later).expect("repeats")),
         as_json(std::slice::from_ref(verification))
     );
     // Past the window the instance refuses edge reports: none goes out again.
@@ -1983,7 +1995,7 @@ async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
         .await
         .expect("tick");
     assert_eq!(out.len(), 1, "our verification");
-    run.note_sent(NOW + 40, false);
+    run.note_sent(NOW + 40, &[reports[0].clone(), out[0].clone()], false);
     store.save(&run).expect("save");
 
     let relay = LocalRelay::builder()
