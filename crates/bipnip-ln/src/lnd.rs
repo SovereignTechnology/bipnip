@@ -502,7 +502,7 @@ impl LightningBackend for LndBackend {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                done => return done.map(|_| ()),
+                done => return done.map(|_| ()).map_err(BackendError::after_drop),
             }
         }
     }

@@ -45,7 +45,7 @@ impl Stall {
                     .into()
             }
             Err(e) => format!(
-                "it is not active yet, and our node could not drop its connection to the peer: {e}"
+                "it is not active yet, and our node could not reset its connection to the peer: {e}"
             ),
         }
     }

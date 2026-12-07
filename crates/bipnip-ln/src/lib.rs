@@ -48,6 +48,21 @@ impl std::fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+impl BackendError {
+    /// The same error from a dial that followed a dropped connection, saying the drop happened:
+    /// otherwise it reads as if the connection were still up (CodeRabbit on #96).
+    pub fn after_drop(self) -> Self {
+        let after = |m: String| {
+            format!("the connection to the peer was dropped, but dialing it again failed: {m}")
+        };
+        match self {
+            BackendError::Unavailable(m) => BackendError::Unavailable(after(m)),
+            BackendError::Rejected(m) => BackendError::Rejected(after(m)),
+            other => other,
+        }
+    }
+}
+
 /// The node's own identity and chain view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
@@ -326,7 +341,8 @@ pub trait LightningBackend: Send + Sync {
     /// channels up afresh: the way out for a channel two nodes stopped moving on, confirmed but
     /// never active (#92). Every channel with the peer stops for that moment, so a backend does
     /// it at most once every [`RECONNECT_GAP`] for one peer, whichever run asks ([`ReconnectGap`]),
-    /// and refuses an ask sooner. A backend without it answers `Unsupported`.
+    /// and refuses an ask sooner. A dial after the drop that fails says the drop happened
+    /// ([`BackendError::after_drop`]). A backend without it answers `Unsupported`.
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         let _ = remote_pubkey;
         Err(BackendError::Unsupported("reconnecting a peer"))
@@ -390,6 +406,24 @@ impl ReconnectGap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dial_that_failed_after_the_drop_says_the_connection_was_dropped() {
+        let e = BackendError::Unavailable("LND did not answer in time".into()).after_drop();
+        assert_eq!(
+            e.to_string(),
+            "lightning node unavailable: the connection to the peer was dropped, but dialing it \
+             again failed: LND did not answer in time"
+        );
+        assert!(matches!(
+            BackendError::Rejected("refused".into()).after_drop(),
+            BackendError::Rejected(m) if m.starts_with("the connection to the peer was dropped") && m.ends_with(": refused")
+        ));
+        assert!(matches!(
+            BackendError::Unsupported("reconnect").after_drop(),
+            BackendError::Unsupported("reconnect")
+        ));
+    }
 
     #[test]
     fn a_backend_drops_one_peer_at_most_once_a_gap() {

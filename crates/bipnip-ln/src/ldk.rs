@@ -447,7 +447,9 @@ impl LightningBackend for LdkBackend {
             address,
             persist: true,
         };
-        call(self.client.connect_peer(request)).await?;
+        call(self.client.connect_peer(request))
+            .await
+            .map_err(BackendError::after_drop)?;
         self.redial.dialed(remote_pubkey);
         Ok(())
     }

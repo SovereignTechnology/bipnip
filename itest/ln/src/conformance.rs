@@ -51,9 +51,6 @@ fn step(name: &str) {
     println!("STEP {name}");
 }
 
-/// After a reconnect: the channel between `a` and `b` went down with the connection. Looks only
-/// once the drop has had time to show (else an active channel proves nothing), then waits for
-/// both sides to call it active again.
 /// Runs `act` (a reconnect and what follows it) while both sides' views of the channel funded at
 /// `outpoint` are read every 10 ms, and requires one of them to show it not active before
 /// `act`'s answer counts: a reconnect that dropped nothing fails here, however fast a backend
@@ -103,6 +100,8 @@ async fn drops(
     done
 }
 
+/// After a reconnect that [`drops`] saw take the channel down: waits for both sides to call it
+/// active again.
 async fn active_again(
     a: &dyn LightningBackend,
     a_key: &str,

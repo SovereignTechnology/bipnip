@@ -633,7 +633,7 @@ async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconne
     assert!(
         buyer
             .waiting_on()
-            .is_some_and(|why| why.contains("could not drop its connection")),
+            .is_some_and(|why| why.contains("could not reset its connection")),
         "{:?}",
         buyer.waiting_on()
     );
@@ -649,7 +649,7 @@ async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconne
     assert!(
         buyer
             .waiting_on()
-            .is_some_and(|why| why.contains("could not drop its connection"))
+            .is_some_and(|why| why.contains("could not reset its connection"))
     );
     assert_eq!(buyer.state(), BuyerState::Verifying);
 }
