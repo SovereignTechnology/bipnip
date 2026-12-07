@@ -2068,3 +2068,96 @@ async fn a_finished_ring_run_is_put_away_once_it_is_old() {
     assert!(dir.join("done").join(format!("{name}.json")).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
+    // As for leases (#90): once the offer was handed to the relays, the run stays with the
+    // daemon although the save after the send failed. It knows what went out, or what it still
+    // owes (#93).
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+
+    use nostr_sdk::local_relay::{LocalRelay, WritePolicy, WritePolicyResult};
+    use nostr_sdk::prelude::{Event, MachineReadablePrefix};
+
+    use crate::lease::link::Link;
+    use crate::ring::link::launch;
+    use crate::ring::store::RingStore;
+
+    /// Removes the store as the first message arrives, then takes the message or refuses it.
+    #[derive(Debug)]
+    struct StoreGone {
+        store: PathBuf,
+        refuse: bool,
+    }
+    impl WritePolicy for StoreGone {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let _ = std::fs::remove_dir_all(&self.store);
+            let refuse = self.refuse;
+            Box::pin(async move {
+                if refuse {
+                    WritePolicyResult::reject(MachineReadablePrefix::Error, "no")
+                } else {
+                    WritePolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    /// Removes the store directory when the test ends, passed or failed.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    // Taken: sent, and the failed save is a problem. Refused: also not sent, so still owed.
+    for (refuse, sent, problems, owed) in [(false, 1, 1, 0), (true, 0, 2, 1)] {
+        let dir = std::env::temp_dir().join(format!(
+            "bipnip-ring-launch-unsaved-{refuse}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
+        let store = RingStore::open(&dir).expect("store");
+        let relay = LocalRelay::builder()
+            .write_policy(StoreGone {
+                store: dir.clone(),
+                refuse,
+            })
+            .build();
+        relay.run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let link = Link::connect(
+            &relays,
+            member.identity.clone(),
+            member.trade.clone(),
+            instance,
+            0,
+            0,
+        )
+        .await
+        .expect("link");
+        let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
+        let report = launch(&mut run, &first, &link, &store)
+            .await
+            .expect("the first save held: the launch stands");
+        assert_eq!(
+            (report.sent, report.problems.len()),
+            (sent, problems),
+            "refused={refuse}: {:?}",
+            report.problems
+        );
+        assert_eq!(run.unsent().len(), owed, "refused={refuse}");
+    }
+}
