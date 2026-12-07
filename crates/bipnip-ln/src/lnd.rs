@@ -477,7 +477,7 @@ impl LightningBackend for LndBackend {
             remote_pubkey,
             peer.is_some(),
             peer.filter(|p| !p.inbound).map(|p| p.address.clone()),
-        );
+        )?;
         if reset.drop {
             // The gap is taken right before the drop, so it lies between drops however long the
             // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
@@ -513,7 +513,7 @@ impl LightningBackend for LndBackend {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Ok(_) => {
-                    self.redial.dialed(remote_pubkey);
+                    self.redial.dialed(remote_pubkey, reset.ticket);
                     return Ok(());
                 }
                 Err(e) => return Err(e.after_drop()),

@@ -404,7 +404,7 @@ impl LightningBackend for LdkBackend {
             remote_pubkey,
             peer.is_some_and(|p| p.is_connected),
             peer.filter(|p| p.is_persisted).map(|p| p.address.clone()),
-        );
+        )?;
         if reset.drop {
             // The gap is taken right before the drop, so it lies between drops however long the
             // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
@@ -425,7 +425,7 @@ impl LightningBackend for LdkBackend {
         call(self.client.connect_peer(request))
             .await
             .map_err(BackendError::after_drop)?;
-        self.redial.dialed(remote_pubkey);
+        self.redial.dialed(remote_pubkey, reset.ticket);
         Ok(())
     }
 
