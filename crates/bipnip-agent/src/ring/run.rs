@@ -36,7 +36,7 @@
 use bipnip_ln::{InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
-use mostro_core::prelude::{CantDoReason, Message};
+use mostro_core::prelude::{Action, CantDoReason, Message};
 use mostro_core::ring::{Ring, RingTerms};
 use mostro_core::ring_message::{RingOffer, RingRoster, RingSeat};
 use mostro_core::rules::Rules;
@@ -70,12 +70,15 @@ fn send_again_wait(again: u32) -> u64 {
 
 /// When what the member's state owes the instance last went out, and how many times it went out
 /// again in that state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SentAt {
     state: RingState,
     at: u64,
     again: u32,
+    /// What of the repeat at `at` no relay took, by action: it goes at the next step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<Action>,
 }
 
 /// Why a message or a tick did nothing.
@@ -397,7 +400,7 @@ impl RingRun {
     /// seconds): `again` when it was a repeat ([`Self::repeats`]), otherwise a new message of
     /// the state. Stored with the run.
     pub fn note_sent(&mut self, now: u64, again: bool) {
-        let again = match self.sent_at {
+        let again = match &self.sent_at {
             Some(sent) if sent.state == self.state && again => sent.again.saturating_add(1),
             Some(sent) if sent.state == self.state => sent.again,
             _ => 0,
@@ -406,7 +409,36 @@ impl RingRun {
             state: self.state,
             at: now,
             again,
+            left: Vec::new(),
         });
+    }
+
+    /// Records a repeat ([`Self::repeats`]) sent at `now` (unix seconds), of which no relay took
+    /// `left`: the messages from the first one a relay refused. What a relay took waits for the
+    /// next repeat. What none took goes at the next step, as an owed message does, made again
+    /// by [`Self::repeats`], so an edge report still stops at the window's end. When nothing
+    /// went, nothing is recorded: all of it goes at the next step.
+    pub fn note_repeat(&mut self, now: u64, repeated: &[Message], left: &[Message]) {
+        if !left.is_empty() && left.len() == repeated.len() {
+            return;
+        }
+        // The rest of a repeat keeps the time and the count of the repeat.
+        if !self.repeat_unfinished() {
+            self.note_sent(now, true);
+        }
+        if let Some(sent) = self.sent_at.as_mut() {
+            sent.left = left
+                .iter()
+                .map(|message| message.get_inner_message_kind().action.clone())
+                .collect();
+        }
+    }
+
+    /// True when a relay refused part of the state's last repeat.
+    fn repeat_unfinished(&self) -> bool {
+        self.sent_at
+            .as_ref()
+            .is_some_and(|sent| sent.state == self.state && !sent.left.is_empty())
     }
 
     /// True when the instance still has to act on something this member sent: its commit while
@@ -427,14 +459,15 @@ impl RingRun {
     /// read (#74). The wait since it last went out grows with each repeat
     /// ([`RING_SEND_AGAIN_FIRST_SECS`], doubling up to an hour). The instance refuses a commit,
     /// a channel report or a verification it already has, and a refusal leaves `Committed` and
-    /// `Open` as they are. Never while an older message is still owed.
+    /// `Open` as they are. What a relay refused of a repeat is due at once
+    /// ([`Self::note_repeat`]). Never while an older message is still owed.
     pub fn send_again_due(&self, now: u64) -> bool {
         if !self.unsent.is_empty() || !self.waits_on_instance() {
             return false;
         }
-        match self.sent_at {
+        match &self.sent_at {
             Some(sent) if sent.state == self.state => {
-                now >= sent.at.saturating_add(send_again_wait(sent.again))
+                !sent.left.is_empty() || now >= sent.at.saturating_add(send_again_wait(sent.again))
             }
             // Nothing on record for this state: a run stored before this was kept. Once now,
             // and on the record from then on.
@@ -445,7 +478,8 @@ impl RingRun {
     /// What the state owes the instance, made again at `now` (unix seconds): the commit, signed
     /// with `identity`; our channel report; our verification. Edge reports only before the
     /// window ends: the instance refuses them after it, and a refusal that reached a ring
-    /// already closed as partial would drop an unpaid bond claim.
+    /// already closed as partial would drop an unpaid bond claim. After a repeat a relay took
+    /// only part of, only what it refused ([`Self::note_repeat`]).
     pub fn repeats(&self, identity: &Keys, now: u64) -> Result<Vec<Message>, RingRunError> {
         if !self.waits_on_instance() {
             return Ok(Vec::new());
@@ -454,18 +488,19 @@ impl RingRun {
             return Ok(Vec::new());
         };
         let ring = roster.validate()?;
-        if self.state == RingState::Committed {
-            return Ok(vec![ring_wire::commit(order_id, &ring, identity)]);
-        }
         let mut out = Vec::new();
-        if now >= ring.window_ends_at() {
-            return Ok(out);
+        if self.state == RingState::Committed {
+            out.push(ring_wire::commit(order_id, &ring, identity));
+        } else if now < ring.window_ends_at() {
+            if let (Some(outpoint), false) = (&self.out_outpoint, self.out_confirmed) {
+                out.push(ring_wire::edge_opened(order_id, &ring, outpoint)?);
+            }
+            if let (Some(outpoint), true) = (&self.in_outpoint, self.in_confirmed) {
+                out.push(ring_wire::edge_verified(order_id, &ring, outpoint)?);
+            }
         }
-        if let (Some(outpoint), false) = (&self.out_outpoint, self.out_confirmed) {
-            out.push(ring_wire::edge_opened(order_id, &ring, outpoint)?);
-        }
-        if let (Some(outpoint), true) = (&self.in_outpoint, self.in_confirmed) {
-            out.push(ring_wire::edge_verified(order_id, &ring, outpoint)?);
+        if let Some(sent) = self.sent_at.as_ref().filter(|_| self.repeat_unfinished()) {
+            out.retain(|message| sent.left.contains(&message.get_inner_message_kind().action));
         }
         Ok(out)
     }
@@ -694,7 +729,7 @@ impl RingRun {
                 .map(Message::as_json)
                 .collect::<Result<_, _>>()
                 .map_err(|_| corrupt("a message that is owed"))?,
-            sent_at: self.sent_at,
+            sent_at: self.sent_at.clone(),
             outcome_sent: self.outcome_sent,
         };
         serde_json::to_string(&record).map_err(|e| StoreError::Corrupt(e.to_string()))

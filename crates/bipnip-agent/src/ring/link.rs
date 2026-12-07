@@ -122,14 +122,14 @@ pub async fn step(
     }
     // What the instance must still act on goes out again after a wait, although a relay took
     // it: an instance that was down when it came never reads it (#74). After the messages, so
-    // that what they answered is not sent again.
+    // that what they answered is not sent again. What a relay refused of it goes at the next
+    // step; what one took waits for the next repeat.
     if run.send_again_due(now) {
         match run.repeats(link.identity(), now) {
             Ok(again) => {
-                if send_in_order(link, &again, &mut report).await.is_empty() {
-                    run.note_sent(now, true);
-                    store.save(run)?;
-                }
+                let left = send_in_order(link, &again, &mut report).await;
+                run.note_repeat(now, &again, &left);
+                store.save(run)?;
             }
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }

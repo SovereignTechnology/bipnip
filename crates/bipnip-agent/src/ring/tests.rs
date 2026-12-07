@@ -1777,6 +1777,31 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         as_json(&run.repeats(identity, at).expect("repeats")),
         as_json(&[reports[0].clone(), verification.clone()])
     );
+    // No relay took the repeat: nothing is recorded, all of it goes at the next step.
+    let both = run.repeats(identity, at).expect("repeats");
+    run.note_repeat(at, &both, &both);
+    assert!(run.send_again_due(at + 1));
+    // A relay took our report and refused our verification: the verification goes at the next
+    // step, and goes again at each step until a relay takes it; the report waits for the next
+    // repeat. Kept across a restart.
+    run.note_repeat(at, &both, &both[1..]);
+    let mut run = restarted(run);
+    for now in [at + 1, at + 2] {
+        assert!(run.send_again_due(now));
+        let rest = run.repeats(identity, now).expect("repeats");
+        assert_eq!(as_json(&rest), as_json(std::slice::from_ref(verification)));
+        run.note_repeat(now, &rest, &rest);
+    }
+    let rest = run.repeats(identity, at + 3).expect("repeats");
+    run.note_repeat(at + 3, &rest, &[]);
+    // Both again a doubled wait after the repeat they were part of.
+    assert!(!run.send_again_due(at + 4));
+    assert!(!run.send_again_due(at + 2 * FIRST - 1));
+    assert!(run.send_again_due(at + 2 * FIRST));
+    assert_eq!(
+        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(&[reports[0].clone(), verification.clone()])
+    );
     let mut run = restarted(run);
 
     // Member 1 verifies our channel: our report is answered.
@@ -1892,6 +1917,104 @@ async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
             Action::RingCommit
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A relay that limits bursts takes our channel report and refuses the verification behind it.
+/// The verification goes at the next step on its own; the report is not sent again before the
+/// next repeat's wait (#89 review). Sending the whole repeat again at every step would meet the
+/// same limit each time, and the verification would never go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nostr_sdk::local_relay::{LocalRelay, WritePolicy, WritePolicyResult};
+    use nostr_sdk::prelude::{Event, MachineReadablePrefix};
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    /// Refuses every second event it is sent.
+    #[derive(Debug, Default)]
+    struct EverySecondRefused(AtomicUsize);
+    impl WritePolicy for EverySecondRefused {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let refused = self.0.fetch_add(1, Ordering::SeqCst) % 2 == 1;
+            Box::pin(async move {
+                if refused {
+                    WritePolicyResult::reject(MachineReadablePrefix::RateLimited, "slow down")
+                } else {
+                    WritePolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let mut reports = Vec::new();
+    for (i, run) in runs.iter_mut().enumerate() {
+        let out = run
+            .tick(&table.members[i].node, NOW + 10)
+            .await
+            .expect("tick");
+        reports.push(out[0].clone());
+    }
+    let mut run = runs.remove(0);
+    table
+        .deliver(&mut run, 0, Table::relayed(&reports[2]))
+        .await
+        .expect("report to us");
+    table.confirm_all();
+    let out = run
+        .tick(&table.members[0].node, NOW + 40)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1, "our verification");
+    run.note_sent(NOW + 40, false);
+    store.save(&run).expect("save");
+
+    let relay = LocalRelay::builder()
+        .write_policy(EverySecondRefused::default())
+        .build();
+    relay.run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let member = &table.members[0];
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    let at = NOW + 40 + FIRST;
+    let mut steps = Vec::new();
+    for now in [at, at + 1, at + 2, at + 3] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        steps.push((report.sent, report.problems.len()));
+    }
+    // The report went and the verification was refused; then the verification alone.
+    assert_eq!(steps, vec![(1, 1), (1, 0), (0, 0), (0, 0)]);
+    let stored = &store.load().expect("load").runs[0];
+    assert!(!stored.send_again_due(at + 2 * FIRST - 1));
+    assert!(stored.send_again_due(at + 2 * FIRST));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
