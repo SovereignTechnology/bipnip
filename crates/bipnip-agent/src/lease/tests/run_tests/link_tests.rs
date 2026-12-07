@@ -11,7 +11,9 @@ use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
 
 use super::{BUYER, SELLER, Stage};
 use crate::lease::link::{Link, launch_buyer, launch_seller, step_buyer, step_seller};
-use crate::lease::run::{BuyerRun, BuyerState, Outgoing, SellerRun, SellerState};
+use crate::lease::run::{
+    BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, SellerRun, SellerState,
+};
 use crate::lease::store::LeaseStore;
 use crate::lease_wire;
 use crate::relay::connected;
@@ -334,6 +336,75 @@ async fn a_lease_runs_over_a_relay_and_survives_both_agents_restarting() {
             Action::LeaseActive,
         ]
     );
+}
+
+/// An unanswered offer ends on a step an hour past the offer's expiry, not at the expiry (#83).
+/// The hour is for an answer sent in time that reaches us late: a relay that is down reads as an
+/// empty fetch, not a failed one (measured on the mock relay), so only the grace covers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_offer_ends_on_a_step_an_hour_past_its_expiry() {
+    let wired = Wired::new("unanswered").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+        .await
+        .expect("launch");
+    let expires_at = wired.stage.offer.expires_at;
+    for (now, state) in [
+        (expires_at, SellerState::Offering),
+        (expires_at + OFFER_ANSWER_GRACE_SECS, SellerState::Canceled),
+    ] {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            now,
+        )
+        .await
+        .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(seller.state(), state);
+        let stored = wired.seller_store.load().expect("load").sellers;
+        assert_eq!(stored[0].state(), state, "and stored so");
+    }
+}
+
+/// An answer the instance sent in time is applied before the run gives the offer up, even when it
+/// is first read after the offer's expiry and grace.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_sent_in_time_and_read_late_is_still_applied() {
+    let mut wired = Wired::new("answered-late").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    assert_eq!(wired.instance.saw, vec![Action::LeaseOffer]);
+    step_seller(
+        &mut seller,
+        &mut seller_link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        wired.stage.offer.expires_at + OFFER_ANSWER_GRACE_SECS,
+    )
+    .await
+    .expect("step");
+    assert_eq!(seller.state(), SellerState::Open);
+    assert_eq!(seller.order_id(), Some(wired.stage.order_id));
 }
 
 #[tokio::test(flavor = "multi_thread")]

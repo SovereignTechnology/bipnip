@@ -58,6 +58,24 @@ def check_run_past_its_deadline():
         assert stuck[0]["money"] is True and stuck[0]["run_kind"] == "lease", stuck[0]
 
 
+def check_a_lease_stuck_offering_is_not_money():
+    """A lease past its deadline while still offering is stuck, but it holds nothing (#83)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.runs.append({"agent": "alice", "run": "r1", "kind": "lease",
+                            "started": time.time() - 100, "deadline": time.time() - 1})
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": "r1", "state": "offering", "finished": False}] if method == "lease.list" else []
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert len(stuck) == 1, driver.findings
+        assert stuck[0]["money"] is False and stuck[0]["state"] == "offering", stuck[0]
+
+
 def check_a_failing_audit_does_not_end_the_soak():
     """An exception inside one audit is a driver-error finding, and the caller goes on."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +107,8 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
 
 if __name__ == "__main__":
     failed = 0
-    for check in (check_run_past_its_deadline, check_a_failing_audit_does_not_end_the_soak,
+    for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
+                  check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:
             check()
