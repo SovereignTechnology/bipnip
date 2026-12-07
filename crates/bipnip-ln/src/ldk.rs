@@ -424,7 +424,6 @@ impl LightningBackend for LdkBackend {
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         node_key(remote_pubkey)?;
-        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         // A disconnect also takes the peer out of the node's peer store, so the node would not
         // dial it again. Where the store had it, with the address the node dials, it is put back
         // and dialed; where it did not, the peer made the connection, and its side dials again.
@@ -434,6 +433,9 @@ impl LightningBackend for LdkBackend {
             .iter()
             .find(|p| p.node_id == remote_pubkey && p.is_persisted)
             .map(|p| p.address.clone());
+        // The gap is taken right before the drop, so it lies between drops however long the
+        // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         let dial = self.redial.before_drop(remote_pubkey, stored);
         call(self.client.disconnect_peer(DisconnectPeerRequest {
             node_pubkey: remote_pubkey.to_string(),

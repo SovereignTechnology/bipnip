@@ -459,7 +459,6 @@ impl LightningBackend for LndBackend {
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         node_key(remote_pubkey)?;
-        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         let mut c = self.client.clone();
         // LND forgets a peer it is told to drop and never dials it again by itself. So where our
         // node made the connection, it dials the same address afterwards; where the peer made
@@ -475,6 +474,9 @@ impl LightningBackend for LndBackend {
             .iter()
             .find(|p| p.pub_key == remote_pubkey && !p.inbound)
             .map(|p| p.address.clone());
+        // The gap is taken right before the drop, so it lies between drops however long the
+        // lookup took, and a lookup that failed doesn't use it up (CodeRabbit on #96).
+        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         call(
             RPC_TIMEOUT,
             c.lightning().disconnect_peer(DisconnectPeerRequest {
