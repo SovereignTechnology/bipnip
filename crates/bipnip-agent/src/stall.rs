@@ -37,12 +37,16 @@ impl Stall {
         }
         self.asked_at = Some(now);
         match backend.reconnect(peer).await {
+            // Where the peer made the connection, only the peer's side can dial again: the next
+            // look says whether the channel came back (CodeRabbit on #96).
             Ok(()) => {
-                "it is not active yet: our node reconnected to the peer to set it up again".into()
+                "it is not active yet: our node dropped its connection to the peer, for both \
+                       to set the channel up again"
+                    .into()
             }
-            Err(e) => {
-                format!("it is not active yet, and our node could not reconnect to the peer: {e}")
-            }
+            Err(e) => format!(
+                "it is not active yet, and our node could not drop its connection to the peer: {e}"
+            ),
         }
     }
 }

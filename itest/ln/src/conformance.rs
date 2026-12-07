@@ -17,9 +17,11 @@
 //! its first argument; the second is B's node key), the run also opens a second, small channel,
 //! closes it, and checks that both ends know it closed and by whom.
 
+use std::future::Future;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bipnip_agent::ring::bond::payment_hash_of;
 use bipnip_ln::cln::ClnBackend;
@@ -52,13 +54,61 @@ fn step(name: &str) {
 /// After a reconnect: the channel between `a` and `b` went down with the connection. Looks only
 /// once the drop has had time to show (else an active channel proves nothing), then waits for
 /// both sides to call it active again.
+/// Runs `act` (a reconnect and what follows it) while both sides' views of the channel funded at
+/// `outpoint` are read every 10 ms, and requires one of them to show it not active before
+/// `act`'s answer counts: a reconnect that dropped nothing fails here, however fast a backend
+/// dials again (CodeRabbit on #96). An `act` that fails is answered at once.
+async fn drops(
+    a: &dyn LightningBackend,
+    a_key: &str,
+    b: &dyn LightningBackend,
+    b_key: &str,
+    outpoint: &str,
+    act: impl Future<Output = Result<(), BackendError>>,
+) -> Result<(), BackendError> {
+    let seen = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let watch = async {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !seen.load(Ordering::Relaxed)
+            && !failed.load(Ordering::Relaxed)
+            && Instant::now() < deadline
+        {
+            for (node, peer) in [(a, b_key), (b, a_key)] {
+                let down = node.channels_with(peer).await.is_ok_and(|c| {
+                    c.iter()
+                        .any(|c| c.funding_outpoint == outpoint && !c.active)
+                });
+                if down {
+                    seen.store(true, Ordering::Relaxed);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let run = async {
+        let done = act.await;
+        if done.is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        done
+    };
+    let ((), done) = tokio::join!(watch, run);
+    if done.is_ok() {
+        assert!(
+            seen.load(Ordering::Relaxed),
+            "neither side ever read the channel as not active: the reconnect dropped nothing"
+        );
+    }
+    done
+}
+
 async fn active_again(
     a: &dyn LightningBackend,
     a_key: &str,
     b: &dyn LightningBackend,
     b_key: &str,
 ) {
-    tokio::time::sleep(Duration::from_secs(3)).await;
     for (side, node, peer) in [("A", a, b_key), ("B", b, a_key)] {
         until(&format!("channel active again on {side}"), 120, || async {
             node.channels_with(peer)
@@ -421,25 +471,34 @@ async fn main() {
     step(
         "reconnect: B drops A, which dialed it, and A dials B again, as a seller's agent does (#92)",
     );
-    match b.reconnect(&ia.node_pubkey).await {
+    let done = drops(a, &ia.node_pubkey, b, &ib.node_pubkey, &outpoint, async {
+        b.reconnect(&ia.node_pubkey).await?;
+        // A's node may not dial again by itself: LND forgets the address it dialed once the
+        // peer's node announcement names none. So the agent of the node that opened the
+        // channel dials the address the peer gave.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        a.connect(&ib.node_pubkey, &env("B_P2P"))
+            .await
+            .expect("dial B again");
+        Ok(())
+    })
+    .await;
+    match done {
         Err(BackendError::Unsupported(why)) => {
             println!("  not supported by B's backend ({why}); skipped");
         }
         done => {
             done.expect("reconnect");
-            // A's node may not dial again by itself: LND forgets the address it dialed once the
-            // peer's node announcement names none. So the agent of the node that opened the
-            // channel dials the address the peer gave.
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            a.connect(&ib.node_pubkey, &env("B_P2P"))
-                .await
-                .expect("dial B again");
             active_again(a, &ia.node_pubkey, b, &ib.node_pubkey).await;
         }
     }
 
     step("reconnect: A drops B, the node it dialed, and dials it again (#92)");
-    match a.reconnect(&ib.node_pubkey).await {
+    let done = drops(a, &ia.node_pubkey, b, &ib.node_pubkey, &outpoint, async {
+        a.reconnect(&ib.node_pubkey).await
+    })
+    .await;
+    match done {
         Err(BackendError::Unsupported(why)) => {
             println!("  not supported by A's backend ({why}); skipped");
         }

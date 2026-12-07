@@ -11,6 +11,10 @@
 //! Keys and identifiers cross this boundary as hex strings, so the trait does not tie callers to
 //! one secp256k1 version (rust-bitcoin 0.32 and rust-nostr 0.45 carry two).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 
 #[cfg(feature = "cln")]
@@ -320,7 +324,9 @@ pub trait LightningBackend: Send + Sync {
     /// node made the connection. Where the peer made it, the peer's side must dial again: its
     /// node may, its agent does (it knows the address it dialed). Both sides then set their
     /// channels up afresh: the way out for a channel two nodes stopped moving on, confirmed but
-    /// never active (#92). A backend without it answers `Unsupported`.
+    /// never active (#92). Every channel with the peer stops for that moment, so a backend does
+    /// it at most once every [`RECONNECT_GAP`] for one peer, whichever run asks ([`ReconnectGap`]),
+    /// and refuses an ask sooner. A backend without it answers `Unsupported`.
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         let _ = remote_pubkey;
         Err(BackendError::Unsupported("reconnecting a peer"))
@@ -351,9 +357,63 @@ pub trait LightningBackend: Send + Sync {
     async fn graph_channels(&self, node_pubkey: &str) -> Result<Vec<GraphChannel>, BackendError>;
 }
 
+/// How often a backend drops its connection to one peer, at most (#92).
+pub const RECONNECT_GAP: Duration = Duration::from_secs(600);
+
+/// When a backend last dropped its connection to each peer. Every run that waits on a peer asks
+/// through the same backend, so two of them cannot drop the peer twice in a row, and the second
+/// undo what the first set going. Shared by a backend's clones; kept in memory only.
+#[derive(Debug, Clone, Default)]
+pub struct ReconnectGap {
+    last: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl ReconnectGap {
+    /// Takes `peer`'s turn at `now`, or says when the last one was.
+    pub fn take(&self, peer: &str, now: Instant) -> Result<(), BackendError> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = last.get(peer) {
+            let since = now.saturating_duration_since(*at);
+            if since < RECONNECT_GAP {
+                return Err(BackendError::Rejected(format!(
+                    "it did so {} s ago, and does at most every {} s",
+                    since.as_secs(),
+                    RECONNECT_GAP.as_secs()
+                )));
+            }
+        }
+        last.insert(peer.to_string(), now);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_drops_one_peer_at_most_once_a_gap() {
+        // Two runs waiting on the same peer share the turn (CodeRabbit on #96).
+        let gap = ReconnectGap::default();
+        let shared = gap.clone();
+        let t0 = Instant::now();
+        assert_eq!(
+            gap.take("peer", t0),
+            Ok(()),
+            "the first ask goes ahead at once"
+        );
+        let early = shared
+            .take("peer", t0 + RECONNECT_GAP - Duration::from_secs(1))
+            .expect_err("too soon");
+        assert!(early.to_string().contains("599 s ago"), "{early}");
+        assert_eq!(
+            gap.take("other", t0),
+            Ok(()),
+            "another peer has its own turn"
+        );
+        assert_eq!(shared.take("peer", t0 + RECONNECT_GAP), Ok(()));
+        assert!(gap.take("peer", t0 + RECONNECT_GAP).is_err());
+    }
 
     #[test]
     fn errors_display_without_secrets() {

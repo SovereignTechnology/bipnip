@@ -125,6 +125,7 @@ fn scid_block(scid: &str) -> Option<u32> {
 pub struct ClnBackend {
     socket: PathBuf,
     labels: AtomicU64,
+    gap: crate::ReconnectGap,
 }
 
 impl ClnBackend {
@@ -135,6 +136,7 @@ impl ClnBackend {
         ClnBackend {
             socket: rpc_socket.to_path_buf(),
             labels: AtomicU64::new(0),
+            gap: crate::ReconnectGap::default(),
         }
     }
 
@@ -431,6 +433,7 @@ impl LightningBackend for ClnBackend {
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         node_key(remote_pubkey)?;
+        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         // Core Lightning connects again by itself to a peer it has a channel with.
         self.rpc("disconnect", json!({"id": remote_pubkey, "force": true}))
             .await

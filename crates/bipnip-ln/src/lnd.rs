@@ -49,6 +49,7 @@ const ROUTE_TIMEOUT_SECS: i32 = 60;
 #[derive(Clone)]
 pub struct LndBackend {
     client: Client,
+    gap: crate::ReconnectGap,
 }
 
 fn status_error(s: Status) -> BackendError {
@@ -149,7 +150,10 @@ impl LndBackend {
         )
         .await
         .map_err(|e| BackendError::Unavailable(format!("LND connection setup: {e}")))?;
-        Ok(LndBackend { client })
+        Ok(LndBackend {
+            client,
+            gap: crate::ReconnectGap::default(),
+        })
     }
 
     async fn tip(&self) -> Result<u32, BackendError> {
@@ -455,6 +459,7 @@ impl LightningBackend for LndBackend {
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
         node_key(remote_pubkey)?;
+        self.gap.take(remote_pubkey, std::time::Instant::now())?;
         let mut c = self.client.clone();
         // LND forgets a peer it is told to drop and never dials it again by itself. So where our
         // node made the connection, it dials the same address afterwards; where the peer made
