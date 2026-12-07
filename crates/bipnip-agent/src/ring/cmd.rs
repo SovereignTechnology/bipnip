@@ -82,11 +82,8 @@ async fn own_seat(
 /// Says so when a first message reached no relay. The run is stored as owing it, and the loop
 /// that follows sends it again.
 fn note_unsent(report: &StepReport, what: &str) {
-    if report.sent == 0 {
-        eprintln!(
-            "note: {what} reached no relay yet and will be sent again ({})",
-            report.problems.join("; ")
-        );
+    for note in report.launch_notes(what) {
+        eprintln!("{note}");
     }
 }
 

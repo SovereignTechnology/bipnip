@@ -283,6 +283,25 @@ pub struct StepReport {
     pub problems: Vec<String>,
 }
 
+impl StepReport {
+    /// What to tell the operator after a launch. When the first message reached no relay: that
+    /// it will be sent again, and why. Once it went out: each problem on its own, a run not saved
+    /// after its message went out, say, which still runs (#93).
+    pub fn launch_notes(&self, what: &str) -> Vec<String> {
+        if self.sent == 0 {
+            vec![format!(
+                "note: {what} reached no relay yet and will be sent again ({})",
+                self.problems.join("; ")
+            )]
+        } else {
+            self.problems
+                .iter()
+                .map(|problem| format!("note: {what}: {problem}"))
+                .collect()
+        }
+    }
+}
+
 /// Sends each message; true when every one reached a relay.
 async fn send_all(link: &Link, outgoing: &[Outgoing], report: &mut StepReport) -> bool {
     let mut all_sent = true;

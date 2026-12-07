@@ -174,14 +174,11 @@ pub(crate) async fn link_for(
     .map(|link| link.with_outcomes(outcomes))
 }
 
-/// Says so when a first message reached no relay. The run is stored as owing it, and the loop
-/// that follows sends it again.
+/// Says so when a first message reached no relay (the run is stored as owing it, and the loop
+/// that follows sends it again), and what else went wrong once it went out.
 fn owed_note(report: &StepReport, what: &str) {
-    if report.sent == 0 {
-        eprintln!(
-            "note: {what} reached no relay yet and will be sent again ({})",
-            report.problems.join("; ")
-        );
+    for note in report.launch_notes(what) {
+        eprintln!("{note}");
     }
 }
 

@@ -2110,6 +2110,14 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
         }
     }
 
+    /// Removes the store directory when the test ends, passed or failed.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let table = Table::new(2);
     let member = &table.members[0];
     let instance = table.instance.public_key();
@@ -2120,6 +2128,7 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
         let store = RingStore::open(&dir).expect("store");
         let relay = LocalRelay::builder()
             .write_policy(StoreGone {
@@ -2150,6 +2159,5 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
             report.problems
         );
         assert_eq!(run.unsent().len(), owed, "refused={refuse}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
