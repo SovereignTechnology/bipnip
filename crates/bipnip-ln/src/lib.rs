@@ -341,8 +341,8 @@ pub trait LightningBackend: Send + Sync {
     /// channels up afresh: the way out for a channel two nodes stopped moving on, confirmed but
     /// never active (#92). Every channel with the peer stops for that moment, so a backend does
     /// it at most once every [`RECONNECT_GAP`] for one peer, whichever run asks ([`ReconnectGap`]),
-    /// and refuses an ask sooner. A dial after the drop that fails says the drop happened
-    /// ([`BackendError::after_drop`]), and the next reconnect dials that peer again. A peer the
+    /// and refuses an ask sooner. A dial after this reconnect's drop that fails says the drop
+    /// happened ([`BackendError::after_drop`]), and the next reconnect dials that peer again. A peer the
     /// node is not connected to is never dropped: a drop could cancel the node's own dialing.
     /// A backend without it answers `Unsupported`.
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
@@ -434,6 +434,16 @@ pub(crate) struct Reset {
     pub dial: Option<String>,
     /// This attempt's ticket, for [`Redial::dialed`].
     pub ticket: u64,
+}
+
+#[cfg(any(feature = "lnd", feature = "ldk"))]
+impl Reset {
+    /// The error of this attempt's dial: saying the connection was dropped where this attempt
+    /// dropped it ([`BackendError::after_drop`]), and as the node gave it where it only dialed
+    /// (CodeRabbit on #96).
+    pub(crate) fn dial_failed(&self, e: BackendError) -> BackendError {
+        if self.drop { e.after_drop() } else { e }
+    }
 }
 
 #[cfg(any(feature = "lnd", feature = "ldk"))]
@@ -559,6 +569,28 @@ mod tests {
         // The latest attempt's dial is accepted: nothing is kept.
         redial.dialed("peer", next.ticket);
         assert!(redial.plan("peer", false, None).is_err());
+    }
+
+    #[cfg(any(feature = "lnd", feature = "ldk"))]
+    #[test]
+    fn a_dial_without_a_drop_fails_with_the_node_s_own_error() {
+        let refused = || BackendError::Rejected("refused".into());
+        let mut reset = Reset {
+            drop: true,
+            dial: Some("203.0.113.7:9735".into()),
+            ticket: 1,
+        };
+        assert!(
+            reset
+                .dial_failed(refused())
+                .to_string()
+                .contains("the connection to the peer was dropped")
+        );
+        reset.drop = false;
+        assert!(matches!(
+            reset.dial_failed(refused()),
+            BackendError::Rejected(m) if m == "refused"
+        ));
     }
 
     #[test]

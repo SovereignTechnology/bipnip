@@ -473,7 +473,7 @@ impl LightningBackend for LndBackend {
         )
         .await?;
         let peer = peers.peers.iter().find(|p| p.pub_key == remote_pubkey);
-        let reset = self.redial.plan(
+        let mut reset = self.redial.plan(
             remote_pubkey,
             peer.is_some(),
             peer.filter(|p| !p.inbound).map(|p| p.address.clone()),
@@ -490,7 +490,7 @@ impl LightningBackend for LndBackend {
             )
             .await?;
         }
-        let Some(host) = reset.dial else {
+        let Some(host) = reset.dial.take() else {
             return Ok(());
         };
         let req = ConnectPeerRequest {
@@ -516,7 +516,7 @@ impl LightningBackend for LndBackend {
                     self.redial.dialed(remote_pubkey, reset.ticket);
                     return Ok(());
                 }
-                Err(e) => return Err(e.after_drop()),
+                Err(e) => return Err(reset.dial_failed(e)),
             }
         }
     }

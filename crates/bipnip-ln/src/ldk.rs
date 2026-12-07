@@ -400,7 +400,7 @@ impl LightningBackend for LdkBackend {
         // made the connection, and its side dials again.
         let peers = call(self.client.list_peers(ListPeersRequest {})).await?;
         let peer = peers.peers.iter().find(|p| p.node_id == remote_pubkey);
-        let reset = self.redial.plan(
+        let mut reset = self.redial.plan(
             remote_pubkey,
             peer.is_some_and(|p| p.is_connected),
             peer.filter(|p| p.is_persisted).map(|p| p.address.clone()),
@@ -414,7 +414,7 @@ impl LightningBackend for LdkBackend {
             }))
             .await?;
         }
-        let Some(address) = reset.dial else {
+        let Some(address) = reset.dial.take() else {
             return Ok(());
         };
         let request = ConnectPeerRequest {
@@ -424,7 +424,7 @@ impl LightningBackend for LdkBackend {
         };
         call(self.client.connect_peer(request))
             .await
-            .map_err(BackendError::after_drop)?;
+            .map_err(|e| reset.dial_failed(e))?;
         self.redial.dialed(remote_pubkey, reset.ticket);
         Ok(())
     }
