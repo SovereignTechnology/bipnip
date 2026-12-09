@@ -10,6 +10,8 @@ sees no HTLCs and no channels, only what a check puts in front of it.
 
 import importlib.util
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -76,6 +78,112 @@ def check_a_lease_stuck_offering_is_not_money():
         assert stuck[0]["money"] is False and stuck[0]["state"] == "offering", stuck[0]
 
 
+def check_a_node_down_is_reported_and_started_once():
+    """A node that does not answer on two audits in a row is a node-down finding and is started
+    again once; still down an audit later, it is reported once more and left alone (#97). A node
+    that answers is never reported, and one in a node fault's quiet time is not asked; its agent's
+    quiet time does not cover it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        started = work / "started"
+        (work / "soak" / "chris.argv").write_text(f"sh\n-c\necho chris >> {started}\n")
+        (work / "chris").mkdir()
+        (work / "chris" / "log").write_text("lightningd: FATAL SIGNAL 6\n")
+        driver.NODE_PROBES = {"alice": ["true"], "chris": ["false"], "carol": ["false"]}
+        driver.node_quiet_until["carol"] = time.time() + 3600
+        driver.quiet_until["chris"] = time.time() + 3600  # chris's agent restarting, not its node
+        for _ in range(5):
+            driver.audit({})
+        down = [f for f in driver.findings if f["kind"] == "node-down"]
+        assert [f["node"] for f in down] == ["chris", "chris"], driver.findings
+        assert all(f["money"] is False for f in down), down
+        assert "after_restart" not in down[0] and down[1]["after_restart"] is True, down
+        assert "FATAL SIGNAL 6" in down[0]["log_tail"], down[0]
+        assert driver.node_starts == ["chris"], driver.node_starts
+        for _ in range(50):  # the start is a real process: give it a moment to write
+            if started.exists():
+                break
+            time.sleep(0.1)
+        assert started.read_text() == "chris\n", "started once, from its command line"
+
+        # Back up, then down again later: a new outage, reported and started again.
+        driver.NODE_PROBES["chris"] = ["true"]
+        driver.audit({})
+        driver.NODE_PROBES["chris"] = ["false"]
+        driver.audit({})
+        driver.audit({})
+        assert driver.node_starts == ["chris", "chris"], driver.node_starts
+
+
+def check_a_node_fault_that_begins_during_a_probe_is_not_a_miss():
+    """carol's restart can begin while her probe runs: that failure is the fault's, not a miss, even
+    when she already missed once (#97)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.NODE_PROBES = {"carol": ["false"]}
+        driver.node_misses["carol"] = 1
+
+        def probe_during_restart(_argv, timeout=60):
+            driver.node_quiet_until["carol"] = time.time() + 900  # restart_carol, meanwhile
+            return 1, "", "connection refused"
+
+        driver.run = probe_during_restart
+        driver.watch_nodes(time.time())
+        assert not driver.findings and driver.node_starts == [], driver.findings
+        assert driver.node_misses == {"carol": 1}, driver.node_misses
+
+
+def check_a_hung_node_is_stopped_before_it_starts_again():
+    """A node that stops answering but does not exit still holds its data directory: the driver ends
+    its recorded process before it starts the node again, and records the new one (#97). A pid now
+    running anything but the node's own command line, another node of the same program included,
+    is left alone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        (work / "alice").mkdir()
+        # Stand-ins that keep no pipe of the test's open: a leftover would hold its output for minutes.
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        hung = subprocess.Popen(["sleep", "300"], **quiet)
+        others = subprocess.Popen(["sleep", "299"], **quiet)  # pid recorded for bob, not bob's command
+        fresh = None
+        try:
+            (work / "soak" / "alice.pid").write_text(f"{hung.pid}\n")
+            (work / "soak" / "alice.argv").write_text("sleep\n300\n")
+            driver.NODE_PROBES = {"alice": ["false"]}
+            driver.audit({})
+            driver.audit({})
+            assert [f["node"] for f in driver.findings if f["kind"] == "node-down"] == ["alice"], driver.findings
+            assert hung.wait(timeout=10) == -signal.SIGTERM, "the hung node was not stopped"
+            fresh = int((work / "soak" / "alice.pid").read_text())
+            assert fresh != hung.pid and driver.running(fresh, ["sleep", "300"]), "the new node is not recorded"
+            bob = ["sleep", "300"]  # the same program as the process behind the pid, another command line
+            assert driver.stop_node("bob", bob) and others.poll() is None, "no pid file: nothing to stop"
+            (work / "soak" / "bob.pid").write_text(f"{others.pid}\n")
+            assert driver.stop_node("bob", bob) and others.poll() is None, "another process's pid"
+        finally:
+            for pid in (hung.pid, others.pid, fresh):
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            hung.wait()
+            others.wait()
+
+
+def check_erin_is_asked_with_her_probe_word_for_word():
+    """erin's probe comes one word a line, so a helper path with a space stays one word (#97)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "soak").mkdir(parents=True)
+        probe = ["env", "LDK_ADDR=127.0.0.1:1", "/opt/my builds/ldk-wallet", "id"]
+        (work / "soak" / "erin.probe").write_text("\n".join(probe) + "\n")
+        driver = load_driver(work)
+        assert driver.NODE_PROBES.get("erin") == probe, driver.NODE_PROBES.get("erin")
+
+
 def check_a_failing_audit_does_not_end_the_soak():
     """An exception inside one audit is a driver-error finding, and the caller goes on."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +216,10 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
 if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
+                  check_a_node_down_is_reported_and_started_once,
+                  check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
+                  check_a_hung_node_is_stopped_before_it_starts_again,
+                  check_erin_is_asked_with_her_probe_word_for_word,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:
