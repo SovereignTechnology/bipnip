@@ -57,6 +57,9 @@ JOURNAL = open(f"{W}/soak/journal.jsonl", "a", buffering=1)
 findings = []
 stats = {"blocks": 0, "leases": 0, "rings": 0, "fiat": {}, "faults": {}, "finished": {}}
 quiet_until = {}  # process name -> time it may be down until (a fault in progress)
+# Lightning node -> time it may be down until: a node fault in progress (carol's restart). Apart from
+# quiet_until, since an agent and its node share a name and an agent's restart leaves its node up.
+node_quiet_until = {}
 
 
 def note(kind, **fields):
@@ -445,12 +448,14 @@ def restart_carol():
         # restart rather than make one that goes unchecked.
         note("fault-error", what="carol", error="listpeers failed before the restart; restart skipped")
         return
-    quiet_until["carol"] = time.time() + 900
+    node_quiet_until["carol"] = time.time() + 900
     run([*LNC["carol"], "stop"])
     time.sleep(rng.uniform(10, 60))
     argv = Path(f"{W}/soak/carol.argv").read_text().split("\n")
-    subprocess.Popen([a for a in argv if a], stdout=open(f"{W}/carol/lnd.log", "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+    with open(f"{W}/carol/lnd.log", "a") as out:
+        started = subprocess.Popen([a for a in argv if a], stdout=out, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    Path(NODE_PIDS["carol"]).write_text(f"{started.pid}\n")
     deadline = time.time() + 300
     while True:
         code, out, _ = run([*LNC["carol"], "getinfo"])
@@ -531,6 +536,132 @@ def cln_htlcs():
             for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
 
 
+# --- the nodes ------------------------------------------------------------------------------------
+# The driver starts no node (run-soak.sh does) and holds no process for one: Core Lightning even
+# runs as a daemon that the VM's first process never reaps, so a dead node lingers as a zombie.
+# A node is alive when it answers, and each audit asks every one (#97).
+NODE_DOWN_AUDITS = 2  # audits in a row a node may not answer before it counts as down
+
+
+def node_probes():
+    """The command that asks each node for its info."""
+    probes = {name: [*cmd, "getinfo"] for name, cmd in LNC.items()}
+    probes["chris"] = ["lightning-cli", f"--network={NET}", f"--lightning-dir={os.environ['SOAK_CLN_DIR']}",
+                       "getinfo"]
+    erin = Path(f"{W}/soak/erin.probe")  # one word a line, as run-soak.sh writes it
+    if erin.is_file():
+        probes["erin"] = [a for a in erin.read_text().split("\n") if a]
+    return probes
+
+
+NODE_PROBES = node_probes()
+NODE_LOGS = {"alice": f"{W}/alice/lnd.log", "bob": f"{W}/bob/lnd.log", "carol": f"{W}/carol/lnd.log",
+             "chris": f"{W}/chris/log", "erin": f"{W}/erin/server.log"}
+node_misses = {}  # node -> audits in a row it did not answer
+node_starts = []  # nodes the driver started again, in order
+
+
+def log_tail(path, size=400):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode(errors="replace")
+    except OSError as e:
+        return f"(no log: {e.strerror})"
+
+
+# Each node's pid, as run-soak.sh and the driver record it (Core Lightning writes its own).
+NODE_PIDS = {"alice": f"{W}/soak/alice.pid", "bob": f"{W}/soak/bob.pid", "carol": f"{W}/soak/carol.pid",
+             "chris": f"{W}/chris/lightningd.pid", "erin": f"{W}/soak/erin.pid"}
+
+
+def recorded_pid(node):
+    try:
+        text = Path(NODE_PIDS[node]).read_text().strip()
+    except (KeyError, OSError):
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def running(pid, argv):
+    """True while `pid` is a live process (not a zombie) running exactly `argv`, the node's own
+    command line: a pid the system gave to another process since, another node of the same program
+    included, is not ours to stop."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    state = stat.rsplit(")", 1)[-1].split()[0]
+    return state != "Z" and cmdline.decode(errors="replace").split("\0")[:-1] == list(argv)
+
+
+def stop_node(node, argv):
+    """Ends the node's recorded process if it still runs: a node that stopped answering but did
+    not exit holds its data directory's lock, and a second one started there exits at once. True
+    once nothing of ours holds it."""
+    pid = recorded_pid(node)
+    if pid is None or not running(pid, argv):
+        return True
+    for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 20)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return True
+        for _ in range(wait):
+            time.sleep(0.5)
+            if not running(pid, argv):
+                return True
+    note("fault-error", what="node restart", node=node, error="its old process does not end")
+    return False
+
+
+def start_node(node):
+    """Starts `node` again from the command line run-soak.sh left for it, once its old process is
+    gone; False when there is no command line or the old process does not end."""
+    path = Path(f"{W}/soak/{node}.argv")
+    if not path.is_file():
+        note("fault-error", what="node restart", node=node, error="no command line on file")
+        return False
+    argv = [a for a in path.read_text().split("\n") if a]
+    if not stop_node(node, argv):
+        return False
+    # Into the node's own log, so the tail a later finding shows is this attempt's.
+    with open(NODE_LOGS.get(node, f"{W}/soak/{node}-restart.out"), "a") as out:
+        started = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   start_new_session=True)
+    if node != "chris":  # lightningd goes to the background and records its own pid
+        Path(NODE_PIDS[node]).write_text(f"{started.pid}\n")
+    node_starts.append(node)
+    note("node-restarted", node=node)
+    return True
+
+
+def watch_nodes(now):
+    """A node that does not answer on NODE_DOWN_AUDITS audits in a row is down: a finding, and the
+    driver starts it once again. One still down at the next audit is reported once more and left
+    alone: a node that cannot start (chris on run 5: Core Lightning aborted at the same assertion
+    each time) must not be started in a loop. A node that answers again starts over. Not money in
+    itself: the runs and HTLCs it strands are audited on their own."""
+    for node, probe in NODE_PROBES.items():
+        if now < node_quiet_until.get(node, 0):
+            continue  # a fault in progress (carol's restart)
+        code, _, err = run(probe)
+        if time.time() < node_quiet_until.get(node, 0):
+            continue  # a fault that began while the probe ran
+        if code == 0:
+            node_misses.pop(node, None)
+            continue
+        misses = node_misses[node] = node_misses.get(node, 0) + 1
+        if misses == NODE_DOWN_AUDITS:
+            finding("node-down", False, node=node, error=err.strip()[-200:], log_tail=log_tail(NODE_LOGS.get(node, "")))
+            start_node(node)
+        elif misses == NODE_DOWN_AUDITS + 1:
+            finding("node-down", False, node=node, after_restart=True, error=err.strip()[-200:],
+                    log_tail=log_tail(NODE_LOGS.get(node, "")))
+
+
 def audit_safely(procs, final=False):
     """One audit. A bug in the driver's own audit is a finding, not the end of the soak: on alpha one
     took the miner, workload, fault and fiat threads down with it, 8 hours into 7 days (#68)."""
@@ -547,6 +678,7 @@ def audit(procs, final=False):
         if not proc.alive() and now > quiet_until.get(name, 0):
             finding("process-died", False, process=name, log_tail=proc.log.read_text(errors="replace")[-400:])
             proc.start()
+    watch_nodes(now)
     # Runs: finished, or within their deadline.
     lists = {}
     for agent in AGENTS:
