@@ -304,10 +304,8 @@ def lease():
     else:
         note("lease-not-taken", buyer=buyer, order=order, error=answer.get("error"))
         # Nobody will take this offer: its seller run ends an hour past the offer's expiry,
-        # which can be later than the lease's own deadline (#98).
-        expires = offer_expiry(seller, run_id)
-        if expires:
-            extend_deadline(seller, run_id, expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
+        # which can be later than the lease's own deadline (#98). The audit reads that expiry.
+        mark_untaken(seller, run_id)
 
 
 # The agent's OFFER_ANSWER_GRACE_SECS: an offer's run ends this long past the offer's expiry when
@@ -315,13 +313,13 @@ def lease():
 OFFER_ANSWER_GRACE_SECS = 3600
 
 
-def offer_expiry(seller, run_id):
-    """The expiry (unix seconds) of the offer behind a seller's run, or None if it is not listed."""
-    for r in (call(seller, "lease.list").get("result") or {}).get("runs", []):
-        if r.get("run") == run_id:
-            expires = (r.get("offered") or {}).get("expires_at")
-            return expires if isinstance(expires, int) else None
-    return None
+def mark_untaken(seller, run_id):
+    """Notes that nobody took the offer behind a seller's run: the audit gives the run until an
+    hour past the offer's expiry, once the seller's listing shows that expiry."""
+    with runs_lock:
+        for r in runs:
+            if r["agent"] == seller and r["run"] == run_id:
+                r["untaken"] = True
 
 
 def extend_deadline(agent, run_id, deadline):
@@ -690,6 +688,15 @@ def audit(procs, final=False):
             if r.get("done"):
                 continue
             seen = lists.get((r["agent"], r["run"]))
+            if r.get("untaken") and not (seen and seen.get("finished")):
+                # Its run ends an hour past the offer's expiry (#98), read from the seller's
+                # listing on each audit: the seller may be restarting when one asks. Not judged
+                # before that expiry is known, except at the end.
+                expires = ((seen or {}).get("offered") or {}).get("expires_at")
+                if isinstance(expires, int):
+                    r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
+                elif not final:
+                    continue
             if seen and seen.get("finished"):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"

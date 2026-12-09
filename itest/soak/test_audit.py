@@ -107,25 +107,49 @@ def check_a_seller_offer_nobody_took_is_not_money():
 
 def check_an_untaken_offer_gets_until_an_hour_past_its_expiry():
     """When a take fails, the seller's run may wait for its offer's expiry and the agent's hour
-    after it (#98): its deadline moves there, and never earlier than it was."""
+    after it (#98). The audit reads that expiry from the seller's listing, on every audit until it
+    has it: a seller restarting when the take failed, or at an audit, is no finding. A deadline
+    never moves earlier, and a run somebody took gets no more time."""
     with tempfile.TemporaryDirectory() as tmp:
         driver = load_driver(Path(tmp))
         now = time.time()
-        driver.runs.append({"agent": "alice", "run": "seller-1", "kind": "lease",
-                            "started": now, "deadline": now + 100})
+        # The take fails while the seller restarts: nothing answers its socket.
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+        assert driver.runs[0].get("untaken") is True, driver.runs[0]
+        driver.runs[0]["deadline"] = now - 1
+        driver.runs.append({"agent": "alice", "run": "seller-2", "kind": "lease",
+                            "started": now, "deadline": now - 1})
+        expires = {"seller-1": None, "seller-2": int(now) + 10_000}
 
         def listed(_agent, method, *_args, **_kwargs):
-            runs = [{"run": "seller-1", "state": "open", "offered": {"expires_at": 5_000_000_000}}]
-            return {"result": {"runs": runs if method == "lease.list" else []}}
+            if method != "lease.list" or expires["seller-1"] is None:
+                return {"ok": False, "error": {"code": "socket", "message": "restarting"}}
+            runs = [{"run": r, "state": "open", "offered": {"expires_at": e}} for r, e in expires.items()]
+            return {"result": {"runs": runs}}
 
         driver.call = listed
-        expires = driver.offer_expiry("alice", "seller-1")
-        assert expires == 5_000_000_000, expires
-        assert driver.offer_expiry("alice", "seller-2") is None
-        driver.extend_deadline("alice", "seller-1", expires + driver.OFFER_ANSWER_GRACE_SECS)
-        assert driver.runs[0]["deadline"] == 5_000_003_600, driver.runs[0]
-        driver.extend_deadline("alice", "seller-1", now)
-        assert driver.runs[0]["deadline"] == 5_000_003_600, "a deadline never moves earlier"
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert [f["run"] for f in stuck] == ["seller-2"], "only the run somebody took is judged: " + str(stuck)
+        assert not driver.runs[0].get("done"), "judged before its expiry was known"
+        expires["seller-1"] = int(now) + 10_000
+        driver.audit({})
+        late = expires["seller-1"] + driver.OFFER_ANSWER_GRACE_SECS + 2 * driver.AUDIT
+        assert driver.runs[0]["deadline"] == late and not driver.runs[0].get("done"), driver.runs[0]
+        assert len([f for f in driver.findings if f["kind"] == "run-stuck"]) == 1, driver.findings
+        expires["seller-1"] = int(now) - 10_000
+        driver.audit({})
+        assert driver.runs[0]["deadline"] == late, "a deadline never moves earlier"
+        driver.runs[0]["deadline"] = now - 1
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert [f["run"] for f in stuck] == ["seller-2", "seller-1"], stuck
+        assert stuck[1]["money"] is False, stuck[1]
 
 
 def check_a_ring_that_never_filled_is_not_money():
