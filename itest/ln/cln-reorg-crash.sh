@@ -16,11 +16,12 @@
 # same block H, at indexes 1 and 2, and both channels reach CHANNELD_NORMAL. Then block H is replaced
 # (a reorganisation of depth 1) and one block is mined on top:
 #
-#   shift    the soak's reorg (itest/soak/soak.py reorg(1)): invalidateblock H, 1 block from the
-#            mempool to a one-off script, the replaced transactions sent again, 1 block. The mempool
-#            holds one more transaction (locktime 0, 25 sat/vB), so the new H is [E, first, second]:
-#            first moves to H x 2, which second still holds. Then t is started again without the
-#            developer options, and once more after the stale ids are cleared from its database.
+#   shift    the soak's reorg before #100 (itest/soak/soak.py reorg(1)): invalidateblock H, 1 block
+#            from the mempool to a one-off script, the replaced transactions sent again, 1 block.
+#            The mempool holds one more transaction (locktime 0, 25 sat/vB), so the new H is
+#            [E, first, second]: first moves to H x 2, which second still holds. Then t is started
+#            again without the developer options, and once more after the stale ids are cleared
+#            from its database.
 #   swap     the new H holds the two funding transactions in the opposite order.
 #   holdout  the new H holds second only; first confirms a block later (what a locktime at the tip
 #            does to a transaction in the soak's reorg).
@@ -30,7 +31,9 @@
 #
 # Exits 0 when every scenario does what v26.06.10 was seen to do: shift, swap and holdout abort in
 # channel_scid_map_add, shift's restart aborts again, the database fix starts cleanly, same and empty
-# run on. Every key and credential here is a throwaway regtest value inside the VM.
+# run on. Any other exit: read the RESULT lines and the summary; a changed outcome can be a fix
+# or a step that failed. The RPC password is made per run; every key here is a throwaway regtest
+# value inside the VM.
 
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -77,11 +80,12 @@ connect=0
 listen=0
 dnsseed=0
 rpcuser=repro
-rpcpassword=repro
 rpcport=18443
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
 CONF
+RPC_PASS=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+printf 'rpcpassword=%s\n' "$RPC_PASS" >> "$W/btc/bitcoin.conf"
 bitcoind -datadir="$W/btc" -daemon >/dev/null
 b() { bitcoin-cli -datadir="$W/btc" "$@"; }
 trap 'for p in "$W"/*/*/lightningd.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; b stop >/dev/null 2>&1 || true' EXIT
@@ -104,7 +108,7 @@ start_node() { # scenario, name, p2p port, grpc port, extra options...
   lightningd --network=regtest --lightning-dir="$d" --daemon --log-file="$d/log" --log-level=debug \
     --pid-file="$d/lightningd.pid" \
     --bitcoin-rpcconnect=127.0.0.1 --bitcoin-rpcport=18443 --bitcoin-rpcuser=repro \
-    --bitcoin-rpcpassword=repro --bitcoin-cli="$W/bin/bitcoin-cli" \
+    --bitcoin-rpcpassword="$RPC_PASS" --bitcoin-cli="$W/bin/bitcoin-cli" \
     --addr="127.0.0.1:$port" --alias="$name" --grpc-port="$grpc" --force-feerates=1000 \
     "$@" >> "$d/start.out" 2>&1
 }
@@ -231,9 +235,10 @@ replace_h() {
   mine 1
 }
 
-# The soak's reorg(depth), step for step (itest/soak/soak.py): the replaced blocks' transactions and
-# the mempool's are kept, the first replaced block invalidated, `depth` blocks mined from the mempool to
-# a one-off script, the kept transactions sent again, one block mined.
+# The soak's reorg(depth) as it was before #100, step for step (itest/soak/soak.py now mines the
+# replacement blocks empty): the replaced blocks' transactions and the mempool's are
+# kept, the first replaced block invalidated, `depth` blocks mined from the mempool to a one-off
+# script, the kept transactions sent again, one block mined.
 soak_reorg() {
   local depth=$1 height first h txid raw tx
   local -a txs=()

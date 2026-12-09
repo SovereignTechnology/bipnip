@@ -28,10 +28,11 @@ tests, and record it below.
   channels whose funding transactions are reorged out after reaching `CHANNELD_NORMAL` keeps their
   old short channel ids. If the new chain puts one of them where another still holds its id (same
   height, another position), `lightningd` aborts in `channel_scid_map_add` (`FATAL SIGNAL 6`), and
-  again on every start. Reproduced by `itest/ln/cln-reorg-crash.sh`, whose exit code also says
-  whether a new version still has the bug. The only way back found is a database edit (clear
-  `channels.scid` from the fork height up, with the node stopped and backed up). Not reported
-  upstream yet. The soak's reorgs no longer trigger it.
+  again on every start. Reproduced by `itest/ln/cln-reorg-crash.sh`. It exits 0 while every
+  scenario still does what v26.06.10 was seen to do. On any other exit, read its `RESULT` lines
+  and its summary: a changed outcome can be a fix or a step that failed. The only way back found
+  is a database edit (clear `channels.scid` from the fork height up, with the node stopped and
+  backed up). Not reported upstream yet. The soak's reorgs no longer trigger it.
 
 ## Toolchain
 
