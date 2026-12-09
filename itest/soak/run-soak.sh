@@ -374,7 +374,14 @@ for n in ["alice", "bob", "chris", "erin"]:
                 "ready": {"socket": f"{W}/{n}-agent/agent.sock"}}
 json.dump(procs, open(sys.argv[1], "w"), indent=1)
 PY
-printf '%s\n' "$(lnd_cmd carol)" > "$W/soak/carol.argv"
+# Every node's command line, for the driver to start one that died (#97); carol's also for her
+# restart fault.
+for n in alice bob carol; do printf '%s\n' "$(lnd_cmd "$n")" > "$W/soak/$n.argv"; done
+printf '%s\n' "$(cln_cmd)" > "$W/soak/chris.argv"
+printf '%s\n' "$LDK_SERVER" "$W/erin/config.toml" > "$W/soak/erin.argv"
+# How the driver asks erin whether she is up (one word a field: the paths are plain).
+SOAK_ERIN_PROBE="env LDK_ADDR=127.0.0.1:$ERIN_GRPC LDK_CERT=$ERIN_CERT LDK_MAC=$ERIN_MAC $HELPERS/ldk-wallet id"
+export SOAK_ERIN_PROBE
 
 export W NET BCLI MADDR SOAK_MINUTES SOAK_DRAIN_SECS SOAK_BLOCK_SECS SOAK_AUDIT_SECS SOAK_FAULT_SECS SOAK_SEED
 export INSTANCE_PUB INSTANCE_NSEC SOLVER_NSEC SOLVER_PUB

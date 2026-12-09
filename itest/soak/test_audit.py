@@ -76,6 +76,42 @@ def check_a_lease_stuck_offering_is_not_money():
         assert stuck[0]["money"] is False and stuck[0]["state"] == "offering", stuck[0]
 
 
+def check_a_node_down_is_reported_and_started_once():
+    """A node that does not answer on two audits in a row is a node-down finding and is started
+    again once; still down an audit later, it is reported once more and left alone (#97). A node
+    that answers is never reported, and one in a fault's quiet time is not asked."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        started = work / "started"
+        (work / "soak" / "chris.argv").write_text(f"sh\n-c\necho chris >> {started}\n")
+        (work / "chris").mkdir()
+        (work / "chris" / "log").write_text("lightningd: FATAL SIGNAL 6\n")
+        driver.NODE_PROBES = {"alice": ["true"], "chris": ["false"], "carol": ["false"]}
+        driver.quiet_until["carol"] = time.time() + 3600
+        for _ in range(5):
+            driver.audit({})
+        down = [f for f in driver.findings if f["kind"] == "node-down"]
+        assert [f["node"] for f in down] == ["chris", "chris"], driver.findings
+        assert all(f["money"] is False for f in down), down
+        assert "after_restart" not in down[0] and down[1]["after_restart"] is True, down
+        assert "FATAL SIGNAL 6" in down[0]["log_tail"], down[0]
+        assert driver.node_starts == ["chris"], driver.node_starts
+        for _ in range(50):  # the start is a real process: give it a moment to write
+            if started.exists():
+                break
+            time.sleep(0.1)
+        assert started.read_text() == "chris\n", "started once, from its command line"
+
+        # Back up, then down again later: a new outage, reported and started again.
+        driver.NODE_PROBES["chris"] = ["true"]
+        driver.audit({})
+        driver.NODE_PROBES["chris"] = ["false"]
+        driver.audit({})
+        driver.audit({})
+        assert driver.node_starts == ["chris", "chris"], driver.node_starts
+
+
 def check_a_failing_audit_does_not_end_the_soak():
     """An exception inside one audit is a driver-error finding, and the caller goes on."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +144,7 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
 if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
+                  check_a_node_down_is_reported_and_started_once,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:

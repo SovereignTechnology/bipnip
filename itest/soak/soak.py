@@ -487,6 +487,78 @@ def cln_htlcs():
             for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
 
 
+# --- the nodes ------------------------------------------------------------------------------------
+# The driver starts no node (run-soak.sh does) and holds no process for one: Core Lightning even
+# runs as a daemon that the VM's first process never reaps, so a dead node lingers as a zombie.
+# A node is alive when it answers, and each audit asks every one (#97).
+NODE_DOWN_AUDITS = 2  # audits in a row a node may not answer before it counts as down
+
+
+def node_probes():
+    """The command that asks each node for its info."""
+    probes = {name: [*cmd, "getinfo"] for name, cmd in LNC.items()}
+    probes["chris"] = ["lightning-cli", f"--network={NET}", f"--lightning-dir={os.environ['SOAK_CLN_DIR']}",
+                       "getinfo"]
+    if os.environ.get("SOAK_ERIN_PROBE"):
+        probes["erin"] = shlex.split(os.environ["SOAK_ERIN_PROBE"])
+    return probes
+
+
+NODE_PROBES = node_probes()
+NODE_LOGS = {"alice": f"{W}/alice/lnd.log", "bob": f"{W}/bob/lnd.log", "carol": f"{W}/carol/lnd.log",
+             "chris": f"{W}/chris/log", "erin": f"{W}/erin/server.log"}
+node_misses = {}  # node -> audits in a row it did not answer
+node_starts = []  # nodes the driver started again, in order
+
+
+def log_tail(path, size=400):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode(errors="replace")
+    except OSError as e:
+        return f"(no log: {e.strerror})"
+
+
+def start_node(node):
+    """Starts `node` again from the command line run-soak.sh left for it; False when there is none."""
+    path = Path(f"{W}/soak/{node}.argv")
+    if not path.is_file():
+        note("fault-error", what="node restart", node=node, error="no command line on file")
+        return False
+    argv = [a for a in path.read_text().split("\n") if a]
+    # Into the node's own log, so the tail a later finding shows is this attempt's.
+    with open(NODE_LOGS.get(node, f"{W}/soak/{node}-restart.out"), "a") as out:
+        subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    node_starts.append(node)
+    note("node-restarted", node=node)
+    return True
+
+
+def watch_nodes(now):
+    """A node that does not answer on NODE_DOWN_AUDITS audits in a row is down: a finding, and the
+    driver starts it once again. One still down at the next audit is reported once more and left
+    alone: a node that cannot start (chris on run 5: Core Lightning aborted at the same assertion
+    each time) must not be started in a loop. A node that answers again starts over. Not money in
+    itself: the runs and HTLCs it strands are audited on their own."""
+    for node, probe in NODE_PROBES.items():
+        if now < quiet_until.get(node, 0):
+            continue  # a fault in progress (carol's restart)
+        code, _, err = run(probe)
+        if code == 0:
+            node_misses.pop(node, None)
+            continue
+        misses = node_misses[node] = node_misses.get(node, 0) + 1
+        if misses == NODE_DOWN_AUDITS:
+            finding("node-down", False, node=node, error=err.strip()[-200:], log_tail=log_tail(NODE_LOGS.get(node, "")))
+            start_node(node)
+        elif misses == NODE_DOWN_AUDITS + 1:
+            finding("node-down", False, node=node, after_restart=True, error=err.strip()[-200:],
+                    log_tail=log_tail(NODE_LOGS.get(node, "")))
+
+
 def audit_safely(procs, final=False):
     """One audit. A bug in the driver's own audit is a finding, not the end of the soak: on alpha one
     took the miner, workload, fault and fiat threads down with it, 8 hours into 7 days (#68)."""
@@ -503,6 +575,7 @@ def audit(procs, final=False):
         if not proc.alive() and now > quiet_until.get(name, 0):
             finding("process-died", False, process=name, log_tail=proc.log.read_text(errors="replace")[-400:])
             proc.start()
+    watch_nodes(now)
     # Runs: finished, or within their deadline.
     lists = {}
     for agent in AGENTS:
