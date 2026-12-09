@@ -57,6 +57,9 @@ JOURNAL = open(f"{W}/soak/journal.jsonl", "a", buffering=1)
 findings = []
 stats = {"blocks": 0, "leases": 0, "rings": 0, "fiat": {}, "faults": {}, "finished": {}}
 quiet_until = {}  # process name -> time it may be down until (a fault in progress)
+# Lightning node -> time it may be down until: a node fault in progress (carol's restart). Apart from
+# quiet_until, since an agent and its node share a name and an agent's restart leaves its node up.
+node_quiet_until = {}
 
 
 def note(kind, **fields):
@@ -401,7 +404,7 @@ def restart_carol():
         # restart rather than make one that goes unchecked.
         note("fault-error", what="carol", error="listpeers failed before the restart; restart skipped")
         return
-    quiet_until["carol"] = time.time() + 900
+    node_quiet_until["carol"] = time.time() + 900
     run([*LNC["carol"], "stop"])
     time.sleep(rng.uniform(10, 60))
     argv = Path(f"{W}/soak/carol.argv").read_text().split("\n")
@@ -544,9 +547,11 @@ def watch_nodes(now):
     each time) must not be started in a loop. A node that answers again starts over. Not money in
     itself: the runs and HTLCs it strands are audited on their own."""
     for node, probe in NODE_PROBES.items():
-        if now < quiet_until.get(node, 0):
+        if now < node_quiet_until.get(node, 0):
             continue  # a fault in progress (carol's restart)
         code, _, err = run(probe)
+        if time.time() < node_quiet_until.get(node, 0):
+            continue  # a fault that began while the probe ran
         if code == 0:
             node_misses.pop(node, None)
             continue

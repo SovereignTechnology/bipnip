@@ -79,7 +79,8 @@ def check_a_lease_stuck_offering_is_not_money():
 def check_a_node_down_is_reported_and_started_once():
     """A node that does not answer on two audits in a row is a node-down finding and is started
     again once; still down an audit later, it is reported once more and left alone (#97). A node
-    that answers is never reported, and one in a fault's quiet time is not asked."""
+    that answers is never reported, and one in a node fault's quiet time is not asked; its agent's
+    quiet time does not cover it."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         driver = load_driver(work)
@@ -88,7 +89,8 @@ def check_a_node_down_is_reported_and_started_once():
         (work / "chris").mkdir()
         (work / "chris" / "log").write_text("lightningd: FATAL SIGNAL 6\n")
         driver.NODE_PROBES = {"alice": ["true"], "chris": ["false"], "carol": ["false"]}
-        driver.quiet_until["carol"] = time.time() + 3600
+        driver.node_quiet_until["carol"] = time.time() + 3600
+        driver.quiet_until["chris"] = time.time() + 3600  # chris's agent restarting, not its node
         for _ in range(5):
             driver.audit({})
         down = [f for f in driver.findings if f["kind"] == "node-down"]
@@ -110,6 +112,24 @@ def check_a_node_down_is_reported_and_started_once():
         driver.audit({})
         driver.audit({})
         assert driver.node_starts == ["chris", "chris"], driver.node_starts
+
+
+def check_a_node_fault_that_begins_during_a_probe_is_not_a_miss():
+    """carol's restart can begin while her probe runs: that failure is the fault's, not a miss, even
+    when she already missed once (#97)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.NODE_PROBES = {"carol": ["false"]}
+        driver.node_misses["carol"] = 1
+
+        def probe_during_restart(_argv, timeout=60):
+            driver.node_quiet_until["carol"] = time.time() + 900  # restart_carol, meanwhile
+            return 1, "", "connection refused"
+
+        driver.run = probe_during_restart
+        driver.watch_nodes(time.time())
+        assert not driver.findings and driver.node_starts == [], driver.findings
+        assert driver.node_misses == {"carol": 1}, driver.node_misses
 
 
 def check_a_failing_audit_does_not_end_the_soak():
@@ -145,6 +165,7 @@ if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
                   check_a_node_down_is_reported_and_started_once,
+                  check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:
