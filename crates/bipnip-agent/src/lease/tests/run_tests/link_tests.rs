@@ -383,7 +383,8 @@ async fn an_unanswered_offer_ends_on_a_step_an_hour_past_its_expiry() {
 }
 
 /// An answer the instance sent in time is applied before the run gives the offer up, even when it
-/// is first read after the offer's expiry and grace.
+/// is first read after the offer's expiry and grace: the run records its order. Nobody took that
+/// order, and the instance takes none past the expiry, so the same step ends the run (#98).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_sent_in_time_and_read_late_is_still_applied() {
     let mut wired = Wired::new("answered-late").await;
@@ -409,8 +410,49 @@ async fn an_answer_sent_in_time_and_read_late_is_still_applied() {
     )
     .await
     .expect("step");
-    assert_eq!(seller.state(), SellerState::Open);
     assert_eq!(seller.order_id(), Some(wired.stage.order_id));
+    assert_eq!(seller.state(), SellerState::Canceled);
+}
+
+/// An offer the instance listed and nobody took ends on a step an hour past its expiry, not at
+/// the expiry, and stored so (#98). bipnipd marks such an offer expired and tells the seller
+/// nothing, so the run waited in `Open` for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_nobody_took_ends_on_a_step_an_hour_past_its_expiry() {
+    let mut wired = Wired::new("untaken").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    let expires_at = wired.stage.offer.expires_at;
+    for (now, state) in [
+        (NOW, SellerState::Open),
+        (expires_at, SellerState::Open),
+        (expires_at + OFFER_ANSWER_GRACE_SECS - 1, SellerState::Open),
+        (expires_at + OFFER_ANSWER_GRACE_SECS, SellerState::Canceled),
+    ] {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            now,
+        )
+        .await
+        .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(seller.state(), state, "at {now}");
+        let stored = wired.seller_store.load().expect("load").sellers;
+        assert_eq!(stored[0].state(), state, "and stored so");
+    }
 }
 
 /// An offer that reached a relay while the instance was down goes out again after the wait, and

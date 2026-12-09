@@ -435,7 +435,8 @@ pub async fn step_seller(
                 }
             }
             // Only after a fetch that worked, and after what it brought: an unanswered offer
-            // must not end on a round that could not read its answer (#83).
+            // must not end on a round that could not read its answer (#83), nor an untaken one
+            // on a round that could not read a take (#98).
             if run.expire_unanswered(now) {
                 store.save_seller(run)?;
             }
