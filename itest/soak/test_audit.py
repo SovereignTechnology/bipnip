@@ -10,6 +10,8 @@ sees no HTLCs and no channels, only what a check puts in front of it.
 
 import importlib.util
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -132,6 +134,43 @@ def check_a_node_fault_that_begins_during_a_probe_is_not_a_miss():
         assert driver.node_misses == {"carol": 1}, driver.node_misses
 
 
+def check_a_hung_node_is_stopped_before_it_starts_again():
+    """A node that stops answering but does not exit still holds its data directory: the driver ends
+    its recorded process before it starts the node again, and records the new one (#97). A pid that
+    belongs to another program is left alone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        (work / "alice").mkdir()
+        # Stand-ins that keep no pipe of the test's open: a leftover would hold its output for minutes.
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        hung = subprocess.Popen(["sleep", "300"], **quiet)
+        others = subprocess.Popen(["sleep", "300"], **quiet)  # pid recorded for bob, not a bob process
+        fresh = None
+        try:
+            (work / "soak" / "alice.pid").write_text(f"{hung.pid}\n")
+            (work / "soak" / "alice.argv").write_text("sleep\n301\n")
+            driver.NODE_PROBES = {"alice": ["false"]}
+            driver.audit({})
+            driver.audit({})
+            assert [f["node"] for f in driver.findings if f["kind"] == "node-down"] == ["alice"], driver.findings
+            assert hung.wait(timeout=10) == -signal.SIGTERM, "the hung node was not stopped"
+            fresh = int((work / "soak" / "alice.pid").read_text())
+            assert fresh != hung.pid and driver.running(fresh, "sleep"), "the new node is not recorded"
+            assert driver.stop_node("bob", "lnd") and others.poll() is None, "no pid file: nothing to stop"
+            (work / "soak" / "bob.pid").write_text(f"{others.pid}\n")
+            assert driver.stop_node("bob", "lnd") and others.poll() is None, "another program's pid"
+        finally:
+            for pid in (hung.pid, others.pid, fresh):
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            hung.wait()
+            others.wait()
+
+
 def check_a_failing_audit_does_not_end_the_soak():
     """An exception inside one audit is a driver-error finding, and the caller goes on."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -166,6 +205,7 @@ if __name__ == "__main__":
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
                   check_a_node_down_is_reported_and_started_once,
                   check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
+                  check_a_hung_node_is_stopped_before_it_starts_again,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:

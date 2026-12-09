@@ -408,8 +408,10 @@ def restart_carol():
     run([*LNC["carol"], "stop"])
     time.sleep(rng.uniform(10, 60))
     argv = Path(f"{W}/soak/carol.argv").read_text().split("\n")
-    subprocess.Popen([a for a in argv if a], stdout=open(f"{W}/carol/lnd.log", "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+    with open(f"{W}/carol/lnd.log", "a") as out:
+        started = subprocess.Popen([a for a in argv if a], stdout=out, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    Path(NODE_PIDS["carol"]).write_text(f"{started.pid}\n")
     deadline = time.time() + 300
     while True:
         code, out, _ = run([*LNC["carol"], "getinfo"])
@@ -524,17 +526,67 @@ def log_tail(path, size=400):
         return f"(no log: {e.strerror})"
 
 
+# Each node's pid, as run-soak.sh and the driver record it (Core Lightning writes its own).
+NODE_PIDS = {"alice": f"{W}/soak/alice.pid", "bob": f"{W}/soak/bob.pid", "carol": f"{W}/soak/carol.pid",
+             "chris": f"{W}/chris/lightningd.pid", "erin": f"{W}/soak/erin.pid"}
+
+
+def recorded_pid(node):
+    try:
+        text = Path(NODE_PIDS[node]).read_text().strip()
+    except (KeyError, OSError):
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def running(pid, program):
+    """True while `pid` is a live process (not a zombie) of `program`: a pid the system gave to
+    another program since is not ours to stop."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+    except OSError:
+        return False
+    state = stat.rsplit(")", 1)[-1].split()[0]
+    return state != "Z" and os.path.basename(argv0) == os.path.basename(program)
+
+
+def stop_node(node, program):
+    """Ends the node's recorded process if it still runs: a node that stopped answering but did
+    not exit holds its data directory's lock, and a second one started there exits at once. True
+    once nothing of ours holds it."""
+    pid = recorded_pid(node)
+    if pid is None or not running(pid, program):
+        return True
+    for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 20)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return True
+        for _ in range(wait):
+            time.sleep(0.5)
+            if not running(pid, program):
+                return True
+    note("fault-error", what="node restart", node=node, error="its old process does not end")
+    return False
+
+
 def start_node(node):
-    """Starts `node` again from the command line run-soak.sh left for it; False when there is none."""
+    """Starts `node` again from the command line run-soak.sh left for it, once its old process is
+    gone; False when there is no command line or the old process does not end."""
     path = Path(f"{W}/soak/{node}.argv")
     if not path.is_file():
         note("fault-error", what="node restart", node=node, error="no command line on file")
         return False
     argv = [a for a in path.read_text().split("\n") if a]
+    if not stop_node(node, argv[0]):
+        return False
     # Into the node's own log, so the tail a later finding shows is this attempt's.
     with open(NODE_LOGS.get(node, f"{W}/soak/{node}-restart.out"), "a") as out:
-        subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
+        started = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   start_new_session=True)
+    if node != "chris":  # lightningd goes to the background and records its own pid
+        Path(NODE_PIDS[node]).write_text(f"{started.pid}\n")
     node_starts.append(node)
     note("node-restarted", node=node)
     return True
