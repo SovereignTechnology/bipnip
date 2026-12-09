@@ -136,8 +136,9 @@ def check_a_node_fault_that_begins_during_a_probe_is_not_a_miss():
 
 def check_a_hung_node_is_stopped_before_it_starts_again():
     """A node that stops answering but does not exit still holds its data directory: the driver ends
-    its recorded process before it starts the node again, and records the new one (#97). A pid that
-    belongs to another program is left alone."""
+    its recorded process before it starts the node again, and records the new one (#97). A pid now
+    running anything but the node's own command line, another node of the same program included,
+    is left alone."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         driver = load_driver(work)
@@ -145,21 +146,22 @@ def check_a_hung_node_is_stopped_before_it_starts_again():
         # Stand-ins that keep no pipe of the test's open: a leftover would hold its output for minutes.
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         hung = subprocess.Popen(["sleep", "300"], **quiet)
-        others = subprocess.Popen(["sleep", "300"], **quiet)  # pid recorded for bob, not a bob process
+        others = subprocess.Popen(["sleep", "299"], **quiet)  # pid recorded for bob, not bob's command
         fresh = None
         try:
             (work / "soak" / "alice.pid").write_text(f"{hung.pid}\n")
-            (work / "soak" / "alice.argv").write_text("sleep\n301\n")
+            (work / "soak" / "alice.argv").write_text("sleep\n300\n")
             driver.NODE_PROBES = {"alice": ["false"]}
             driver.audit({})
             driver.audit({})
             assert [f["node"] for f in driver.findings if f["kind"] == "node-down"] == ["alice"], driver.findings
             assert hung.wait(timeout=10) == -signal.SIGTERM, "the hung node was not stopped"
             fresh = int((work / "soak" / "alice.pid").read_text())
-            assert fresh != hung.pid and driver.running(fresh, "sleep"), "the new node is not recorded"
-            assert driver.stop_node("bob", "lnd") and others.poll() is None, "no pid file: nothing to stop"
+            assert fresh != hung.pid and driver.running(fresh, ["sleep", "300"]), "the new node is not recorded"
+            bob = ["sleep", "300"]  # the same program as the process behind the pid, another command line
+            assert driver.stop_node("bob", bob) and others.poll() is None, "no pid file: nothing to stop"
             (work / "soak" / "bob.pid").write_text(f"{others.pid}\n")
-            assert driver.stop_node("bob", "lnd") and others.poll() is None, "another program's pid"
+            assert driver.stop_node("bob", bob) and others.poll() is None, "another process's pid"
         finally:
             for pid in (hung.pid, others.pid, fresh):
                 if pid:
@@ -169,6 +171,17 @@ def check_a_hung_node_is_stopped_before_it_starts_again():
                         pass
             hung.wait()
             others.wait()
+
+
+def check_erin_is_asked_with_her_probe_word_for_word():
+    """erin's probe comes one word a line, so a helper path with a space stays one word (#97)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "soak").mkdir(parents=True)
+        probe = ["env", "LDK_ADDR=127.0.0.1:1", "/opt/my builds/ldk-wallet", "id"]
+        (work / "soak" / "erin.probe").write_text("\n".join(probe) + "\n")
+        driver = load_driver(work)
+        assert driver.NODE_PROBES.get("erin") == probe, driver.NODE_PROBES.get("erin")
 
 
 def check_a_failing_audit_does_not_end_the_soak():
@@ -206,6 +219,7 @@ if __name__ == "__main__":
                   check_a_node_down_is_reported_and_started_once,
                   check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
                   check_a_hung_node_is_stopped_before_it_starts_again,
+                  check_erin_is_asked_with_her_probe_word_for_word,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace):
         try:

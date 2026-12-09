@@ -383,9 +383,9 @@ PY
 for n in alice bob carol; do printf '%s\n' "$(lnd_cmd "$n")" > "$W/soak/$n.argv"; done
 printf '%s\n' "$(cln_cmd)" > "$W/soak/chris.argv"
 printf '%s\n' "$LDK_SERVER" "$W/erin/config.toml" > "$W/soak/erin.argv"
-# How the driver asks erin whether she is up (one word a field: the paths are plain).
-SOAK_ERIN_PROBE="env LDK_ADDR=127.0.0.1:$ERIN_GRPC LDK_CERT=$ERIN_CERT LDK_MAC=$ERIN_MAC $HELPERS/ldk-wallet id"
-export SOAK_ERIN_PROBE
+# How the driver asks erin whether she is up, one word a line like the command lines.
+printf '%s\n' env "LDK_ADDR=127.0.0.1:$ERIN_GRPC" "LDK_CERT=$ERIN_CERT" "LDK_MAC=$ERIN_MAC" "$HELPERS/ldk-wallet" id \
+  > "$W/soak/erin.probe"
 
 export W NET BCLI MADDR SOAK_MINUTES SOAK_DRAIN_SECS SOAK_BLOCK_SECS SOAK_AUDIT_SECS SOAK_FAULT_SECS SOAK_SEED
 export INSTANCE_PUB INSTANCE_NSEC SOLVER_NSEC SOLVER_PUB

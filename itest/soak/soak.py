@@ -504,8 +504,9 @@ def node_probes():
     probes = {name: [*cmd, "getinfo"] for name, cmd in LNC.items()}
     probes["chris"] = ["lightning-cli", f"--network={NET}", f"--lightning-dir={os.environ['SOAK_CLN_DIR']}",
                        "getinfo"]
-    if os.environ.get("SOAK_ERIN_PROBE"):
-        probes["erin"] = shlex.split(os.environ["SOAK_ERIN_PROBE"])
+    erin = Path(f"{W}/soak/erin.probe")  # one word a line, as run-soak.sh writes it
+    if erin.is_file():
+        probes["erin"] = [a for a in erin.read_text().split("\n") if a]
     return probes
 
 
@@ -539,24 +540,25 @@ def recorded_pid(node):
     return int(text) if text.isdigit() else None
 
 
-def running(pid, program):
-    """True while `pid` is a live process (not a zombie) of `program`: a pid the system gave to
-    another program since is not ours to stop."""
+def running(pid, argv):
+    """True while `pid` is a live process (not a zombie) running exactly `argv`, the node's own
+    command line: a pid the system gave to another process since, another node of the same program
+    included, is not ours to stop."""
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
-        argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
     state = stat.rsplit(")", 1)[-1].split()[0]
-    return state != "Z" and os.path.basename(argv0) == os.path.basename(program)
+    return state != "Z" and cmdline.decode(errors="replace").split("\0")[:-1] == list(argv)
 
 
-def stop_node(node, program):
+def stop_node(node, argv):
     """Ends the node's recorded process if it still runs: a node that stopped answering but did
     not exit holds its data directory's lock, and a second one started there exits at once. True
     once nothing of ours holds it."""
     pid = recorded_pid(node)
-    if pid is None or not running(pid, program):
+    if pid is None or not running(pid, argv):
         return True
     for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 20)):
         try:
@@ -565,7 +567,7 @@ def stop_node(node, program):
             return True
         for _ in range(wait):
             time.sleep(0.5)
-            if not running(pid, program):
+            if not running(pid, argv):
                 return True
     note("fault-error", what="node restart", node=node, error="its old process does not end")
     return False
@@ -579,7 +581,7 @@ def start_node(node):
         note("fault-error", what="node restart", node=node, error="no command line on file")
         return False
     argv = [a for a in path.read_text().split("\n") if a]
-    if not stop_node(node, argv[0]):
+    if not stop_node(node, argv):
         return False
     # Into the node's own log, so the tail a later finding shows is this attempt's.
     with open(NODE_LOGS.get(node, f"{W}/soak/{node}-restart.out"), "a") as out:
