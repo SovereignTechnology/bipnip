@@ -181,6 +181,28 @@ def check_a_take_whose_answer_was_lost_keeps_the_lease_deadline():
         assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
 
 
+def check_an_untaken_offer_that_finished_is_done_before_its_expiry_is_known():
+    """A run marked untaken whose seller lists it finished, before any listing gave its offer's
+    expiry, is done: it frees its workload slot and does not hold up the drain."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": "seller-1", "state": "canceled", "finished": True}]
+            return {"result": {"runs": runs if method == "lease.list" else []}}
+
+        driver.call = listed
+        driver.audit({})
+        assert driver.runs[0].get("done") and driver.under_way() == 0, driver.runs[0]
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
+
+
 def check_a_ring_that_never_filled_is_not_money():
     """A ring run before its roster is fixed holds nothing: a bond is asked for only after the
     commit (#99). From the commit on it stays money."""
@@ -247,6 +269,29 @@ def check_a_ring_a_member_could_not_join_waits_for_its_expiry():
         deadlines = [r["deadline"] for r in driver.runs]
         assert len(deadlines) == 3, driver.runs
         assert all(d < before + driver.ring_deadline(sent) + 60 for d in deadlines), deadlines
+
+
+def check_a_ring_filled_after_all_gets_its_own_deadline_back():
+    """A join is saved and sent before its answer, so a restart can lose only the answer, and the
+    ring fills after all. Once its runs list the roster fixed, they get their own deadline back."""
+    with tempfile.TemporaryDirectory() as tmp:
+        before = time.time()
+        driver, sent = ring_with_joins(Path(tmp), {"chris"})
+        own = before + driver.ring_deadline(sent) + 60
+        assert all(r["deadline"] > own for r in driver.runs), "unfilled: extended"
+        roster = {"state": "seated"}
+
+        def listed(agent, method, *_args, **_kwargs):
+            runs = [{"run": f"ring-{agent}", "state": roster["state"]}] if method == "ring.list" else []
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        assert all(r["deadline"] > own for r in driver.runs), "still unfilled: still extended"
+        roster["state"] = "committed"
+        driver.audit({})
+        assert all(r["deadline"] < own for r in driver.runs), driver.runs
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
 
 
 def check_a_node_down_is_reported_and_started_once():
@@ -390,8 +435,10 @@ if __name__ == "__main__":
                   check_a_seller_offer_nobody_took_is_not_money,
                   check_an_untaken_offer_gets_until_an_hour_past_its_expiry,
                   check_a_take_whose_answer_was_lost_keeps_the_lease_deadline,
+                  check_an_untaken_offer_that_finished_is_done_before_its_expiry_is_known,
                   check_a_ring_that_never_filled_is_not_money,
                   check_a_ring_a_member_could_not_join_waits_for_its_expiry,
+                  check_a_ring_filled_after_all_gets_its_own_deadline_back,
                   check_a_node_down_is_reported_and_started_once,
                   check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
                   check_a_hung_node_is_stopped_before_it_starts_again,

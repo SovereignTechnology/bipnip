@@ -238,7 +238,7 @@ def send_again(txs):
 
 
 # --- the workload ---------------------------------------------------------------------------------
-runs = []  # {agent, run, kind, started, deadline}
+runs = []  # {agent, run, kind, started, deadline, own_deadline}; own_deadline is never extended
 runs_lock = threading.Lock()
 
 
@@ -246,8 +246,9 @@ def track(agent, result, kind, deadline):
     run_id = (result.get("result") or {}).get("run")
     if run_id:
         with runs_lock:
+            now = time.time()
             runs.append({"agent": agent, "run": run_id, "kind": kind,
-                         "started": time.time(), "deadline": time.time() + deadline})
+                         "started": now, "deadline": now + deadline, "own_deadline": now + deadline})
     return run_id
 
 
@@ -320,13 +321,15 @@ def mark_untaken(seller, run_id):
         for r in runs:
             if r["agent"] == seller and r["run"] == run_id:
                 r["untaken"] = True
-                r["lease_deadline"] = r["deadline"]
 
 
-def extend_deadline(agent, run_id, deadline):
+def mark_unfilled(agent, run_id, deadline):
+    """Notes that a member could not join this run's ring: while the run's listing shows the
+    roster still open, the audit gives it until `deadline`."""
     with runs_lock:
         for r in runs:
             if r["agent"] == agent and r["run"] == run_id:
+                r["unfilled"] = True
                 r["deadline"] = max(r["deadline"], deadline)
 
 
@@ -380,7 +383,7 @@ def ring():
         # The ring cannot fill: the instance cancels it at its expiry, and only then do the
         # members' runs end (#99).
         for agent, seat in seats:
-            extend_deadline(agent, seat, created + RING_SLOTS_SECS + INSTANCE_HOUSEKEEPING_SECS + 2 * AUDIT)
+            mark_unfilled(agent, seat, created + RING_SLOTS_SECS + INSTANCE_HOUSEKEEPING_SECS + 2 * AUDIT)
     stats["rings"] += 1
     note("ring", members=",".join(members), order=order)
 
@@ -689,8 +692,13 @@ def audit(procs, final=False):
             if r.get("done"):
                 continue
             seen = lists.get((r["agent"], r["run"]))
-            if r.get("untaken") and seen and not seen.get("finished"):
-                if seen.get("state") in ("offering", "open"):
+            finished = bool(seen and seen.get("finished"))
+            state = (seen or {}).get("state")
+            # A take or a join is saved and sent before its answer, which a restart can lose: a
+            # run marked untaken or unfilled may be taken or filled after all. It gets its extra
+            # time only while its listing shows it waiting, and its own deadline back after that.
+            if r.get("untaken") and seen and not finished:
+                if state in ("offering", "open"):
                     # Its run ends an hour past the offer's expiry (#98), read from the seller's
                     # listing: the seller may be restarting when one asks.
                     expires = (seen.get("offered") or {}).get("expires_at")
@@ -698,11 +706,12 @@ def audit(procs, final=False):
                         r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
                         r["expiry_known"] = True
                 else:
-                    # Taken after all: a take is saved and sent before its answer, which a
-                    # restart can lose. The run keeps the lease's own deadline.
                     r["untaken"] = False
-                    r["deadline"] = r["lease_deadline"]
-            if r.get("untaken") and not r.get("expiry_known") and not final:
+                    r["deadline"] = r["own_deadline"]
+            if r.get("unfilled") and seen and not finished and state not in ("offering", "joining", "seated"):
+                r["unfilled"] = False
+                r["deadline"] = r["own_deadline"]
+            if r.get("untaken") and not r.get("expiry_known") and not finished and not final:
                 continue  # not judged before its expiry is known, except at the end
             if seen and seen.get("finished"):
                 r["done"] = True
