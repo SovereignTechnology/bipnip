@@ -78,6 +78,222 @@ def check_a_lease_stuck_offering_is_not_money():
         assert stuck[0]["money"] is False and stuck[0]["state"] == "offering", stuck[0]
 
 
+def stuck_after_audit(kind, run_id, state):
+    """The run-stuck findings of one audit that sees one run of `kind`, past its deadline, in `state`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.runs.append({"agent": "alice", "run": run_id, "kind": kind,
+                            "started": time.time() - 100, "deadline": time.time() - 1})
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": run_id, "state": state, "finished": False}] if method == f"{kind}.list" else []
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        return [f for f in driver.findings if f["kind"] == "run-stuck"]
+
+
+def check_a_seller_offer_nobody_took_is_not_money():
+    """A seller's offer the instance listed and nobody took holds nothing: no invoice before a take
+    (#98). A ring's `open` holds channels, and stays money."""
+    stuck = stuck_after_audit("lease", "seller-1", "open")
+    assert len(stuck) == 1 and stuck[0]["money"] is False, stuck
+    stuck = stuck_after_audit("ring", "ring-1", "open")
+    assert len(stuck) == 1 and stuck[0]["money"] is True, stuck
+    stuck = stuck_after_audit("lease", "buyer-1", "open")
+    assert len(stuck) == 1 and stuck[0]["money"] is True, stuck
+
+
+def check_an_untaken_offer_gets_until_an_hour_past_its_expiry():
+    """When a take fails, the seller's run may wait for its offer's expiry and the agent's hour
+    after it (#98). The audit reads that expiry from the seller's listing, on every audit until it
+    has it: a seller restarting when the take failed, or at an audit, is no finding. A deadline
+    never moves earlier, a run somebody took gets no more time, and once the expiry is known a
+    seller that stops answering does not keep the run from being judged."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        now = time.time()
+        # The take fails while the seller restarts: nothing answers its socket.
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+        assert driver.runs[0].get("untaken") is True, driver.runs[0]
+        driver.runs[0]["deadline"] = now - 1
+        driver.runs.append({"agent": "alice", "run": "seller-2", "kind": "lease",
+                            "started": now, "deadline": now - 1})
+        expires = {"seller-1": None, "seller-2": int(now) + 10_000}
+
+        def listed(_agent, method, *_args, **_kwargs):
+            if method != "lease.list" or expires["seller-1"] is None:
+                return {"ok": False, "error": {"code": "socket", "message": "restarting"}}
+            runs = [{"run": r, "state": "open", "offered": {"expires_at": e}} for r, e in expires.items()]
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert [f["run"] for f in stuck] == ["seller-2"], "only the run somebody took is judged: " + str(stuck)
+        assert not driver.runs[0].get("done"), "judged before its expiry was known"
+        expires["seller-1"] = int(now) + 10_000
+        driver.audit({})
+        late = expires["seller-1"] + driver.OFFER_ANSWER_GRACE_SECS + 2 * driver.AUDIT
+        assert driver.runs[0]["deadline"] == late and not driver.runs[0].get("done"), driver.runs[0]
+        assert len([f for f in driver.findings if f["kind"] == "run-stuck"]) == 1, driver.findings
+        expires["seller-1"] = int(now) - 10_000
+        driver.audit({})
+        assert driver.runs[0]["deadline"] == late, "a deadline never moves earlier"
+        driver.runs[0]["deadline"] = now - 1
+        expires["seller-1"] = None  # the seller stops answering
+        driver.audit({})
+        stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
+        assert [f["run"] for f in stuck] == ["seller-2", "seller-1"], stuck
+
+
+def check_a_take_whose_answer_was_lost_keeps_the_lease_deadline():
+    """A take is saved and sent before its answer, so a restart can lose only the answer. When the
+    seller then shows the run taken, it gets the lease's own deadline back, not the offer's."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+        own = driver.runs[0]["deadline"]
+        seller = {"state": "open"}
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": "seller-1", "state": seller["state"],
+                     "offered": {"expires_at": int(own) + 86_400}}]
+            return {"result": {"runs": runs if method == "lease.list" else []}}
+
+        driver.call = listed
+        driver.audit({})
+        assert driver.runs[0]["deadline"] > own, "an untaken offer gets until past its expiry"
+        seller["state"] = "invoiced"
+        driver.audit({})
+        assert driver.runs[0]["deadline"] == own, driver.runs[0]
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
+
+
+def check_an_untaken_offer_that_finished_is_done_before_its_expiry_is_known():
+    """A run marked untaken whose seller lists it finished, before any listing gave its offer's
+    expiry, is done: it frees its workload slot and does not hold up the drain."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": "seller-1", "state": "canceled", "finished": True}]
+            return {"result": {"runs": runs if method == "lease.list" else []}}
+
+        driver.call = listed
+        driver.audit({})
+        assert driver.runs[0].get("done") and driver.under_way() == 0, driver.runs[0]
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
+
+
+def check_a_ring_that_never_filled_is_not_money():
+    """A ring run before its roster is fixed holds nothing: a bond is asked for only after the
+    commit (#99). From the commit on it stays money."""
+    for state in ("offering", "joining", "seated"):
+        stuck = stuck_after_audit("ring", "ring-1", state)
+        assert len(stuck) == 1 and stuck[0]["money"] is False, (state, stuck)
+    stuck = stuck_after_audit("ring", "ring-1", "committed")
+    assert len(stuck) == 1 and stuck[0]["money"] is True, stuck
+
+
+class FixedDraw:
+    """A ring of alice (creator), chris and erin, without a bond."""
+
+    def sample(self, population, k):
+        return ["alice", "chris", "erin"][:k]
+
+    def choice(self, options):
+        return 3 if options == [2, 3, 4] else options[0]
+
+    def random(self):
+        return 0.9
+
+
+def ring_with_joins(work, refused):
+    """Runs the soak's ring() once, with the members in `refused` failing to join; the driver,
+    and the create request it sent."""
+    driver = load_driver(work)
+    driver.rng = FixedDraw()
+    driver.ADDRS = {name: "127.0.0.1:1" for name in driver.AGENTS}
+    sent = {}
+
+    def ask(agent, method, params):
+        if method == "ring.create":
+            sent.update(params)
+            return {"result": {"run": f"ring-{agent}"}}
+        if agent in refused:
+            return {"error": {"code": "node", "message": "its node does not answer"}}
+        return {"result": {"run": f"ring-{agent}"}}
+
+    driver.ask = ask
+    driver.order_of = lambda *_args: "order-1"
+    driver.ring()
+    return driver, sent
+
+
+def check_a_ring_a_member_could_not_join_waits_for_its_expiry():
+    """A ring a member could not join cannot fill: its runs wait for the instance to cancel it at
+    the slots' expiry, and the failed join is noted (#99). A ring that filled keeps its deadline."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        before = time.time()
+        driver, sent = ring_with_joins(work, {"chris"})
+        assert sent["expires_in_secs"] == driver.RING_SLOTS_SECS, sent
+        deadlines = {r["agent"]: r["deadline"] for r in driver.runs}
+        assert set(deadlines) == {"alice", "erin"}, deadlines
+        expiry = before + driver.RING_SLOTS_SECS + driver.INSTANCE_HOUSEKEEPING_SECS + 2 * driver.AUDIT
+        assert all(d >= expiry for d in deadlines.values()), (deadlines, expiry)
+        journal = (work / "soak" / "journal.jsonl").read_text()
+        assert '"kind": "ring-not-joined", "member": "chris"' in journal, journal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        before = time.time()
+        driver, sent = ring_with_joins(Path(tmp), set())
+        deadlines = [r["deadline"] for r in driver.runs]
+        assert len(deadlines) == 3, driver.runs
+        assert all(d < before + driver.ring_deadline(sent) + 60 for d in deadlines), deadlines
+
+
+def check_a_ring_filled_after_all_gets_its_own_deadline_back():
+    """A join is saved and sent before its answer, so a restart can lose only the answer, and the
+    ring fills after all. Once its runs list the roster fixed, they get their own deadline back."""
+    with tempfile.TemporaryDirectory() as tmp:
+        before = time.time()
+        driver, sent = ring_with_joins(Path(tmp), {"chris"})
+        own = before + driver.ring_deadline(sent) + 60
+        assert all(r["deadline"] > own for r in driver.runs), "unfilled: extended"
+        roster = {"state": "seated"}
+
+        def listed(agent, method, *_args, **_kwargs):
+            runs = [{"run": f"ring-{agent}", "state": roster["state"]}] if method == "ring.list" else []
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        assert all(r["deadline"] > own for r in driver.runs), "still unfilled: still extended"
+        roster["state"] = "committed"
+        driver.audit({})
+        assert all(r["deadline"] < own for r in driver.runs), driver.runs
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
+
+
 def check_a_node_down_is_reported_and_started_once():
     """A node that does not answer on two audits in a row is a node-down finding and is started
     again once; still down an audit later, it is reported once more and left alone (#97). A node
@@ -216,6 +432,13 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
 if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
+                  check_a_seller_offer_nobody_took_is_not_money,
+                  check_an_untaken_offer_gets_until_an_hour_past_its_expiry,
+                  check_a_take_whose_answer_was_lost_keeps_the_lease_deadline,
+                  check_an_untaken_offer_that_finished_is_done_before_its_expiry_is_known,
+                  check_a_ring_that_never_filled_is_not_money,
+                  check_a_ring_a_member_could_not_join_waits_for_its_expiry,
+                  check_a_ring_filled_after_all_gets_its_own_deadline_back,
                   check_a_node_down_is_reported_and_started_once,
                   check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
                   check_a_hung_node_is_stopped_before_it_starts_again,

@@ -238,7 +238,7 @@ def send_again(txs):
 
 
 # --- the workload ---------------------------------------------------------------------------------
-runs = []  # {agent, run, kind, started, deadline}
+runs = []  # {agent, run, kind, started, deadline, own_deadline}; own_deadline is never extended
 runs_lock = threading.Lock()
 
 
@@ -246,8 +246,9 @@ def track(agent, result, kind, deadline):
     run_id = (result.get("result") or {}).get("run")
     if run_id:
         with runs_lock:
+            now = time.time()
             runs.append({"agent": agent, "run": run_id, "kind": kind,
-                         "started": time.time(), "deadline": time.time() + deadline})
+                         "started": now, "deadline": now + deadline, "own_deadline": now + deadline})
     return run_id
 
 
@@ -303,6 +304,33 @@ def lease():
         note("lease", seller=seller, buyer=buyer, order=order, blocks=blocks, capacity=take["capacity_sat"])
     else:
         note("lease-not-taken", buyer=buyer, order=order, error=answer.get("error"))
+        # Nobody will take this offer: its seller run ends an hour past the offer's expiry,
+        # which can be later than the lease's own deadline (#98). The audit reads that expiry.
+        mark_untaken(seller, run_id)
+
+
+# The agent's OFFER_ANSWER_GRACE_SECS: an offer's run ends this long past the offer's expiry when
+# the instance never answered it or nobody took it (#83, #98).
+OFFER_ANSWER_GRACE_SECS = 3600
+
+
+def mark_untaken(seller, run_id):
+    """Notes that the take of the offer behind a seller's run failed: while the seller's listing
+    shows the offer untaken, the audit gives the run until an hour past the offer's expiry."""
+    with runs_lock:
+        for r in runs:
+            if r["agent"] == seller and r["run"] == run_id:
+                r["untaken"] = True
+
+
+def mark_unfilled(agent, run_id, deadline):
+    """Notes that a member could not join this run's ring: while the run's listing shows the
+    roster still open, the audit gives it until `deadline`."""
+    with runs_lock:
+        for r in runs:
+            if r["agent"] == agent and r["run"] == run_id:
+                r["unfilled"] = True
+                r["deadline"] = max(r["deadline"], deadline)
 
 
 # bipnipd closes a ring with bonds whose window ended only once this many blocks have passed it
@@ -319,13 +347,20 @@ def ring_deadline(create):
     return create["open_window_secs"] + grace + 3600
 
 
+# How long a ring's slots stay open (the agent's default, given explicitly so the soak knows it),
+# and how often bipnipd expires the rings that did not fill and tells their members (#99).
+RING_SLOTS_SECS = 86_400
+INSTANCE_HOUSEKEEPING_SECS = 60
+
+
 def ring():
     members = rng.sample(AGENTS, rng.choice([2, 3, 4]))
     creator = members[0]
     create = {"capacity_sat": 250_000, "slots": len(members), "feerate_sat_vb": 2,
-              "open_window_secs": 1800, "node_address": ADDRS[creator]}
+              "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
+    created = time.time()
     answer = ask(creator, "ring.create", create)
     run_id = track(creator, answer, "ring", ring_deadline(create))
     if not run_id:
@@ -335,9 +370,20 @@ def ring():
     if not order:
         note("ring-no-order", creator=creator, run=run_id)
         return
+    seats, unfilled = [(creator, run_id)], False
     for member in members[1:]:
         answer = ask(member, "ring.join", {"order_id": order, "feerate_sat_vb": 2, "node_address": ADDRS[member]})
-        track(member, answer, "ring", ring_deadline(create))
+        joined = track(member, answer, "ring", ring_deadline(create))
+        if joined:
+            seats.append((member, joined))
+        else:
+            unfilled = True
+            note("ring-not-joined", member=member, order=order, error=answer.get("error"))
+    if unfilled:
+        # The ring cannot fill: the instance cancels it at its expiry, and only then do the
+        # members' runs end (#99).
+        for agent, seat in seats:
+            mark_unfilled(agent, seat, created + RING_SLOTS_SECS + INSTANCE_HOUSEKEEPING_SECS + 2 * AUDIT)
     stats["rings"] += 1
     note("ring", members=",".join(members), order=order)
 
@@ -646,6 +692,27 @@ def audit(procs, final=False):
             if r.get("done"):
                 continue
             seen = lists.get((r["agent"], r["run"]))
+            finished = bool(seen and seen.get("finished"))
+            state = (seen or {}).get("state")
+            # A take or a join is saved and sent before its answer, which a restart can lose: a
+            # run marked untaken or unfilled may be taken or filled after all. It gets its extra
+            # time only while its listing shows it waiting, and its own deadline back after that.
+            if r.get("untaken") and seen and not finished:
+                if state in ("offering", "open"):
+                    # Its run ends an hour past the offer's expiry (#98), read from the seller's
+                    # listing: the seller may be restarting when one asks.
+                    expires = (seen.get("offered") or {}).get("expires_at")
+                    if isinstance(expires, int):
+                        r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
+                        r["expiry_known"] = True
+                else:
+                    r["untaken"] = False
+                    r["deadline"] = r["own_deadline"]
+            if r.get("unfilled") and seen and not finished and state not in ("offering", "joining", "seated"):
+                r["unfilled"] = False
+                r["deadline"] = r["own_deadline"]
+            if r.get("untaken") and not r.get("expiry_known") and not finished and not final:
+                continue  # not judged before its expiry is known, except at the end
             if seen and seen.get("finished"):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"
@@ -653,10 +720,15 @@ def audit(procs, final=False):
             elif now > r["deadline"]:
                 r["done"] = True
                 state = (seen or {}).get("state")
-                # A lease still offering holds nothing: no invoice is made before the instance
-                # answers. Stuck, but not money. The agent may end it from an hour past the
-                # offer's expiry, on a step whose relay fetch works (#83).
-                money = not (r["kind"] == "lease" and state == "offering")
+                # A lease still offering, or a seller's offer listed and not taken, holds nothing:
+                # no invoice is made before a take. Stuck, but not money. The agent ends either
+                # from an hour past the offer's expiry, on a step whose relay fetch works (#83,
+                # #98). A ring's `open` holds channels: still money. A ring run before its roster
+                # is fixed holds nothing either: a bond is asked for only after the commit, and
+                # the instance cancels a ring that did not fill at its expiry (#99).
+                untaken = state == "offering" or (state == "open" and r["run"].startswith("seller-"))
+                unfilled = state in ("offering", "joining", "seated")
+                money = not ((r["kind"] == "lease" and untaken) or (r["kind"] == "ring" and unfilled))
                 # run_kind, not kind: kind is finding()'s own first argument (#68).
                 finding("run-stuck", money, agent=r["agent"], run=r["run"], run_kind=r["kind"],
                         state=state, waiting_on=(seen or {}).get("waiting_on"))
