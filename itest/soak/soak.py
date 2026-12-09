@@ -314,12 +314,13 @@ OFFER_ANSWER_GRACE_SECS = 3600
 
 
 def mark_untaken(seller, run_id):
-    """Notes that nobody took the offer behind a seller's run: the audit gives the run until an
-    hour past the offer's expiry, once the seller's listing shows that expiry."""
+    """Notes that the take of the offer behind a seller's run failed: while the seller's listing
+    shows the offer untaken, the audit gives the run until an hour past the offer's expiry."""
     with runs_lock:
         for r in runs:
             if r["agent"] == seller and r["run"] == run_id:
                 r["untaken"] = True
+                r["lease_deadline"] = r["deadline"]
 
 
 def extend_deadline(agent, run_id, deadline):
@@ -688,15 +689,21 @@ def audit(procs, final=False):
             if r.get("done"):
                 continue
             seen = lists.get((r["agent"], r["run"]))
-            if r.get("untaken") and not (seen and seen.get("finished")):
-                # Its run ends an hour past the offer's expiry (#98), read from the seller's
-                # listing on each audit: the seller may be restarting when one asks. Not judged
-                # before that expiry is known, except at the end.
-                expires = ((seen or {}).get("offered") or {}).get("expires_at")
-                if isinstance(expires, int):
-                    r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
-                elif not final:
-                    continue
+            if r.get("untaken") and seen and not seen.get("finished"):
+                if seen.get("state") in ("offering", "open"):
+                    # Its run ends an hour past the offer's expiry (#98), read from the seller's
+                    # listing: the seller may be restarting when one asks.
+                    expires = (seen.get("offered") or {}).get("expires_at")
+                    if isinstance(expires, int):
+                        r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
+                        r["expiry_known"] = True
+                else:
+                    # Taken after all: a take is saved and sent before its answer, which a
+                    # restart can lose. The run keeps the lease's own deadline.
+                    r["untaken"] = False
+                    r["deadline"] = r["lease_deadline"]
+            if r.get("untaken") and not r.get("expiry_known") and not final:
+                continue  # not judged before its expiry is known, except at the end
             if seen and seen.get("finished"):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"

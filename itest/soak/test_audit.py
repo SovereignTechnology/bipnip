@@ -109,7 +109,8 @@ def check_an_untaken_offer_gets_until_an_hour_past_its_expiry():
     """When a take fails, the seller's run may wait for its offer's expiry and the agent's hour
     after it (#98). The audit reads that expiry from the seller's listing, on every audit until it
     has it: a seller restarting when the take failed, or at an audit, is no finding. A deadline
-    never moves earlier, and a run somebody took gets no more time."""
+    never moves earlier, a run somebody took gets no more time, and once the expiry is known a
+    seller that stops answering does not keep the run from being judged."""
     with tempfile.TemporaryDirectory() as tmp:
         driver = load_driver(Path(tmp))
         now = time.time()
@@ -146,10 +147,38 @@ def check_an_untaken_offer_gets_until_an_hour_past_its_expiry():
         driver.audit({})
         assert driver.runs[0]["deadline"] == late, "a deadline never moves earlier"
         driver.runs[0]["deadline"] = now - 1
+        expires["seller-1"] = None  # the seller stops answering
         driver.audit({})
         stuck = [f for f in driver.findings if f["kind"] == "run-stuck"]
         assert [f["run"] for f in stuck] == ["seller-2", "seller-1"], stuck
-        assert stuck[1]["money"] is False, stuck[1]
+
+
+def check_a_take_whose_answer_was_lost_keeps_the_lease_deadline():
+    """A take is saved and sent before its answer, so a restart can lose only the answer. When the
+    seller then shows the run taken, it gets the lease's own deadline back, not the offer's."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.ask = lambda _agent, method, _params: (
+            {"result": {"run": "seller-1"}} if method == "lease.offer" else {"error": {"code": "socket"}})
+        driver.order_of = lambda *_args, **_kwargs: "order-1"
+        driver.SELLERS[:] = ["alice"]
+        driver.ADDRS.update({agent: "unused" for agent in driver.AGENTS})
+        driver.lease()
+        own = driver.runs[0]["deadline"]
+        seller = {"state": "open"}
+
+        def listed(_agent, method, *_args, **_kwargs):
+            runs = [{"run": "seller-1", "state": seller["state"],
+                     "offered": {"expires_at": int(own) + 86_400}}]
+            return {"result": {"runs": runs if method == "lease.list" else []}}
+
+        driver.call = listed
+        driver.audit({})
+        assert driver.runs[0]["deadline"] > own, "an untaken offer gets until past its expiry"
+        seller["state"] = "invoiced"
+        driver.audit({})
+        assert driver.runs[0]["deadline"] == own, driver.runs[0]
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
 
 
 def check_a_ring_that_never_filled_is_not_money():
@@ -360,6 +389,7 @@ if __name__ == "__main__":
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
                   check_a_seller_offer_nobody_took_is_not_money,
                   check_an_untaken_offer_gets_until_an_hour_past_its_expiry,
+                  check_a_take_whose_answer_was_lost_keeps_the_lease_deadline,
                   check_a_ring_that_never_filled_is_not_money,
                   check_a_ring_a_member_could_not_join_waits_for_its_expiry,
                   check_a_node_down_is_reported_and_started_once,
