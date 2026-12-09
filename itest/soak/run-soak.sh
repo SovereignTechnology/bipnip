@@ -171,6 +171,7 @@ for n in alice bob carol; do
   mapfile -t cmd < <(lnd_cmd "$n")
   "${cmd[@]}" > "$W/$n/lnd.log" 2>&1 &
   LND_PID[$n]=$!
+  echo "$!" > "$W/soak/$n.pid"   # for the driver: a node it starts again is stopped first (#97)
 done
 lnc() { local n=$1; shift; lncli --lnddir="$W/$n" --network=$NET --rpcserver=127.0.0.1:${RPC[$n]} "$@"; }
 synced() { [ "$(lnc "$1" getinfo | jget synced_to_chain)" = "True" ]; }
@@ -182,6 +183,7 @@ CHRIS_P2P=9741
 mkdir -p "$W/chris"
 cln_cmd() {
   printf '%s\n' lightningd "--network=$NET" "--lightning-dir=$W/chris" --daemon "--log-file=$W/chris/log" \
+    "--pid-file=$W/chris/lightningd.pid" \
     --bitcoin-rpcconnect=127.0.0.1 "--bitcoin-rpcport=$RPCPORT" --bitcoin-rpcuser=soak \
     --bitcoin-rpcpassword=soak "--bitcoin-cli=$(command -v bitcoin-cli)" \
     "--addr=127.0.0.1:$CHRIS_P2P" --alias=chris --grpc-port=9751 \
@@ -217,6 +219,7 @@ rpc_user = "soak"
 rpc_password = "soak"
 CONF
 "$LDK_SERVER" "$W/erin/config.toml" > "$W/erin/server.log" 2>&1 &
+echo "$!" > "$W/soak/erin.pid"
 ERIN_CERT=$W/erin/data/tls.crt; ERIN_MAC=$W/erin/data/$NET/macaroons/admin.macaroon
 ldkw() { LDK_ADDR=127.0.0.1:$ERIN_GRPC LDK_CERT=$ERIN_CERT LDK_MAC=$ERIN_MAC "$HELPERS/ldk-wallet" "$@"; }
 erin_up() { test -s "$ERIN_CERT" && test -s "$ERIN_MAC" && ldkw id; }
@@ -289,6 +292,7 @@ lnc carol stop >/dev/null
 wait "${LND_PID[carol]}" || true
 mapfile -t cmd < <(lnd_cmd carol)
 "${cmd[@]}" >> "$W/carol/lnd.log" 2>&1 &
+echo "$!" > "$W/soak/carol.pid"
 wait_until 180 synced carol || { tail -20 "$W/carol/lnd.log"; fail "carol did not sync after her restart"; }
 wait_until 300 carol_chans || {
   lnc carol listpeers | python3 -c 'import json,sys; print("  carol has", len(json.load(sys.stdin)["peers"]), "peers")'
@@ -374,7 +378,14 @@ for n in ["alice", "bob", "chris", "erin"]:
                 "ready": {"socket": f"{W}/{n}-agent/agent.sock"}}
 json.dump(procs, open(sys.argv[1], "w"), indent=1)
 PY
-printf '%s\n' "$(lnd_cmd carol)" > "$W/soak/carol.argv"
+# Every node's command line, for the driver to start one that died (#97); carol's also for her
+# restart fault.
+for n in alice bob carol; do printf '%s\n' "$(lnd_cmd "$n")" > "$W/soak/$n.argv"; done
+printf '%s\n' "$(cln_cmd)" > "$W/soak/chris.argv"
+printf '%s\n' "$LDK_SERVER" "$W/erin/config.toml" > "$W/soak/erin.argv"
+# How the driver asks erin whether she is up, one word a line like the command lines.
+printf '%s\n' env "LDK_ADDR=127.0.0.1:$ERIN_GRPC" "LDK_CERT=$ERIN_CERT" "LDK_MAC=$ERIN_MAC" "$HELPERS/ldk-wallet" id \
+  > "$W/soak/erin.probe"
 
 export W NET BCLI MADDR SOAK_MINUTES SOAK_DRAIN_SECS SOAK_BLOCK_SECS SOAK_AUDIT_SECS SOAK_FAULT_SECS SOAK_SEED
 export INSTANCE_PUB INSTANCE_NSEC SOLVER_NSEC SOLVER_PUB

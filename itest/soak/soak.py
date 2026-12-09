@@ -57,6 +57,9 @@ JOURNAL = open(f"{W}/soak/journal.jsonl", "a", buffering=1)
 findings = []
 stats = {"blocks": 0, "leases": 0, "rings": 0, "fiat": {}, "faults": {}, "finished": {}}
 quiet_until = {}  # process name -> time it may be down until (a fault in progress)
+# Lightning node -> time it may be down until: a node fault in progress (carol's restart). Apart from
+# quiet_until, since an agent and its node share a name and an agent's restart leaves its node up.
+node_quiet_until = {}
 
 
 def note(kind, **fields):
@@ -243,7 +246,7 @@ def send_again(txs):
 
 
 # --- the workload ---------------------------------------------------------------------------------
-runs = []  # {agent, run, kind, started, deadline}
+runs = []  # {agent, run, kind, started, deadline, own_deadline}; own_deadline is never extended
 runs_lock = threading.Lock()
 
 
@@ -251,8 +254,9 @@ def track(agent, result, kind, deadline):
     run_id = (result.get("result") or {}).get("run")
     if run_id:
         with runs_lock:
+            now = time.time()
             runs.append({"agent": agent, "run": run_id, "kind": kind,
-                         "started": time.time(), "deadline": time.time() + deadline})
+                         "started": now, "deadline": now + deadline, "own_deadline": now + deadline})
     return run_id
 
 
@@ -308,6 +312,33 @@ def lease():
         note("lease", seller=seller, buyer=buyer, order=order, blocks=blocks, capacity=take["capacity_sat"])
     else:
         note("lease-not-taken", buyer=buyer, order=order, error=answer.get("error"))
+        # Nobody will take this offer: its seller run ends an hour past the offer's expiry,
+        # which can be later than the lease's own deadline (#98). The audit reads that expiry.
+        mark_untaken(seller, run_id)
+
+
+# The agent's OFFER_ANSWER_GRACE_SECS: an offer's run ends this long past the offer's expiry when
+# the instance never answered it or nobody took it (#83, #98).
+OFFER_ANSWER_GRACE_SECS = 3600
+
+
+def mark_untaken(seller, run_id):
+    """Notes that the take of the offer behind a seller's run failed: while the seller's listing
+    shows the offer untaken, the audit gives the run until an hour past the offer's expiry."""
+    with runs_lock:
+        for r in runs:
+            if r["agent"] == seller and r["run"] == run_id:
+                r["untaken"] = True
+
+
+def mark_unfilled(agent, run_id, deadline):
+    """Notes that a member could not join this run's ring: while the run's listing shows the
+    roster still open, the audit gives it until `deadline`."""
+    with runs_lock:
+        for r in runs:
+            if r["agent"] == agent and r["run"] == run_id:
+                r["unfilled"] = True
+                r["deadline"] = max(r["deadline"], deadline)
 
 
 # bipnipd closes a ring with bonds whose window ended only once this many blocks have passed it
@@ -324,13 +355,20 @@ def ring_deadline(create):
     return create["open_window_secs"] + grace + 3600
 
 
+# How long a ring's slots stay open (the agent's default, given explicitly so the soak knows it),
+# and how often bipnipd expires the rings that did not fill and tells their members (#99).
+RING_SLOTS_SECS = 86_400
+INSTANCE_HOUSEKEEPING_SECS = 60
+
+
 def ring():
     members = rng.sample(AGENTS, rng.choice([2, 3, 4]))
     creator = members[0]
     create = {"capacity_sat": 250_000, "slots": len(members), "feerate_sat_vb": 2,
-              "open_window_secs": 1800, "node_address": ADDRS[creator]}
+              "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
+    created = time.time()
     answer = ask(creator, "ring.create", create)
     run_id = track(creator, answer, "ring", ring_deadline(create))
     if not run_id:
@@ -340,9 +378,20 @@ def ring():
     if not order:
         note("ring-no-order", creator=creator, run=run_id)
         return
+    seats, unfilled = [(creator, run_id)], False
     for member in members[1:]:
         answer = ask(member, "ring.join", {"order_id": order, "feerate_sat_vb": 2, "node_address": ADDRS[member]})
-        track(member, answer, "ring", ring_deadline(create))
+        joined = track(member, answer, "ring", ring_deadline(create))
+        if joined:
+            seats.append((member, joined))
+        else:
+            unfilled = True
+            note("ring-not-joined", member=member, order=order, error=answer.get("error"))
+    if unfilled:
+        # The ring cannot fill: the instance cancels it at its expiry, and only then do the
+        # members' runs end (#99).
+        for agent, seat in seats:
+            mark_unfilled(agent, seat, created + RING_SLOTS_SECS + INSTANCE_HOUSEKEEPING_SECS + 2 * AUDIT)
     stats["rings"] += 1
     note("ring", members=",".join(members), order=order)
 
@@ -409,12 +458,14 @@ def restart_carol():
         # restart rather than make one that goes unchecked.
         note("fault-error", what="carol", error="listpeers failed before the restart; restart skipped")
         return
-    quiet_until["carol"] = time.time() + 900
+    node_quiet_until["carol"] = time.time() + 900
     run([*LNC["carol"], "stop"])
     time.sleep(rng.uniform(10, 60))
     argv = Path(f"{W}/soak/carol.argv").read_text().split("\n")
-    subprocess.Popen([a for a in argv if a], stdout=open(f"{W}/carol/lnd.log", "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+    with open(f"{W}/carol/lnd.log", "a") as out:
+        started = subprocess.Popen([a for a in argv if a], stdout=out, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    Path(NODE_PIDS["carol"]).write_text(f"{started.pid}\n")
     deadline = time.time() + 300
     while True:
         code, out, _ = run([*LNC["carol"], "getinfo"])
@@ -495,6 +546,132 @@ def cln_htlcs():
             for c in json.loads(out).get("channels", []) for h in c.get("htlcs", [])]
 
 
+# --- the nodes ------------------------------------------------------------------------------------
+# The driver starts no node (run-soak.sh does) and holds no process for one: Core Lightning even
+# runs as a daemon that the VM's first process never reaps, so a dead node lingers as a zombie.
+# A node is alive when it answers, and each audit asks every one (#97).
+NODE_DOWN_AUDITS = 2  # audits in a row a node may not answer before it counts as down
+
+
+def node_probes():
+    """The command that asks each node for its info."""
+    probes = {name: [*cmd, "getinfo"] for name, cmd in LNC.items()}
+    probes["chris"] = ["lightning-cli", f"--network={NET}", f"--lightning-dir={os.environ['SOAK_CLN_DIR']}",
+                       "getinfo"]
+    erin = Path(f"{W}/soak/erin.probe")  # one word a line, as run-soak.sh writes it
+    if erin.is_file():
+        probes["erin"] = [a for a in erin.read_text().split("\n") if a]
+    return probes
+
+
+NODE_PROBES = node_probes()
+NODE_LOGS = {"alice": f"{W}/alice/lnd.log", "bob": f"{W}/bob/lnd.log", "carol": f"{W}/carol/lnd.log",
+             "chris": f"{W}/chris/log", "erin": f"{W}/erin/server.log"}
+node_misses = {}  # node -> audits in a row it did not answer
+node_starts = []  # nodes the driver started again, in order
+
+
+def log_tail(path, size=400):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode(errors="replace")
+    except OSError as e:
+        return f"(no log: {e.strerror})"
+
+
+# Each node's pid, as run-soak.sh and the driver record it (Core Lightning writes its own).
+NODE_PIDS = {"alice": f"{W}/soak/alice.pid", "bob": f"{W}/soak/bob.pid", "carol": f"{W}/soak/carol.pid",
+             "chris": f"{W}/chris/lightningd.pid", "erin": f"{W}/soak/erin.pid"}
+
+
+def recorded_pid(node):
+    try:
+        text = Path(NODE_PIDS[node]).read_text().strip()
+    except (KeyError, OSError):
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def running(pid, argv):
+    """True while `pid` is a live process (not a zombie) running exactly `argv`, the node's own
+    command line: a pid the system gave to another process since, another node of the same program
+    included, is not ours to stop."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    state = stat.rsplit(")", 1)[-1].split()[0]
+    return state != "Z" and cmdline.decode(errors="replace").split("\0")[:-1] == list(argv)
+
+
+def stop_node(node, argv):
+    """Ends the node's recorded process if it still runs: a node that stopped answering but did
+    not exit holds its data directory's lock, and a second one started there exits at once. True
+    once nothing of ours holds it."""
+    pid = recorded_pid(node)
+    if pid is None or not running(pid, argv):
+        return True
+    for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 20)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return True
+        for _ in range(wait):
+            time.sleep(0.5)
+            if not running(pid, argv):
+                return True
+    note("fault-error", what="node restart", node=node, error="its old process does not end")
+    return False
+
+
+def start_node(node):
+    """Starts `node` again from the command line run-soak.sh left for it, once its old process is
+    gone; False when there is no command line or the old process does not end."""
+    path = Path(f"{W}/soak/{node}.argv")
+    if not path.is_file():
+        note("fault-error", what="node restart", node=node, error="no command line on file")
+        return False
+    argv = [a for a in path.read_text().split("\n") if a]
+    if not stop_node(node, argv):
+        return False
+    # Into the node's own log, so the tail a later finding shows is this attempt's.
+    with open(NODE_LOGS.get(node, f"{W}/soak/{node}-restart.out"), "a") as out:
+        started = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   start_new_session=True)
+    if node != "chris":  # lightningd goes to the background and records its own pid
+        Path(NODE_PIDS[node]).write_text(f"{started.pid}\n")
+    node_starts.append(node)
+    note("node-restarted", node=node)
+    return True
+
+
+def watch_nodes(now):
+    """A node that does not answer on NODE_DOWN_AUDITS audits in a row is down: a finding, and the
+    driver starts it once again. One still down at the next audit is reported once more and left
+    alone: a node that cannot start (chris on run 5: Core Lightning aborted at the same assertion
+    each time) must not be started in a loop. A node that answers again starts over. Not money in
+    itself: the runs and HTLCs it strands are audited on their own."""
+    for node, probe in NODE_PROBES.items():
+        if now < node_quiet_until.get(node, 0):
+            continue  # a fault in progress (carol's restart)
+        code, _, err = run(probe)
+        if time.time() < node_quiet_until.get(node, 0):
+            continue  # a fault that began while the probe ran
+        if code == 0:
+            node_misses.pop(node, None)
+            continue
+        misses = node_misses[node] = node_misses.get(node, 0) + 1
+        if misses == NODE_DOWN_AUDITS:
+            finding("node-down", False, node=node, error=err.strip()[-200:], log_tail=log_tail(NODE_LOGS.get(node, "")))
+            start_node(node)
+        elif misses == NODE_DOWN_AUDITS + 1:
+            finding("node-down", False, node=node, after_restart=True, error=err.strip()[-200:],
+                    log_tail=log_tail(NODE_LOGS.get(node, "")))
+
+
 def audit_safely(procs, final=False):
     """One audit. A bug in the driver's own audit is a finding, not the end of the soak: on alpha one
     took the miner, workload, fault and fiat threads down with it, 8 hours into 7 days (#68)."""
@@ -511,6 +688,7 @@ def audit(procs, final=False):
         if not proc.alive() and now > quiet_until.get(name, 0):
             finding("process-died", False, process=name, log_tail=proc.log.read_text(errors="replace")[-400:])
             proc.start()
+    watch_nodes(now)
     # Runs: finished, or within their deadline.
     lists = {}
     for agent in AGENTS:
@@ -522,6 +700,27 @@ def audit(procs, final=False):
             if r.get("done"):
                 continue
             seen = lists.get((r["agent"], r["run"]))
+            finished = bool(seen and seen.get("finished"))
+            state = (seen or {}).get("state")
+            # A take or a join is saved and sent before its answer, which a restart can lose: a
+            # run marked untaken or unfilled may be taken or filled after all. It gets its extra
+            # time only while its listing shows it waiting, and its own deadline back after that.
+            if r.get("untaken") and seen and not finished:
+                if state in ("offering", "open"):
+                    # Its run ends an hour past the offer's expiry (#98), read from the seller's
+                    # listing: the seller may be restarting when one asks.
+                    expires = (seen.get("offered") or {}).get("expires_at")
+                    if isinstance(expires, int):
+                        r["deadline"] = max(r["deadline"], expires + OFFER_ANSWER_GRACE_SECS + 2 * AUDIT)
+                        r["expiry_known"] = True
+                else:
+                    r["untaken"] = False
+                    r["deadline"] = r["own_deadline"]
+            if r.get("unfilled") and seen and not finished and state not in ("offering", "joining", "seated"):
+                r["unfilled"] = False
+                r["deadline"] = r["own_deadline"]
+            if r.get("untaken") and not r.get("expiry_known") and not finished and not final:
+                continue  # not judged before its expiry is known, except at the end
             if seen and seen.get("finished"):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"
@@ -529,10 +728,15 @@ def audit(procs, final=False):
             elif now > r["deadline"]:
                 r["done"] = True
                 state = (seen or {}).get("state")
-                # A lease still offering holds nothing: no invoice is made before the instance
-                # answers. Stuck, but not money. The agent may end it from an hour past the
-                # offer's expiry, on a step whose relay fetch works (#83).
-                money = not (r["kind"] == "lease" and state == "offering")
+                # A lease still offering, or a seller's offer listed and not taken, holds nothing:
+                # no invoice is made before a take. Stuck, but not money. The agent ends either
+                # from an hour past the offer's expiry, on a step whose relay fetch works (#83,
+                # #98). A ring's `open` holds channels: still money. A ring run before its roster
+                # is fixed holds nothing either: a bond is asked for only after the commit, and
+                # the instance cancels a ring that did not fill at its expiry (#99).
+                untaken = state == "offering" or (state == "open" and r["run"].startswith("seller-"))
+                unfilled = state in ("offering", "joining", "seated")
+                money = not ((r["kind"] == "lease" and untaken) or (r["kind"] == "ring" and unfilled))
                 # run_kind, not kind: kind is finding()'s own first argument (#68).
                 finding("run-stuck", money, agent=r["agent"], run=r["run"], run_kind=r["kind"],
                         state=state, waiting_on=(seen or {}).get("waiting_on"))

@@ -96,9 +96,13 @@ const SEND_AGAIN_FIRST_SECS: u64 = 600;
 /// The longest wait between repeats: a day, for a lease that stays active for weeks.
 const SEND_AGAIN_MAX_SECS: u64 = 86_400;
 
-/// How long past its expiry an unanswered offer still waits for the instance's answer before its
-/// run ends: an answer sent in time can reach us late, after a relay outage or failed fetches.
+/// How long past its expiry an offer still waits for the instance's answer, or for a take, before
+/// its run ends: either can be sent in time and reach us late, after a relay outage or failed
+/// fetches. Never less than the age past which a take is stale to us.
 pub const OFFER_ANSWER_GRACE_SECS: u64 = 3_600;
+// An open offer given up at the end of the grace loses no take: one sent before the expiry is
+// stale to us by then (#98).
+const _: () = assert!(OFFER_ANSWER_GRACE_SECS >= lease_wire::MAX_CONTRACT_AGE_SECS);
 
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
@@ -297,7 +301,8 @@ pub enum SellerState {
     /// ([`SellerRun::send_again_due`]). From an hour past the offer's expiry the run may end
     /// `Canceled`, on the first step whose relay fetch works ([`SellerRun::expire_unanswered`]).
     Offering,
-    /// The offer is open.
+    /// The offer is open: the instance listed it, and no buyer took it yet. From an hour past
+    /// the offer's expiry the run ends `Canceled`, as in `Offering` (#98).
     Open,
     /// A buyer took it and has our hold invoice.
     Invoiced,
@@ -775,17 +780,22 @@ impl SellerRun {
         self.ended() && !self.outcome_owed()
     }
 
-    /// Ends the run when the instance never answered its offer and the offer expired at least
-    /// [`OFFER_ANSWER_GRACE_SECS`] ago (#83): an offer that reached a relay while the instance
-    /// was down is never read. Nothing is locked while offering, so nothing is lost. The caller
-    /// asks only in a round whose relay fetch succeeded, after that round's messages: an answer
-    /// the instance sent in time is applied first. True when it ended the run.
+    /// Ends the run when its offer expired at least [`OFFER_ANSWER_GRACE_SECS`] ago and the
+    /// instance never answered it (#83), or listed it and nobody took it (#98). An offer that
+    /// reached a relay while the instance was down is never read; one nobody took is marked
+    /// expired by the instance, which tells the seller nothing and takes no take after the
+    /// expiry. No invoice exists before a take, so nothing is locked and nothing is lost. The
+    /// caller asks only in a round whose relay fetch succeeded, after that round's messages: an
+    /// answer or a take sent in time is applied first, and a take is stale to us
+    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. True when it
+    /// ended the run.
     pub fn expire_unanswered(&mut self, now: u64) -> bool {
         let given_up_at = self
             .offer
             .expires_at
             .saturating_add(OFFER_ANSWER_GRACE_SECS);
-        if self.state != SellerState::Offering || now < given_up_at {
+        let untaken = matches!(self.state, SellerState::Offering | SellerState::Open);
+        if !untaken || now < given_up_at {
             return false;
         }
         self.state = SellerState::Canceled;

@@ -668,10 +668,13 @@ impl Engine {
                 }
             }
             Err(e) => {
-                // Nothing new this round; the runs still look at the node.
+                // Nothing read this round, and each run knows it: what waits for a fetch that
+                // worked (an offer's expiry) waits on (#98). The runs still look at the node.
                 (self.log)(format!("problem: relays: {e}"));
                 for entry in &mut self.entries {
-                    entry.link.deliver(Vec::new());
+                    entry
+                        .link
+                        .deliver_failed("the relays could not be read this round".into());
                 }
             }
         }

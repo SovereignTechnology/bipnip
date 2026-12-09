@@ -1465,7 +1465,8 @@ async fn a_lease_paid_all_upfront_is_watched_to_its_end() {
 /// An offer the instance never answered ends the run an hour after the offer expires (#83). One
 /// that reached a relay while the instance was down is never read, and the run waited in
 /// `Offering` for good. Nothing is locked while offering, so nothing is lost by it. The hour
-/// leaves room for an answer sent in time that reaches us late; `tick` never ends it.
+/// leaves room for an answer sent in time that reaches us late; `tick` never ends it. An offer
+/// the instance listed and nobody took ends the same way (#98).
 #[tokio::test]
 async fn a_seller_whose_offer_is_never_answered_ends_an_hour_after_the_offer_expires() {
     let stage = Stage::new();
@@ -1486,10 +1487,25 @@ async fn a_seller_whose_offer_is_never_answered_ends_an_hour_after_the_offer_exp
     assert!(run.finished());
     assert!(run.pending().expect("pending").is_empty());
 
-    // An answered offer is the instance's to end, not ours.
+    // An answered offer nobody took ends the same way: the instance marks it expired and tells
+    // the seller nothing, and refuses a take after the expiry (#98). No invoice exists before a
+    // take, so nothing is locked either.
     let mut open = stage.offered().await;
-    assert!(!open.expire_unanswered(given_up_at));
+    assert!(!open.expire_unanswered(given_up_at - 1));
     assert_eq!(open.state(), SellerState::Open);
+    assert!(open.expire_unanswered(given_up_at));
+    assert_eq!(open.state(), SellerState::Canceled);
+    assert!(open.finished());
+    assert!(open.pending().expect("pending").is_empty());
+
+    // Giving an open offer up loses no take: the instance takes none after the expiry, and one it
+    // took before is stale to us by the time the grace is over (asserted where the grace is set).
+
+    // A taken offer is past the point where the run may give it up.
+    let (mut taken, _buyer, _invoice) = stage.taken().await;
+    assert_eq!(taken.state(), SellerState::Invoiced);
+    assert!(!taken.expire_unanswered(given_up_at));
+    assert_eq!(taken.state(), SellerState::Invoiced);
 }
 
 /// A seller checks its offer's rules on its own node's graph when a take arrives: the instance

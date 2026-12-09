@@ -54,8 +54,9 @@ pub struct Received {
 enum Source {
     /// The link asks the relays itself and owns its connection.
     Own,
-    /// The daemon asks for all runs at once; these are the events it last found for this link.
-    Shared(Vec<Event>),
+    /// The daemon asks for all runs at once; these are the events it last found for this link,
+    /// or why it could not ask this round.
+    Shared(Result<Vec<Event>, String>),
 }
 
 /// One run's connection to its instance's relays, under one trade key.
@@ -114,7 +115,7 @@ impl Link {
     ) -> Self {
         Link {
             client,
-            source: Source::Shared(Vec::new()),
+            source: Source::Shared(Ok(Vec::new())),
             identity,
             trade,
             instance,
@@ -145,7 +146,17 @@ impl Link {
     /// connection of its own.
     pub fn deliver(&mut self, events: Vec<Event>) {
         if let Source::Shared(inbox) = &mut self.source {
-            *inbox = events;
+            *inbox = Ok(events);
+        }
+    }
+
+    /// Tells a shared link the daemon could not ask the relays this round: its next poll fails
+    /// with `error`, as a link with its own connection does, so nothing that waits for a fetch
+    /// that worked happens on this round (an offer's expiry, #98). Nothing happens on a link with
+    /// a connection of its own.
+    pub fn deliver_failed(&mut self, error: String) {
+        if let Source::Shared(inbox) = &mut self.source {
+            *inbox = Err(error);
         }
     }
 
@@ -196,7 +207,8 @@ impl Link {
     /// The events the relays hold for our trade key that are not marked done, oldest first.
     async fn fresh(&self) -> Result<Vec<Event>, String> {
         let mut fresh: Vec<Event> = match &self.source {
-            Source::Shared(inbox) => inbox
+            Source::Shared(Err(e)) => return Err(e.clone()),
+            Source::Shared(Ok(inbox)) => inbox
                 .iter()
                 .filter(|event| !self.done.contains(&event.id))
                 .cloned()
@@ -435,7 +447,8 @@ pub async fn step_seller(
                 }
             }
             // Only after a fetch that worked, and after what it brought: an unanswered offer
-            // must not end on a round that could not read its answer (#83).
+            // must not end on a round that could not read its answer (#83), nor an untaken one
+            // on a round that could not read a take (#98).
             if run.expire_unanswered(now) {
                 store.save_seller(run)?;
             }
