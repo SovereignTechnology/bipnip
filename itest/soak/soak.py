@@ -189,7 +189,8 @@ def reorg(depth):
     mempool. Nothing sends it again, and its channel waited for it forever (#82). A real reorganisation
     switches chains before it cleans the mempool, at full height. So the transactions of the replaced
     blocks and of the mempool are sent again here once the chain is back at its old height, and the
-    last block takes them. The new blocks never repeat the old ones (`mine_apart`)."""
+    last block takes them. The new blocks never repeat the old ones, and they are empty: none of
+    those transactions comes back at the height it had (`mine_apart`, #100)."""
     with chain_lock:
         height = int(bcli("getblockcount"))
         first = bcli("getblockhash", str(height - depth + 1))
@@ -210,10 +211,17 @@ def reorg(depth):
 
 
 def mine_apart(n):
-    """Mines `n` blocks whose coinbase pays a one-off script (an OP_RETURN), so that none can be
-    the very block just taken out: mined to the same address in the same second with the same
-    transactions, it would be, and bitcoind refuses it ("block not accepted")."""
-    bcli("generatetodescriptor", str(n), f"raw(6a08{os.urandom(8).hex()})")
+    """Mines `n` empty blocks whose coinbase pays a one-off script (an OP_RETURN), so that none can
+    be the very block just taken out: mined to the same address in the same second with the same
+    transactions, it would be, and bitcoind refuses it ("block not accepted").
+
+    Empty, because after invalidateblock the mempool holds the replaced blocks' transactions, and
+    a block mined from it puts them back at the same heights in other positions. Core Lightning
+    v26.06.10 aborts for good when a funding transaction lands on the short channel id another of
+    its channels still holds (#100; itest/ln/cln-reorg-crash.sh). Mined in the block after these,
+    every new id is above the old tip, and the ids still change."""
+    for _ in range(n):
+        bcli("generateblock", f"raw(6a08{os.urandom(8).hex()})", "[]")
     stats["blocks"] += n
 
 

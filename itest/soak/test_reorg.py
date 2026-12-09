@@ -53,7 +53,16 @@ def main():
         assert any(i["sequence"] < 0xFFFFFFFF for i in tx["vin"]), "the locktime would not count"
         return b("sendrawtransaction", signed)
 
+    def final_anywhere():
+        """A wallet payment with locktime 0: final at any height, so bitcoind takes it back into its
+        mempool when the reorg lowers the tip, where a block mined from the mempool would find it."""
+        raw = b("createrawtransaction", "[]", json.dumps({b("getnewaddress"): 1}))
+        signed = json.loads(b("signrawtransactionwithwallet", json.loads(b("fundrawtransaction", raw))["hex"]))["hex"]
+        assert json.loads(b("decoderawtransaction", signed))["locktime"] == 0
+        return b("sendrawtransaction", signed)
+
     in_block = locked_at_tip()
+    plain = final_anywhere()
     driver.mine(1)
     in_mempool = locked_at_tip()
     height = int(b("getblockcount"))
@@ -72,6 +81,15 @@ def main():
             lost.append(where)
     assert not lost, "lost by the reorg: " + ", ".join(lost)
     print("ok: the soak's reorg keeps what a real one keeps")
+
+    # The replacement blocks are empty, and what the replaced ones held comes back a block above
+    # the old tip: put back at its old height in another position, a funding transaction can take
+    # the short channel id another channel still holds, and Core Lightning aborts for good (#100).
+    for h in (height - 1, height):
+        mined = json.loads(b("getblock", b("getblockhash", str(h)), "1"))["tx"][1:]
+        assert not mined, f"replacement block {h} holds {len(mined)} transaction(s)"
+    assert json.loads(b("gettransaction", plain))["blockheight"] == height + 1, "not above the old tip"
+    print("ok: the soak's replacement blocks are empty, and the replaced transactions come back above them")
 
     # A reorg straight after the miner's block: its replacement, mined in the same second with the
     # same transactions, must still be a different block.

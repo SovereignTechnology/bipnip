@@ -22,6 +22,18 @@ tests, and record it below.
 | LDK | LDK Server (`lightningdevkit/ldk-server`) at `d7e7a2e708664af922c53c786ad6a5df622f5dd8` (2026-11-12), the revision `ldk-server-client` is taken from | paying, opens, `signmessage`; no hold invoices yet (ADR 0006) |
 | Eclair | 0.14.x | later; `signmessage` returns hex |
 
+### Known bugs in the pinned versions
+
+- **Core Lightning v26.06.10 aborts for good after some reorgs (#100).** A node with two or more
+  channels whose funding transactions are reorged out after reaching `CHANNELD_NORMAL` keeps their
+  old short channel ids. If the new chain puts one of them where another still holds its id (same
+  height, another position), `lightningd` aborts in `channel_scid_map_add` (`FATAL SIGNAL 6`), and
+  again on every start. Reproduced by `itest/ln/cln-reorg-crash.sh`. It exits 0 while every
+  scenario still does what v26.06.10 was seen to do. On any other exit, read its `RESULT` lines
+  and its summary: a changed outcome can be a fix or a step that failed. The only way back found
+  is a database edit (clear `channels.scid` from the fork height up, with the node stopped and
+  backed up). Not reported upstream yet. The soak's reorgs no longer trigger it.
+
 ## Toolchain
 
 Rust 1.94.0 (`rust-toolchain.toml`), upstream Mostro's pin, in all three repos.
@@ -30,3 +42,4 @@ Rust 1.94.0 (`rust-toolchain.toml`), upstream Mostro's pin, in all three repos.
 
 - 2026-11-10: initial pins (M0).
 - 2026-11-17: Core Lightning and LDK Server pinned for the two new backends (Phase 3 spikes).
+- 2026-12-09: Core Lightning v26.06.10's reorg abort noted under the pins (#100).
