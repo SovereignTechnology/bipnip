@@ -678,6 +678,10 @@ impl LightningBackend for Guard<'_> {
             .await
     }
 
+    fn close_lag_blocks(&self) -> u32 {
+        self.inner.close_lag_blocks()
+    }
+
     async fn graph_node(&self, node_pubkey: &str) -> Result<Option<(u32, u64)>, BackendError> {
         self.inner.graph_node(node_pubkey).await
     }

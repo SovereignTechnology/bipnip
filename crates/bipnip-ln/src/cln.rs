@@ -529,6 +529,7 @@ impl LightningBackend for ClnBackend {
             return Ok(Some(ClosedChannel {
                 closer: closer_of(&channel["closer"]),
                 close_height: None,
+                settling: false,
             }));
         }
         // Once its outputs are settled it moves to the closed list, which gives no height.
@@ -541,7 +542,13 @@ impl LightningBackend for ClnBackend {
             .map(|channel| ClosedChannel {
                 closer: closer_of(&channel["closer"]),
                 close_height: None,
+                settling: false,
             }))
+    }
+
+    /// A channel leaves the live states the moment Core Lightning sees its close.
+    fn close_lag_blocks(&self) -> u32 {
+        0
     }
 
     async fn graph_node(&self, node_pubkey: &str) -> Result<Option<(u32, u64)>, BackendError> {

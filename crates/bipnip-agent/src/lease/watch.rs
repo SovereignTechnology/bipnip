@@ -65,11 +65,12 @@ pub struct Gone {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Watch {
-    /// Height of the block that confirmed the funding transaction, once our node counted a
-    /// confirmation.
+    /// Height of the block that holds the funding transaction, as our node's last count put it:
+    /// moved when a reorganisation moves the transaction ([`Watch::saw_open`]).
     #[serde(default)]
     pub funding_height: Option<u32>,
-    /// Most confirmations our node showed for the channel.
+    /// Most confirmations, since the funding transaction was last put in a block, at which our
+    /// node vouched for the channel being open (its count less its lag).
     #[serde(default)]
     pub seen_confirmations: u32,
     /// Looks in a row that found the channel neither open nor known to be closing.
@@ -96,24 +97,50 @@ impl Watch {
     }
 
     /// Notes a look that found the channel open with `confirmations` while our node's best block
-    /// is `tip`.
-    pub fn saw_open(&mut self, confirmations: u32, tip: u32) {
+    /// is `tip`, on a node that may list a channel as open for `lag` blocks after its close
+    /// confirmed ([`LightningBackend::close_lag_blocks`]).
+    ///
+    /// The count follows the funding transaction: a look that puts it in another block than the
+    /// last one did (a reorganisation moved it), or out of the chain, starts the count again
+    /// from where it is now (#104). And it counts only the blocks the look vouches for: on a node
+    /// with a lag, a channel listed at the tip was open only `lag` blocks below it.
+    pub fn saw_open(&mut self, confirmations: u32, tip: u32, lag: u32) {
         self.missing_looks = 0;
-        self.seen_confirmations = self.seen_confirmations.max(confirmations);
-        if confirmations > 0 && self.funding_height.is_none() {
-            self.funding_height = Some(tip.saturating_add(1).saturating_sub(confirmations));
+        if confirmations == 0 {
+            self.funding_height = None;
+            self.seen_confirmations = 0;
+            return;
         }
+        let height = tip.saturating_add(1).saturating_sub(confirmations);
+        if self.funding_height != Some(height) {
+            self.funding_height = Some(height);
+            self.seen_confirmations = 0;
+        }
+        self.seen_confirmations = self
+            .seen_confirmations
+            .max(confirmations.saturating_sub(lag));
     }
 
     /// Notes a look that did not find the channel open. `closed` is what our node says of a close:
     /// `Some` when it knows the channel is closing or closed, `None` when it does not know or
     /// cannot say. Our node's best block is `tip`. Settles [`Watch::gone`] at once when the node
-    /// knows of the close, else after [`MISSING_LOOKS`] such looks in a row.
+    /// knows of the close, else after [`MISSING_LOOKS`] such looks in a row. A close still
+    /// settling on a node that gives its height once it is final waits for that height whenever
+    /// the answer turns on it.
     pub fn saw_missing(&mut self, closed: Option<ClosedChannel>, tip: u32, duration_blocks: u32) {
         if self.gone.is_some() {
             return;
         }
         let (closed_by, close_height) = match closed {
+            Some(closed)
+                if closed.settling
+                    && closed.close_height.is_none()
+                    && self.last_block(duration_blocks).is_some()
+                    && self.ending(None, tip, duration_blocks) == Ending::Unknown =>
+            {
+                self.missing_looks = 0;
+                return;
+            }
             Some(closed) => (closed.closer.into(), closed.close_height),
             None => {
                 self.missing_looks = self.missing_looks.saturating_add(1);
@@ -163,13 +190,20 @@ impl Watch {
         if self.gone.is_some() {
             return Ok(());
         }
+        // The count is taken against the tip read on either side of the listing: a block found
+        // in between would put the funding transaction a block off where it is, and the look
+        // waits for the next one instead.
+        let before = backend.node_info().await?.block_height;
         let channels = backend.channels_with(peer).await?;
         let tip = backend.node_info().await?.block_height;
+        if tip != before {
+            return Ok(());
+        }
         if let Some(channel) = channels
             .iter()
             .find(|channel| channel.funding_outpoint == outpoint)
         {
-            self.saw_open(channel.confirmations, tip);
+            self.saw_open(channel.confirmations, tip, backend.close_lag_blocks());
             return Ok(());
         }
         let closed = match backend.closed_channel(peer, outpoint).await {
@@ -192,30 +226,40 @@ mod tests {
         Some(ClosedChannel {
             closer,
             close_height,
+            settling: false,
+        })
+    }
+
+    /// What LND says of a close it has noticed but not yet made final: no closer, no height.
+    fn settling() -> Option<ClosedChannel> {
+        Some(ClosedChannel {
+            closer: Closer::Unknown,
+            close_height: None,
+            settling: true,
         })
     }
 
     /// A watch that saw the channel open with `confirmations` at `tip`.
     fn seen(confirmations: u32, tip: u32) -> Watch {
         let mut watch = Watch::default();
-        watch.saw_open(confirmations, tip);
+        watch.saw_open(confirmations, tip, 0);
         watch
     }
 
     #[test]
     fn the_funding_height_and_the_last_block_come_from_the_first_confirmed_look() {
         let mut watch = Watch::default();
-        watch.saw_open(0, 200);
+        watch.saw_open(0, 200, 0);
         assert_eq!(watch.funding_height, None);
-        watch.saw_open(3, 202);
+        watch.saw_open(3, 202, 0);
         assert_eq!(watch.funding_height, Some(200));
         // A later look that puts the funding tx in the same block does not move it.
-        watch.saw_open(10, 209);
+        watch.saw_open(10, 209, 0);
         assert_eq!(watch.funding_height, Some(200));
         assert_eq!(watch.last_block(DURATION), Some(299));
         assert_eq!(watch.seen_confirmations, 10);
         assert!(!watch.ran(DURATION));
-        watch.saw_open(DURATION, 299);
+        watch.saw_open(DURATION, 299, 0);
         assert!(watch.ran(DURATION));
     }
 
@@ -226,12 +270,12 @@ mod tests {
         const SIX: u32 = 6;
         let mut watch = Watch::default();
         for (confirmations, tip) in [(1, 729), (2, 730), (3, 731)] {
-            watch.saw_open(confirmations, tip);
+            watch.saw_open(confirmations, tip, 0);
         }
         // Out of the chain for a moment, then in it again three blocks up.
-        watch.saw_open(0, 731);
+        watch.saw_open(0, 731, 0);
         for (confirmations, tip) in [(1, 732), (2, 733)] {
-            watch.saw_open(confirmations, tip);
+            watch.saw_open(confirmations, tip, 0);
         }
         assert_eq!(watch.funding_height, Some(732));
         assert_eq!(watch.seen_confirmations, 2);
@@ -244,10 +288,62 @@ mod tests {
 
         // A node that never shows the funding tx unconfirmed: the moved count alone moves it.
         let mut watch = seen(3, 731);
-        watch.saw_open(1, 732);
+        watch.saw_open(1, 732, 0);
         assert_eq!(watch.funding_height, Some(732));
         assert_eq!(watch.seen_confirmations, 1);
         assert_eq!(watch.last_block(SIX), Some(737));
+    }
+
+    #[test]
+    fn a_node_that_lists_a_closed_channel_for_a_while_vouches_only_that_far_below_its_tip() {
+        // LND lists a channel its peer closed until the close has three confirmations (#104).
+        const SIX: u32 = 6;
+        const LAG: u32 = 2;
+        // Funded at 732, so the last block is 737; the peer's close confirms in 737 itself.
+        let mut watch = Watch::default();
+        for tip in 732..=738 {
+            watch.saw_open(tip - 731, tip, LAG);
+        }
+        // Listed at 738 with 7 confirmations: open for certain only up to 736.
+        assert_eq!(watch.seen_confirmations, 5);
+        assert!(!watch.ran(SIX));
+        // At 739 the node knows of the close but not yet its height: the answer turns on it.
+        watch.saw_missing(settling(), 739, SIX);
+        assert_eq!(watch.gone, None);
+        // At 740 it says: closed in the last block, so the lease did not run.
+        watch.saw_missing(closed(Closer::Remote, Some(737)), 740, SIX);
+        assert_eq!(watch.gone.map(|gone| gone.ending), Some(Ending::Early));
+        assert!(!watch.ran(SIX));
+
+        // Still listed two blocks past the last one: it was open at the last block.
+        let mut watch = Watch::default();
+        for tip in 732..=739 {
+            watch.saw_open(tip - 731, tip, LAG);
+        }
+        assert!(watch.ran(SIX));
+    }
+
+    #[test]
+    fn a_close_still_settling_settles_at_once_when_its_height_cannot_change_the_answer() {
+        const SIX: u32 = 6;
+        // Gone before the last block (737) was reached: early, whenever it closed.
+        let mut watch = Watch::default();
+        for tip in 732..=734 {
+            watch.saw_open(tip - 731, tip, 2);
+        }
+        watch.saw_missing(settling(), 735, SIX);
+        assert_eq!(
+            watch.gone,
+            Some(Gone {
+                ending: Ending::Early,
+                closed_by: ClosedBy::Unknown,
+                close_height: None,
+            })
+        );
+        // Never confirmed while watched: nothing can be told, and no height would tell it.
+        let mut watch = Watch::default();
+        watch.saw_missing(settling(), 740, SIX);
+        assert_eq!(watch.gone.map(|gone| gone.ending), Some(Ending::Unknown));
     }
 
     #[test]
@@ -302,7 +398,7 @@ mod tests {
         watch.saw_missing(None, 220, DURATION);
         assert_eq!(watch.gone, None);
         // Open again on the next look (a node that briefly did not list it): the count restarts.
-        watch.saw_open(12, 211);
+        watch.saw_open(12, 211, 0);
         watch.saw_missing(None, 220, DURATION);
         assert_eq!(watch.gone, None);
         watch.saw_missing(None, 221, DURATION);

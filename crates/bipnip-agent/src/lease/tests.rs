@@ -194,6 +194,9 @@ impl LightningBackend for NoHold {
     ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
         self.0.closed_channel(remote, outpoint).await
     }
+    fn close_lag_blocks(&self) -> u32 {
+        self.0.close_lag_blocks()
+    }
     async fn connect(&self, pubkey: &str, addr: &str) -> Result<(), BackendError> {
         self.0.connect(pubkey, addr).await
     }
@@ -350,6 +353,10 @@ impl LightningBackend for Node {
             return Err(BackendError::Rejected("closed channels unavailable".into()));
         }
         Ok(w.closed.get(outpoint).copied())
+    }
+    /// The simulated nodes drop a channel from their lists the moment it is closed.
+    fn close_lag_blocks(&self) -> u32 {
+        0
     }
     async fn add_invoice(
         &self,

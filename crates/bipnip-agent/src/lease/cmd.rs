@@ -696,6 +696,9 @@ mod tests {
             ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
                 self.0.closed_channel(r, o).await
             }
+            fn close_lag_blocks(&self) -> u32 {
+                self.0.close_lag_blocks()
+            }
             async fn connect(&self, p: &str, a: &str) -> Result<(), BackendError> {
                 self.0.connect(p, a).await
             }

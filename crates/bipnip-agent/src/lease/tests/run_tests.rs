@@ -325,6 +325,7 @@ impl Stage {
             bipnip_ln::ClosedChannel {
                 closer,
                 close_height,
+                settling: false,
             },
         );
     }
