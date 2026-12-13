@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(watch.funding_height, None);
         watch.saw_open(3, 202);
         assert_eq!(watch.funding_height, Some(200));
-        // A later look does not move it.
+        // A later look that puts the funding tx in the same block does not move it.
         watch.saw_open(10, 209);
         assert_eq!(watch.funding_height, Some(200));
         assert_eq!(watch.last_block(DURATION), Some(299));
@@ -217,6 +217,37 @@ mod tests {
         assert!(!watch.ran(DURATION));
         watch.saw_open(DURATION, 299);
         assert!(watch.ran(DURATION));
+    }
+
+    #[test]
+    fn a_funding_tx_a_reorg_moved_moves_the_last_block_with_it() {
+        // Soak run 6 (#104): a 6-block lease confirmed at 729 and seen to 3 confirmations; blocks
+        // 729-731 were replaced, and the funding tx confirmed again at 732.
+        const SIX: u32 = 6;
+        let mut watch = Watch::default();
+        for (confirmations, tip) in [(1, 729), (2, 730), (3, 731)] {
+            watch.saw_open(confirmations, tip);
+        }
+        // Out of the chain for a moment, then in it again three blocks up.
+        watch.saw_open(0, 731);
+        for (confirmations, tip) in [(1, 732), (2, 733)] {
+            watch.saw_open(confirmations, tip);
+        }
+        assert_eq!(watch.funding_height, Some(732));
+        assert_eq!(watch.seen_confirmations, 2);
+        assert_eq!(watch.last_block(SIX), Some(737));
+        assert!(!watch.ran(SIX));
+        // Closed at 735, two blocks before the lease's last block: early, not run.
+        watch.saw_missing(closed(Closer::Remote, Some(735)), 736, SIX);
+        assert_eq!(watch.gone.map(|gone| gone.ending), Some(Ending::Early));
+        assert!(!watch.ran(SIX));
+
+        // A node that never shows the funding tx unconfirmed: the moved count alone moves it.
+        let mut watch = seen(3, 731);
+        watch.saw_open(1, 732);
+        assert_eq!(watch.funding_height, Some(732));
+        assert_eq!(watch.seen_confirmations, 1);
+        assert_eq!(watch.last_block(SIX), Some(737));
     }
 
     #[test]
