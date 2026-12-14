@@ -13,7 +13,11 @@
 //! height. Every block a search reads must be in one chain, the one whose last block in the search's
 //! range has the hash read before the search began, and read again before a look keeps or gives an
 //! answer, found or not. A reorganisation during the search changes that hash; the look then fails
-//! and keeps nothing, and the search starts again.
+//! and keeps nothing, and the search starts again. A block found is also read again after that, so a
+//! height is given only for a block the best chain holds at the end of the look, even if the chain
+//! left for another branch and came back during it. Two such reorganisations within one look can
+//! still hide a block read on the other branch from a search that finds nothing; that answer, no
+//! height, is the safe one.
 //!
 //! `fedimint-tonic-lnd` does not carry `chainrpc`, so [`ChainKit`] is our own small client for its two
 //! calls. It holds to the same TLS rule as that crate (the server's certificate chain must be the one
@@ -153,16 +157,16 @@ impl Funding {
                 break;
             }
         }
-        // Every height read is at most `to`: an unchanged anchor means every block read, the one
-        // found included, is still in the chain.
+        // Every height read is at most `to`: an unchanged anchor means the blocks read are still in
+        // the chain, unless it left for another branch and came back during the look.
         if chain.block_hash(to).await? != anchor {
-            return Err(BackendError::Unavailable(
-                "the chain changed while LND's blocks were searched for a funding transaction; \
-                 the search starts again at the next look"
-                    .into(),
-            ));
+            return Err(chain_changed());
         }
         if let Some((height, hash)) = found {
+            // The block found must itself be in the best chain now, whatever happened in between.
+            if chain.block_hash(height).await? != hash {
+                return Err(chain_changed());
+            }
             self.put(point, Seen::At { height, hash });
             return Ok(Some(height));
         }
@@ -178,6 +182,15 @@ impl Funding {
         self.put(point, seen);
         Ok(None)
     }
+}
+
+/// A look that saw the chain change under it: it keeps nothing, and the next look searches again.
+fn chain_changed() -> BackendError {
+    BackendError::Unavailable(
+        "the chain changed while LND's blocks were searched for a funding transaction; \
+         the search starts again at the next look"
+            .into(),
+    )
 }
 
 /// The heights from `lowest` to `highest`, `start` first, then outwards from it: one above, one
@@ -436,18 +449,24 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Blocks by height: a version (a replaced block has a new one) and the txids in it.
+    type Blocks = Vec<(u8, Vec<String>)>;
+
     /// A chain of blocks, each a list of txids; a block's hash is its height and a version byte, so a
     /// replaced block has a new hash.
     #[derive(Default)]
     struct FakeChain {
-        blocks: Mutex<Vec<(u8, Vec<String>)>>,
+        blocks: Mutex<Blocks>,
         reads: AtomicUsize,
         /// A reorganisation right after the given block read: (read, from, count, txid for `from`).
         then: Mutex<Option<(usize, u32, u32, String)>>,
+        /// Calls of either kind so far, and whole chains to switch to as a call starts: (call, blocks).
+        calls: AtomicUsize,
+        switch: Mutex<Vec<(usize, Blocks)>>,
     }
 
     /// Replaces the blocks from `from` with `n` empty ones of a new version (a reorganisation).
-    fn replace(blocks: &mut Vec<(u8, Vec<String>)>, from: u32, n: u32) {
+    fn replace(blocks: &mut Blocks, from: u32, n: u32) {
         let version = blocks.iter().map(|b| b.0).max().unwrap_or(0) + 1;
         blocks.truncate(from as usize);
         blocks.extend((0..n).map(|_| (version, Vec::new())));
@@ -478,11 +497,20 @@ mod tests {
         fn reads(&self) -> usize {
             self.reads.load(Ordering::SeqCst)
         }
+        /// Counts a call, first switching to the chain scheduled for it, if any.
+        fn call(&self) {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut switch = self.switch.lock().unwrap();
+            if let Some(i) = switch.iter().position(|(at, _)| *at == call) {
+                *self.blocks.lock().unwrap() = switch.remove(i).1;
+            }
+        }
     }
 
     #[async_trait]
     impl Chain for FakeChain {
         async fn block_hash(&self, height: u32) -> Result<Vec<u8>, BackendError> {
+            self.call();
             let blocks = self.blocks.lock().unwrap();
             let (version, _) = blocks
                 .get(height as usize)
@@ -492,6 +520,7 @@ mod tests {
             Ok(hash)
         }
         async fn txids(&self, hash: &[u8]) -> Result<Vec<String>, BackendError> {
+            self.call();
             let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
             let height = u32::from_be_bytes(hash[..4].try_into().unwrap());
             let mut blocks = self.blocks.lock().unwrap();
@@ -642,6 +671,30 @@ mod tests {
             settle(&funding, &chain, 100, 110).await,
             None,
             "out of the chain: no height"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_read_on_a_branch_the_chain_left_again_gives_no_height() {
+        // No block of the chain holds the funding tx. During one look the chain switches to a branch
+        // whose block 100 holds it, long enough for the search to read that block, and back again
+        // before the look checks its anchor: the anchor is unchanged, the block found is not.
+        let chain = FakeChain::with(110);
+        let main = chain.blocks.lock().unwrap().clone();
+        let mut branch = main.clone();
+        replace(&mut branch, 100, 11);
+        branch[100].1.push(TX.into());
+        // Call 1 reads the anchor, 2 and 3 read block 100, 4 reads the anchor again.
+        *chain.switch.lock().unwrap() = vec![(2, branch), (4, main)];
+        let funding = Funding::default();
+        assert!(
+            funding.height(&chain, POINT, TX, 100, 110).await.is_err(),
+            "the block found left the chain during the look: no answer"
+        );
+        assert_eq!(
+            settle(&funding, &chain, 100, 110).await,
+            None,
+            "no block of the chain holds it"
         );
     }
 
