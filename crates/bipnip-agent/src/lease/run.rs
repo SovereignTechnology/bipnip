@@ -2240,6 +2240,10 @@ impl BuyerRun {
         let ran = self.watch.ran(terms.duration_blocks);
         if ran || self.watch.gone.is_some() {
             self.ended_at.get_or_insert(now);
+        } else {
+            // A reorganisation took the lease back below its length (#104): it has not ended,
+            // and its outcome is dated from when it ends again, not from before.
+            self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
             return self.pay_completion(kept, backend, now).await;
@@ -2277,7 +2281,27 @@ impl BuyerRun {
             .payment_lookup(&kept.payment_hash)
             .await
             .map_err(LeaseStepError::from)?;
+        let ran = self.watch.ran(self.lease.contract().terms.duration_blocks);
         let state = match known {
+            // A reorganisation that moved the funding tx took the lease back below its length
+            // after the bill was kept (#104): nothing is paid until it has run again. If the
+            // channel is gone as well, the share is not owed, and the lease ends closed, as one
+            // never billed does. A payment our node already knows of is still followed below.
+            Some(PaymentState::Failed { .. }) | None if !ran => {
+                if self.watch.gone.is_some() {
+                    self.completion = None;
+                    self.waiting_on = None;
+                    self.state = BuyerState::Closed;
+                } else {
+                    self.completion = Some(kept);
+                    self.waiting_on = Some(
+                        "the lease to run its length again (a reorganisation moved its funding \
+                         transaction)"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
             Some(PaymentState::Failed { .. }) | None if now >= kept.expires_at => {
                 kept.sent = false;
                 self.completion = Some(kept);
@@ -2300,6 +2324,9 @@ impl BuyerRun {
                 kept.sent = true;
                 self.state = BuyerState::Complete;
                 self.waiting_on = None;
+                // A payment made before a reorganisation took the lease back below its length
+                // can succeed while the end time is cleared: the lease ends now.
+                self.ended_at.get_or_insert(now);
             }
             PaymentState::InFlight => {
                 kept.sent = true;

@@ -205,6 +205,9 @@ mod tests {
         ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
             unsupported()
         }
+        fn close_lag_blocks(&self) -> u32 {
+            0
+        }
         async fn connect(&self, _: &str, _: &str) -> Result<(), BackendError> {
             unsupported()
         }

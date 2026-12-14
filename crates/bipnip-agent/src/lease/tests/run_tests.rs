@@ -325,6 +325,7 @@ impl Stage {
             bipnip_ln::ClosedChannel {
                 closer,
                 close_height,
+                settling: false,
             },
         );
     }
@@ -1179,6 +1180,101 @@ async fn the_completion_share_is_billed_once_the_lease_has_run_and_paid_while_th
     buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
     assert_eq!(buyer.state(), BuyerState::Complete);
     assert_eq!(stage.payments(), paid_before + 1);
+}
+
+#[tokio::test]
+async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_below_its_length() {
+    // A reorganisation that moves the funding tx takes the lease back below its length (#104):
+    // a bill the buyer kept while the lease had run waits, and is paid only once it has again.
+    let stage = Stage::new(); // half the fee upfront, 4 320 blocks
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let paid_before = stage.payments();
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    assert!(buyer.completion().is_some());
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(
+        stage.payments(),
+        paid_before,
+        "paid a share the lease no longer earned"
+    );
+    assert_eq!(buyer.state(), BuyerState::Active);
+    assert!(buyer.completion().is_some(), "the bill is kept");
+    stage.age(&seller, 4_320);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(stage.payments(), paid_before + 1);
+    assert_eq!(buyer.state(), BuyerState::Complete);
+
+    // The channel goes before the lease is back at its length: the share is never paid, the
+    // lease ends closed, as one never billed does, and its outcome is dated when it closed, not
+    // when the lease first seemed to have run.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let paid_before = stage.payments();
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    for _ in 0..2 {
+        buyer
+            .tick(&stage.buyer_node, NOW + 120)
+            .await
+            .expect("tick");
+    }
+    assert_eq!(stage.payments(), paid_before);
+    assert_eq!(buyer.state(), BuyerState::Closed);
+    assert_eq!(buyer.completion(), None);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(
+        event.created_at.as_secs(),
+        NOW + 120,
+        "dated from before the reorg"
+    );
+
+    // A payment already under way when the reorg came succeeds while the lease is below its
+    // length: the lease is complete, and ends when the payment is seen to have succeeded.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, PaymentState::InFlight);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Active);
+    stage.set_payment(
+        &hash,
+        PaymentState::Succeeded {
+            preimage: "00".repeat(32),
+        },
+    );
+    buyer
+        .tick(&stage.buyer_node, NOW + 120)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(event.created_at.as_secs(), NOW + 120, "no end time");
 }
 
 #[tokio::test]

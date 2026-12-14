@@ -509,6 +509,12 @@ impl LightningBackend for LdkBackend {
             "LDK Server keeps no record of closed channels",
         ))
     }
+
+    /// LDK drops a channel from its list at the block that confirms its close.
+    fn close_lag_blocks(&self) -> u32 {
+        0
+    }
+
     async fn graph_node(&self, node_pubkey: &str) -> Result<Option<(u32, u64)>, BackendError> {
         node_key(node_pubkey)?;
         let request = GraphGetNodeRequest {

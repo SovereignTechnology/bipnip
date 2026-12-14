@@ -94,5 +94,16 @@ the plan above, which had guessed two things wrong.
 - **`closed_channel` tells a closing or closed channel apart from one never seen**, with the closer when
   the node knows it and the close height where it gives one (LND gives both; Core Lightning gives the
   closer and no height). LDK Server keeps no record of closed channels and answers `Unsupported`.
-- The three are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
+- **`close_lag_blocks` says for how many blocks the node can go on listing a closed channel as open**
+  (#104): LND 2, since it notices a close by its peer only at the close's third confirmation; Core
+  Lightning and LDK 0. A lease counts a block as one its channel was open in only that far below the tip.
+  `closed_channel` marks a close the node has noticed but not made final (`settling`) when the node gives
+  its height once it is (LND), and a lease waits for that height whenever the answer turns on it.
+- **A channel's confirmations follow its funding transaction through a reorg.** LND keeps a channel's
+  short channel id when a reorg moves the funding transaction, so its backend counts a channel it funded
+  from the wallet's record of that transaction (read within a day either side of the block the id names;
+  the macaroon needs `onchain:read`). A channel it did not fund, or funded from another wallet, has only
+  the id, which can run over after such a reorg. The lease watch starts its count again whenever a look puts the funding
+  transaction in another block (#104).
+- These are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
   cannot silently miss one.
