@@ -57,6 +57,8 @@ tar xzf "$W/dl/lnd.tgz" -C "$W/dl"; cp "$W/dl/lnd-linux-amd64-$LND_V/"{lnd,lncli
 export PATH=$W/bin:$PATH
 
 log "bitcoind regtest"
+# A password made for this run only, for bitcoind and both nodes.
+RPC_PASS=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 cat > "$W/btc/bitcoin.conf" <<CONF
 regtest=1
 server=1
@@ -64,7 +66,7 @@ txindex=1
 fallbackfee=0.0002
 [regtest]
 rpcuser=itest
-rpcpassword=itest
+rpcpassword=$RPC_PASS
 rpcport=18443
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
@@ -82,7 +84,7 @@ declare -A RPC=([alice]=10009 [bob]=10010) REST=([alice]=8081 [bob]=8082) P2P=([
 for n in alice bob; do
   mkdir -p "$W/$n"
   lnd --lnddir="$W/$n" --bitcoin.regtest --bitcoin.node=bitcoind \
-    --bitcoind.rpchost=127.0.0.1:18443 --bitcoind.rpcuser=itest --bitcoind.rpcpass=itest \
+    --bitcoind.rpchost=127.0.0.1:18443 --bitcoind.rpcuser=itest --bitcoind.rpcpass="$RPC_PASS" \
     --bitcoind.zmqpubrawblock=tcp://127.0.0.1:28332 --bitcoind.zmqpubrawtx=tcp://127.0.0.1:28333 \
     --noseedbackup --rpclisten=127.0.0.1:${RPC[$n]} --restlisten=127.0.0.1:${REST[$n]} \
     --listen=127.0.0.1:${P2P[$n]} --alias="$n" --trickledelay=1000 > "$W/$n/lnd.log" 2>&1 &
@@ -168,8 +170,9 @@ PY
 }
 
 lndlog() { # $1 node, $2 outpoint: what its log says of that channel since the mark $3 (a line count)
-  tail -n "+$3" "$W/$1/lnd.log" | grep -F "${2%%:*}" | grep -E 'FNDG|CNCT|NTFN|BTWL|HSWC' \
-    | sed "s/${2%%:*}/<funding>/g" | cut -c1-220 | head -20 | sed 's/^/  LOG /'
+  # Diagnostics only: a log with no such line must not stop the script before its RESULT checks.
+  { tail -n "+$3" "$W/$1/lnd.log" | grep -F "${2%%:*}" | grep -E 'FNDG|CNCT|NTFN|BTWL|HSWC' \
+    | sed "s/${2%%:*}/<funding>/g" | cut -c1-220 | head -20 | sed 's/^/  LOG /'; } || true
 }
 
 # --- moved ------------------------------------------------------------------------------------------
