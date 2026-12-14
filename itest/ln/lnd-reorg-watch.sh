@@ -9,7 +9,9 @@
 #   moved         a channel is active; its funding block H and the two above it are replaced by empty
 #                 blocks (the soak's reorg since #103), and the funding tx confirms again at H+3. Shown:
 #                 the height in the channel's short channel id, where the wallet and bitcoind put the
-#                 funding tx, and what that makes of a count of confirmations from the id.
+#                 funding tx, and what that makes of a count of confirmations from the id; and whether
+#                 the block the id names still holds the funding tx, beside the block LND's chain RPC
+#                 (ChainKit, all a node that did not fund the channel can ask: #106) names there.
 #   remote-force  bob closes a channel on chain while alice's node is up. Shown, before the close confirms
 #                 and at 1, 2, 3 and 4 confirmations: whether alice still lists it as open, and where else
 #                 it appears (pending, closed).
@@ -17,7 +19,8 @@
 #
 # Prints one VIEW line per look, then a RESULT line per thing the lease watch relies on (#104), and exits 0
 # when LND still does all that v0.21.5 was seen to do: it keeps a moved channel's short channel id while
-# its wallet follows the funding tx, and lists a channel its peer closed on chain, open and active, until
+# its wallet follows the funding tx, its chain RPC names bitcoind's blocks (so the peer, with no wallet
+# record, can find the funding tx itself), and lists a channel its peer closed on chain, open and active, until
 # the close has three confirmations (LndBackend::close_lag_blocks is 2), then gives the close height. Any
 # other exit: read the RESULT lines; a changed answer can be a fixed LND (the lag can then shrink) or a
 # step that failed. Every key here is a throwaway regtest value inside the VM; nothing printed is a
@@ -119,6 +122,32 @@ print(next(c["channel_point"] for c in json.load(sys.stdin)["channels"] if c["ch
   echo "$point"
 }
 
+# What the block at the height in node $1's short channel id for channel $2 (outpoint) holds at the id's
+# transaction index, as bitcoind says, and whether LND's chain RPC (ChainKit, what a node that did not fund
+# the channel can ask: #106) names the same block at that height. Prints one line of fields; "-" when the
+# node does not list the channel.
+scid_block() {
+  local n=$1 point=$2 scid h idx lnd_hash btc_hash
+  scid=$(lnc "$n" listchannels | python3 -c 'import json,sys
+c = [c for c in json.load(sys.stdin)["channels"] if c["channel_point"] == sys.argv[1]]
+print(next((str(c[0][k]) for k in ("scid", "chan_id", "scid_str") if c and str(c[0].get(k, "")).isdigit()), "0"))' "$point")
+  if [ "$scid" = 0 ]; then echo "scid_block=- chainkit=-"; return; fi
+  h=$(( scid >> 40 )); idx=$(( (scid >> 16) & 0xffffff ))
+  btc_hash=$($BCLI getblockhash "$h")
+  lnd_hash=$(lnc "$n" chain getblockhash "$h" 2> "$W/v-chainkit.err" | jget block_hash 2>> "$W/v-chainkit.err" || true)
+  $BCLI getblock "$btc_hash" 1 | python3 -c 'import json,sys
+txs = json.load(sys.stdin)["tx"]; idx = int(sys.argv[2])
+held = idx < len(txs) and txs[idx] == sys.argv[1]
+print("scid_block=" + ("holds_funding" if held else "OTHER"), end=" ")' "${point%%:*}" "$idx"
+  # The hash's bytes come in the chain's internal order (the reverse of bitcoind's) or, if lncli turns
+  # them round, in bitcoind's: either names the same block.
+  if [ -z "$lnd_hash" ]; then echo "chainkit=ERROR($(tr '\n' ' ' < "$W/v-chainkit.err" | cut -c1-160))"
+  elif [ "$lnd_hash" = "$btc_hash" ]; then echo "chainkit=agrees(display-order)"
+  elif [ "$(python3 -c 'import sys; print(bytes.fromhex(sys.argv[1])[::-1].hex())' "$lnd_hash")" = "$btc_hash" ]; then
+    echo "chainkit=agrees(internal-order)"
+  else echo "chainkit=DIFFERS"; fi
+}
+
 # One look at the channel $3 (outpoint) from node $2, labelled $1: what each of LND's lists says of it,
 # beside where bitcoind has its funding tx and whether its funding output is spent.
 view() {
@@ -130,6 +159,7 @@ view() {
   lnc "$n" listchaintxns > "$W/v-txns.json"
   $BCLI getrawtransaction "${point%%:*}" true > "$W/v-fund.json"
   { $BCLI gettxout "${point%%:*}" "${point##*:}" true || true; } > "$W/v-utxo.json"
+  scid_block "$n" "$point" > "$W/v-scid.txt"
   python3 - "$label" "$n" "$point" "$tip" "$W" <<'PY' | tee -a "$W/views.txt"
 import json, sys
 label, node, point, tip, w = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
@@ -165,6 +195,7 @@ else:
     out.append("closedchannels=absent")
 txs = [t for t in load("v-txns.json")["transactions"] if t["tx_hash"] == txid]
 out.append("wallet_tx=" + (f"block_height={txs[0].get('block_height')} confs={txs[0].get('num_confirmations')}" if txs else "absent"))
+out.append(open(f"{w}/v-scid.txt").read().strip())
 print(" | ".join(out))
 PY
 }
@@ -239,6 +270,10 @@ expect "moved:after+3" alice "funding_height\(bitcoind\)=$M .*scid_height=$H .*w
   "the channel id keeps block $H, the wallet follows the funding tx to $M"
 expect "moved:after+3" bob "funding_height\(bitcoind\)=$M .*scid_height=$H .*wallet_tx=absent" \
   "the peer keeps block $H too, and has no wallet record of the funding tx"
+expect "moved:before" bob "scid_block=holds_funding chainkit=agrees" \
+  "before the reorg, the id's block holds the funding tx at its index; LND's chain RPC names that block"
+expect "moved:after+3" bob "scid_block=OTHER chainkit=agrees" \
+  "after it, the id's block does not hold the funding tx: LND's chain RPC lets the peer see its id is stale"
 expect "remote-force:+1" alice "funding_output=SPENT .*listchannels=LISTED active=True" \
   "a close by the peer confirmed in $CF: still listed, open and active"
 expect "remote-force:+2" alice "funding_output=SPENT .*listchannels=LISTED active=True" \
