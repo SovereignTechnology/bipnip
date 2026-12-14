@@ -1208,24 +1208,40 @@ async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_bel
     assert_eq!(stage.payments(), paid_before + 1);
     assert_eq!(buyer.state(), BuyerState::Complete);
 
-    // The channel goes before the lease is back at its length: the share is never paid, and the
-    // lease ends closed, as one never billed does.
+    // The channel goes before the lease is back at its length: the share is never paid, the
+    // lease ends closed, as one never billed does, and its outcome is dated when it closed, not
+    // when the lease first seemed to have run.
     let stage = Stage::new();
     stage.world.lock().expect("world").height = Some(10_000);
     let (mut seller, mut buyer) = stage.active().await;
     stage.age(&seller, 4_320);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
     let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
     let paid_before = stage.payments();
     stage.to_buyer(&mut buyer, &bill).await.expect("bill");
     stage.age(&seller, 2);
-    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
     stage.close(&seller, bipnip_ln::Closer::Remote, None);
     for _ in 0..2 {
-        buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        buyer
+            .tick(&stage.buyer_node, NOW + 120)
+            .await
+            .expect("tick");
     }
     assert_eq!(stage.payments(), paid_before);
     assert_eq!(buyer.state(), BuyerState::Closed);
     assert_eq!(buyer.completion(), None);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(
+        event.created_at.as_secs(),
+        NOW + 120,
+        "dated from before the reorg"
+    );
 }
 
 #[tokio::test]

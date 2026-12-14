@@ -2240,6 +2240,10 @@ impl BuyerRun {
         let ran = self.watch.ran(terms.duration_blocks);
         if ran || self.watch.gone.is_some() {
             self.ended_at.get_or_insert(now);
+        } else {
+            // A reorganisation took the lease back below its length (#104): it has not ended,
+            // and its outcome is dated from when it ends again, not from before.
+            self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
             return self.pay_completion(kept, backend, now).await;
