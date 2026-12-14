@@ -8,6 +8,12 @@
 //! costs one `GetBlockHash`. A funding transaction in none of the blocks searched is out of the chain
 //! for now: no height, so no confirmations.
 //!
+//! A look reads at most [`BLOCKS_PER_LOOK`] blocks, so a long search never holds up the caller: the
+//! next look goes on where it stopped, and until the search finds the funding transaction it has no
+//! height. Every block a search reads must be in one chain, the one whose last block in the search's
+//! range has the hash read before the search began. A reorganisation during the search changes that
+//! hash; the look then fails and stores nothing, and the search starts again.
+//!
 //! `fedimint-tonic-lnd` does not carry `chainrpc`, so [`ChainKit`] is our own small client for its two
 //! calls. It holds to the same TLS rule as that crate (the server's certificate chain must be the one
 //! in the certificate file, byte for byte; no name or CA check) and sends the macaroon the same way.
@@ -42,11 +48,21 @@ pub trait Chain: Send + Sync {
     async fn txids(&self, hash: &[u8]) -> Result<Vec<String>, BackendError>;
 }
 
+/// Blocks one look reads at most; a longer search goes on at the next look.
+pub const BLOCKS_PER_LOOK: usize = 12;
+
 /// Where a funding transaction was last seen.
 #[derive(Clone, Debug, PartialEq)]
 enum Seen {
     /// In the block `hash` at `height`.
     At { height: u32, hash: Vec<u8> },
+    /// A search under way: the heights in `left` are still to be read. The blocks it has read were
+    /// in the chain whose block `to` is `hash`, the last height in its range.
+    Searching {
+        left: Vec<u32>,
+        to: u32,
+        hash: Vec<u8>,
+    },
     /// In none of the blocks searched, which ran up to `to`, the block `hash`.
     Absent { to: u32, hash: Vec<u8> },
 }
@@ -76,7 +92,7 @@ impl Funding {
 
     /// The height of the block in `chain` that holds the funding transaction `txid` of the channel
     /// at `point`, whose short channel id names `id_height`; `None` when no block within
-    /// [`SEARCH_BLOCKS`] of that height, up to `tip`, holds it.
+    /// [`SEARCH_BLOCKS`] of that height, up to `tip`, holds it, or while the search for it goes on.
     pub async fn height(
         &self,
         chain: &dyn Chain,
@@ -87,36 +103,71 @@ impl Funding {
     ) -> Result<Option<u32>, BackendError> {
         let lowest = id_height.saturating_sub(SEARCH_BLOCKS).max(1);
         let highest = id_height.saturating_add(SEARCH_BLOCKS).min(tip);
-        let mut from = None;
-        match self.get(point) {
-            Some(Seen::At { height, hash }) if height <= tip => {
-                if chain.block_hash(height).await? == hash {
-                    return Ok(Some(height));
-                }
-            }
-            Some(Seen::Absent { to, hash }) if to <= tip => {
-                if chain.block_hash(to).await? == hash {
-                    from = Some(to + 1); // only blocks that came since
-                }
-            }
-            _ => {}
+        let cached = self.get(point);
+        if let Some(Seen::At { height, hash }) = &cached
+            && *height <= tip
+            && chain.block_hash(*height).await? == *hash
+        {
+            return Ok(Some(*height));
         }
-        let order: Vec<u32> = match from {
-            Some(first) => (first.max(lowest)..=highest).collect(),
-            None => nearest_first(id_height, lowest, highest),
+        if highest == 0 {
+            return Ok(None); // nothing above the genesis block to search
+        }
+        // The heights to read, and the block that anchors them: the block at `to`, whose hash is
+        // read before any block of the search and again before a result is kept.
+        let (mut left, to, anchor) = match cached {
+            Some(Seen::Searching { left, to, hash })
+                if to <= tip && chain.block_hash(to).await? == hash =>
+            {
+                (left, to, hash)
+            }
+            Some(Seen::Absent { to, hash }) if to <= highest => {
+                let anchor = chain.block_hash(highest).await?;
+                let kept = if to == highest {
+                    anchor == hash
+                } else {
+                    chain.block_hash(to).await? == hash
+                };
+                if kept && to == highest {
+                    return Ok(None); // no block since the search ended
+                }
+                let left = if kept {
+                    ((to + 1).max(lowest)..=highest).collect() // only the blocks that came since
+                } else {
+                    nearest_first(id_height, lowest, highest)
+                };
+                (left, highest, anchor)
+            }
+            _ => {
+                let anchor = chain.block_hash(highest).await?;
+                (nearest_first(id_height, lowest, highest), highest, anchor)
+            }
         };
-        for height in order {
+        let now: Vec<u32> = left.drain(..left.len().min(BLOCKS_PER_LOOK)).collect();
+        for height in now {
             let hash = chain.block_hash(height).await?;
             if chain.txids(&hash).await?.iter().any(|t| t == txid) {
                 self.put(point, Seen::At { height, hash });
                 return Ok(Some(height));
             }
         }
-        let to = highest.max(from.map_or(0, |f| f.saturating_sub(1)));
-        if to >= 1 {
-            let hash = chain.block_hash(to).await?;
-            self.put(point, Seen::Absent { to, hash });
+        if chain.block_hash(to).await? != anchor {
+            return Err(BackendError::Unavailable(
+                "the chain changed while LND's blocks were searched for a funding transaction; \
+                 the search starts again at the next look"
+                    .into(),
+            ));
         }
+        let seen = if left.is_empty() {
+            Seen::Absent { to, hash: anchor }
+        } else {
+            Seen::Searching {
+                left,
+                to,
+                hash: anchor,
+            }
+        };
+        self.put(point, seen);
         Ok(None)
     }
 }
@@ -383,6 +434,15 @@ mod tests {
     struct FakeChain {
         blocks: Mutex<Vec<(u8, Vec<String>)>>,
         reads: AtomicUsize,
+        /// A reorganisation right after the given block read: (read, from, count, txid for `from`).
+        then: Mutex<Option<(usize, u32, u32, String)>>,
+    }
+
+    /// Replaces the blocks from `from` with `n` empty ones of a new version (a reorganisation).
+    fn replace(blocks: &mut Vec<(u8, Vec<String>)>, from: u32, n: u32) {
+        let version = blocks.iter().map(|b| b.0).max().unwrap_or(0) + 1;
+        blocks.truncate(from as usize);
+        blocks.extend((0..n).map(|_| (version, Vec::new())));
     }
 
     impl FakeChain {
@@ -402,10 +462,7 @@ mod tests {
         }
         /// Replaces the blocks from `from` with `n` empty ones (a reorganisation).
         fn reorg(&self, from: u32, n: u32) {
-            let mut blocks = self.blocks.lock().unwrap();
-            let version = blocks.iter().map(|b| b.0).max().unwrap_or(0) + 1;
-            blocks.truncate(from as usize);
-            blocks.extend((0..n).map(|_| (version, Vec::new())));
+            replace(&mut self.blocks.lock().unwrap(), from, n);
         }
         fn tip(&self) -> u32 {
             (self.blocks.lock().unwrap().len() - 1) as u32
@@ -427,18 +484,36 @@ mod tests {
             Ok(hash)
         }
         async fn txids(&self, hash: &[u8]) -> Result<Vec<String>, BackendError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
             let height = u32::from_be_bytes(hash[..4].try_into().unwrap());
-            let blocks = self.blocks.lock().unwrap();
-            match blocks.get(height as usize) {
+            let mut blocks = self.blocks.lock().unwrap();
+            let out = match blocks.get(height as usize) {
                 Some((version, txs)) if *version == hash[4] => Ok(txs.clone()),
                 _ => Err(BackendError::Rejected("no such block".into())),
+            };
+            let mut then = self.then.lock().unwrap();
+            if then.as_ref().is_some_and(|t| t.0 == read) {
+                let (_, from, count, txid) = then.take().unwrap();
+                replace(&mut blocks, from, count);
+                blocks[from as usize].1.push(txid);
             }
+            out
         }
     }
 
     const POINT: &str = "aa:0";
     const TX: &str = "aa";
+
+    /// Looks until the search ends (found, or every block searched) and gives the last answer.
+    async fn settle(funding: &Funding, chain: &FakeChain, id: u32, tip: u32) -> Option<u32> {
+        for _ in 0..100 {
+            let h = funding.height(chain, POINT, TX, id, tip).await.unwrap();
+            if h.is_some() || matches!(funding.get(POINT), Some(Seen::Absent { .. })) {
+                return h;
+            }
+        }
+        panic!("the search never ended");
+    }
 
     #[tokio::test]
     async fn the_block_the_id_names_is_read_once_while_the_chain_keeps_it() {
@@ -480,7 +555,7 @@ mod tests {
         funding.height(&chain, POINT, TX, 100, 102).await.unwrap();
         chain.reorg(100, 3); // the funding tx is back in the mempool
         assert_eq!(
-            funding.height(&chain, POINT, TX, 100, 102).await.unwrap(),
+            settle(&funding, &chain, 100, 102).await,
             None,
             "not confirmed: never counted"
         );
@@ -505,10 +580,7 @@ mod tests {
     async fn a_search_that_found_nothing_starts_again_when_its_last_block_is_replaced() {
         let chain = FakeChain::with(102);
         let funding = Funding::default();
-        assert_eq!(
-            funding.height(&chain, POINT, TX, 100, 102).await.unwrap(),
-            None
-        );
+        assert_eq!(settle(&funding, &chain, 100, 102).await, None);
         // A reorganisation puts the funding tx in 101, below the block the search ended at.
         chain.reorg(101, 2);
         chain.put(101, TX);
@@ -527,6 +599,59 @@ mod tests {
             funding.height(&chain, POINT, TX, 100, 97).await.unwrap(),
             Some(96)
         );
+    }
+
+    #[tokio::test]
+    async fn a_reorganisation_during_a_search_leaves_no_false_absence() {
+        // The id names 100 and no block holds the funding tx. Right after the search reads block 100,
+        // a reorganisation replaces blocks 100-110 and puts the funding tx in the new block 100.
+        let chain = FakeChain::with(110);
+        *chain.then.lock().unwrap() = Some((1, 100, 11, TX.into()));
+        let funding = Funding::default();
+        let mut found = None;
+        for _ in 0..30 {
+            if let Ok(Some(h)) = funding.height(&chain, POINT, TX, 100, 110).await {
+                found = Some(h);
+                break;
+            }
+        }
+        assert_eq!(found, Some(100), "the new block 100 is read");
+    }
+
+    #[tokio::test]
+    async fn a_look_reads_a_few_blocks_and_the_next_goes_on_where_it_stopped() {
+        // A funding tx 40 blocks below the block its id names: the 81st block the search reads.
+        let chain = FakeChain::with(200);
+        chain.put(60, TX);
+        let funding = Funding::default();
+        let mut found = None;
+        for _ in 0..20 {
+            let before = chain.reads();
+            found = funding.height(&chain, POINT, TX, 100, 200).await.unwrap();
+            assert!(
+                chain.reads() - before <= BLOCKS_PER_LOOK,
+                "a look reads at most {BLOCKS_PER_LOOK} blocks"
+            );
+            if found.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found, Some(60));
+        assert_eq!(chain.reads(), 81, "no block is read twice");
+    }
+
+    #[tokio::test]
+    async fn a_search_under_way_starts_again_when_a_block_it_read_is_replaced() {
+        let chain = FakeChain::with(200);
+        let funding = Funding::default();
+        assert_eq!(
+            funding.height(&chain, POINT, TX, 100, 200).await.unwrap(),
+            None
+        );
+        // That look read block 101; a reorganisation replaces it with one holding the funding tx.
+        chain.reorg(101, 100);
+        chain.put(101, TX);
+        assert_eq!(settle(&funding, &chain, 100, 200).await, Some(101));
     }
 
     #[test]

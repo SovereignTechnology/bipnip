@@ -250,7 +250,7 @@ impl LndBackend {
 
     /// Confirmations at `tip` of the funding transaction of the channel `chan_id` at `point`, which
     /// the wallet has no record of, from the block the chain holds it in (#106): 0 while no block
-    /// near the one its id names holds it.
+    /// near the one its id names holds it, and while a search over several looks has not found it.
     async fn chain_confirmations(
         &self,
         chan_id: u64,
