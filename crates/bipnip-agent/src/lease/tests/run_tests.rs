@@ -1242,6 +1242,39 @@ async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_bel
         NOW + 120,
         "dated from before the reorg"
     );
+
+    // A payment already under way when the reorg came succeeds while the lease is below its
+    // length: the lease is complete, and ends when the payment is seen to have succeeded.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, PaymentState::InFlight);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Active);
+    stage.set_payment(
+        &hash,
+        PaymentState::Succeeded {
+            preimage: "00".repeat(32),
+        },
+    );
+    buyer
+        .tick(&stage.buyer_node, NOW + 120)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(event.created_at.as_secs(), NOW + 120, "no end time");
 }
 
 #[tokio::test]

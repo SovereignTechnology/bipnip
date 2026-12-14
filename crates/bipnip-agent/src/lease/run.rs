@@ -2324,6 +2324,9 @@ impl BuyerRun {
                 kept.sent = true;
                 self.state = BuyerState::Complete;
                 self.waiting_on = None;
+                // A payment made before a reorganisation took the lease back below its length
+                // can succeed while the end time is cleared: the lease ends now.
+                self.ended_at.get_or_insert(now);
             }
             PaymentState::InFlight => {
                 kept.sent = true;
