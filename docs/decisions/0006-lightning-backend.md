@@ -102,8 +102,14 @@ the plan above, which had guessed two things wrong.
 - **A channel's confirmations follow its funding transaction through a reorg.** LND keeps a channel's
   short channel id when a reorg moves the funding transaction, so its backend counts a channel it funded
   from the wallet's record of that transaction (read within a day either side of the block the id names;
-  the macaroon needs `onchain:read`). A channel it did not fund, or funded from another wallet, has only
-  the id, which can run over after such a reorg. The lease watch starts its count again whenever a look puts the funding
+  the macaroon needs `onchain:read`). A channel it did not fund, or funded from another wallet, is
+  counted from the block LND's chain RPC (`chainrpc.ChainKit`, through a small client of our own, since
+  `fedimint-tonic-lnd` does not carry it) shows holding the funding transaction: first the block the id
+  names, then those around it, nearest first, within a day either side (#106). What it finds is kept with
+  the block's hash, so a later look costs one call while the chain keeps that block; a funding transaction
+  in none of those blocks counts 0. A look reads at most 12 blocks and the next goes on where it stopped
+  (0 until found); a search is tied to the hash of the last block in its range, read before it starts, so
+  a reorg during it makes the look fail and the search start again. The lease watch starts its count again whenever a look puts the funding
   transaction in another block (#104).
 - These are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
   cannot silently miss one.
