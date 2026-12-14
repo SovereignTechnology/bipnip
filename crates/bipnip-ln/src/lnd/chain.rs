@@ -11,8 +11,9 @@
 //! A look reads at most [`BLOCKS_PER_LOOK`] blocks, so a long search never holds up the caller: the
 //! next look goes on where it stopped, and until the search finds the funding transaction it has no
 //! height. Every block a search reads must be in one chain, the one whose last block in the search's
-//! range has the hash read before the search began. A reorganisation during the search changes that
-//! hash; the look then fails and stores nothing, and the search starts again.
+//! range has the hash read before the search began, and read again before a look keeps or gives an
+//! answer, found or not. A reorganisation during the search changes that hash; the look then fails
+//! and keeps nothing, and the search starts again.
 //!
 //! `fedimint-tonic-lnd` does not carry `chainrpc`, so [`ChainKit`] is our own small client for its two
 //! calls. It holds to the same TLS rule as that crate (the server's certificate chain must be the one
@@ -114,7 +115,7 @@ impl Funding {
             return Ok(None); // nothing above the genesis block to search
         }
         // The heights to read, and the block that anchors them: the block at `to`, whose hash is
-        // read before any block of the search and again before a result is kept.
+        // read before any block of the search and again before an answer is kept or given.
         let (mut left, to, anchor) = match cached {
             Some(Seen::Searching { left, to, hash })
                 if to <= tip && chain.block_hash(to).await? == hash =>
@@ -144,19 +145,26 @@ impl Funding {
             }
         };
         let now: Vec<u32> = left.drain(..left.len().min(BLOCKS_PER_LOOK)).collect();
+        let mut found = None;
         for height in now {
             let hash = chain.block_hash(height).await?;
             if chain.txids(&hash).await?.iter().any(|t| t == txid) {
-                self.put(point, Seen::At { height, hash });
-                return Ok(Some(height));
+                found = Some((height, hash));
+                break;
             }
         }
+        // Every height read is at most `to`: an unchanged anchor means every block read, the one
+        // found included, is still in the chain.
         if chain.block_hash(to).await? != anchor {
             return Err(BackendError::Unavailable(
                 "the chain changed while LND's blocks were searched for a funding transaction; \
                  the search starts again at the next look"
                     .into(),
             ));
+        }
+        if let Some((height, hash)) = found {
+            self.put(point, Seen::At { height, hash });
+            return Ok(Some(height));
         }
         let seen = if left.is_empty() {
             Seen::Absent { to, hash: anchor }
@@ -616,6 +624,25 @@ mod tests {
             }
         }
         assert_eq!(found, Some(100), "the new block 100 is read");
+    }
+
+    #[tokio::test]
+    async fn a_reorganisation_right_after_the_funding_tx_is_found_gives_no_height() {
+        // The funding tx is in block 100. Right after the search reads that block, a reorganisation
+        // replaces blocks 100-110, and the new block 100 holds another transaction.
+        let chain = FakeChain::with(110);
+        chain.put(100, TX);
+        *chain.then.lock().unwrap() = Some((1, 100, 11, "other".into()));
+        let funding = Funding::default();
+        assert!(
+            funding.height(&chain, POINT, TX, 100, 110).await.is_err(),
+            "the chain changed during the look: no answer"
+        );
+        assert_eq!(
+            settle(&funding, &chain, 100, 110).await,
+            None,
+            "out of the chain: no height"
+        );
     }
 
     #[tokio::test]
