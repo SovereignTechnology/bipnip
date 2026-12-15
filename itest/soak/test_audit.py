@@ -303,13 +303,21 @@ def check_a_ring_without_an_order_waits_until_an_hour_past_its_expiry():
         driver = load_driver(work)
         driver.rng = FixedDraw()
         driver.ADDRS = {name: "127.0.0.1:1" for name in driver.AGENTS}
-        driver.ask = lambda agent, method, params: {"result": {"run": f"ring-{agent}"}}
+        agent = {}
+
+        def ask(agent_name, method, params):
+            # The agent dates the offer's expiry when it makes the offer, after the driver asked
+            # and before it answers: here, a moment later (CodeRabbit, #109).
+            time.sleep(0.2)
+            agent["now"] = time.time()
+            return {"result": {"run": f"ring-{agent_name}"}}
+
+        driver.ask = ask
         driver.order_of = lambda *_args: None
-        before = time.time()
         driver.ring()
         assert '"kind": "ring-no-order", "creator": "alice"' in (work / "soak" / "journal.jsonl").read_text()
         [run] = driver.runs
-        expiry = before + driver.RING_SLOTS_SECS + driver.RING_ANSWER_GRACE_SECS + 2 * driver.AUDIT
+        expiry = agent["now"] + driver.RING_SLOTS_SECS + driver.RING_ANSWER_GRACE_SECS + 2 * driver.AUDIT
         assert run["deadline"] >= expiry, (run, expiry)
         assert run.get("unfilled"), run
 

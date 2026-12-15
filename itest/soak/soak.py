@@ -372,8 +372,10 @@ def ring():
               "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
-    created = time.time()
     answer = ask(creator, "ring.create", create)
+    # After the answer: the agent dates the ring's expiry when it makes the offer, after we ask
+    # and before it answers. The instance and the agent end the ring's runs from that expiry.
+    created = time.time()
     run_id = track(creator, answer, "ring", ring_deadline(create))
     if not run_id:
         note("ring-not-started", creator=creator, error=answer.get("error"))
