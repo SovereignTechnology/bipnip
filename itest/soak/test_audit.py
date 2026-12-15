@@ -294,6 +294,45 @@ def check_a_ring_filled_after_all_gets_its_own_deadline_back():
         assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
 
 
+def check_a_ring_without_an_order_waits_until_an_hour_past_its_expiry():
+    """A ring whose creator never got an order (its offer reached a relay while the instance was
+    down) ends an hour past the ring's expiry, and holds nothing until then: no false run-stuck
+    before, and no money after (#108)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        driver.rng = FixedDraw()
+        driver.ADDRS = {name: "127.0.0.1:1" for name in driver.AGENTS}
+        agent = {}
+
+        def ask(agent_name, method, params):
+            # The agent dates the offer's expiry when it makes the offer, after the driver asked
+            # and before it answers: here, a moment later (CodeRabbit, #109).
+            time.sleep(0.2)
+            agent["now"] = time.time()
+            return {"result": {"run": f"ring-{agent_name}"}}
+
+        driver.ask = ask
+        driver.order_of = lambda *_args: None
+        driver.ring()
+        assert '"kind": "ring-no-order", "creator": "alice"' in (work / "soak" / "journal.jsonl").read_text()
+        [run] = driver.runs
+        expiry = agent["now"] + driver.RING_SLOTS_SECS + driver.RING_ANSWER_GRACE_SECS + 2 * driver.AUDIT
+        assert run["deadline"] >= expiry, (run, expiry)
+        assert run.get("unfilled"), run
+
+        def listed(agent, method, *_args, **_kwargs):
+            runs = [{"run": "ring-alice", "state": "offering"}] if method == "ring.list" else []
+            return {"result": {"runs": runs}}
+
+        driver.call = listed
+        driver.audit({})
+        assert not [f for f in driver.findings if f["kind"] == "run-stuck"], driver.findings
+        assert driver.runs[0]["deadline"] >= expiry, driver.runs[0]
+    stuck = stuck_after_audit("ring", "ring-1", "offering")
+    assert len(stuck) == 1 and stuck[0]["money"] is False, stuck
+
+
 def check_a_node_down_is_reported_and_started_once():
     """A node that does not answer on two audits in a row is a node-down finding and is started
     again once; still down an audit later, it is reported once more and left alone (#97). A node
@@ -439,6 +478,7 @@ if __name__ == "__main__":
                   check_a_ring_that_never_filled_is_not_money,
                   check_a_ring_a_member_could_not_join_waits_for_its_expiry,
                   check_a_ring_filled_after_all_gets_its_own_deadline_back,
+                  check_a_ring_without_an_order_waits_until_an_hour_past_its_expiry,
                   check_a_node_down_is_reported_and_started_once,
                   check_a_node_fault_that_begins_during_a_probe_is_not_a_miss,
                   check_a_hung_node_is_stopped_before_it_starts_again,

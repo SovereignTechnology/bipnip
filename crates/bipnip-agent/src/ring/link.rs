@@ -123,6 +123,11 @@ pub async fn step(
                     }
                 }
             }
+            // Only after a fetch that worked, and after what it brought: an offer or a take must
+            // not end on a round that could not read its answer (#108, as #83 for leases).
+            if run.expire_unanswered(now) {
+                store.save(run)?;
+            }
         }
     }
     // What the instance must still act on goes out again after a wait, although a relay took

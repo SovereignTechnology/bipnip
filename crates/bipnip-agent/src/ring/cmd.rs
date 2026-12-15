@@ -219,6 +219,7 @@ pub async fn prepare_join(
         seat: own_seat(session, params.node_address, now).await?,
         feerate_sat_vb: params.feerate_sat_vb,
         instance_node,
+        expires_at: order.expires_at,
     };
     let (ring, first) = RingRun::join(instance.pubkey, request);
     let link = link_for(

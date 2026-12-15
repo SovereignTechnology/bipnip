@@ -332,8 +332,9 @@ def mark_untaken(seller, run_id):
 
 
 def mark_unfilled(agent, run_id, deadline):
-    """Notes that a member could not join this run's ring: while the run's listing shows the
-    roster still open, the audit gives it until `deadline`."""
+    """Notes that this run's ring cannot fill (a member could not join it, or the instance never
+    answered its offer): while the run's listing shows the roster still open, the audit gives it
+    until `deadline`."""
     with runs_lock:
         for r in runs:
             if r["agent"] == agent and r["run"] == run_id:
@@ -359,6 +360,9 @@ def ring_deadline(create):
 # and how often bipnipd expires the rings that did not fill and tells their members (#99).
 RING_SLOTS_SECS = 86_400
 INSTANCE_HOUSEKEEPING_SECS = 60
+# The agent's RING_ANSWER_GRACE_SECS: a ring run whose offer or take the instance never answered
+# ends this long past the ring's expiry (#108).
+RING_ANSWER_GRACE_SECS = 3600
 
 
 def ring():
@@ -368,8 +372,10 @@ def ring():
               "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
-    created = time.time()
     answer = ask(creator, "ring.create", create)
+    # After the answer: the agent dates the ring's expiry when it makes the offer, after we ask
+    # and before it answers. The instance and the agent end the ring's runs from that expiry.
+    created = time.time()
     run_id = track(creator, answer, "ring", ring_deadline(create))
     if not run_id:
         note("ring-not-started", creator=creator, error=answer.get("error"))
@@ -377,6 +383,9 @@ def ring():
     order = order_of(creator, run_id, "ring.list")
     if not order:
         note("ring-no-order", creator=creator, run=run_id)
+        # The instance never answered the offer (it reached a relay while the instance was down,
+        # say): nobody can join, and the run ends an hour past the ring's expiry (#108).
+        mark_unfilled(creator, run_id, created + RING_SLOTS_SECS + RING_ANSWER_GRACE_SECS + 2 * AUDIT)
         return
     seats, unfilled = [(creator, run_id)], False
     for member in members[1:]:

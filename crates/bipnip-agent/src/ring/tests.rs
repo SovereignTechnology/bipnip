@@ -20,7 +20,10 @@ use uuid::Uuid;
 
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
-use crate::ring::run::{JoinRequest, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError, RingState};
+use crate::ring::run::{
+    JoinRequest, RING_ANSWER_GRACE_SECS, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError,
+    RingState,
+};
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
 const CAPACITY: u64 = 2_000_000;
@@ -262,6 +265,7 @@ impl Table {
                 seat: member.seat(),
                 feerate_sat_vb: 2,
                 instance_node: self.instance_node(),
+                expires_at: NOW + 86_400,
             };
             let seat = request.seat.clone();
             let (mut run, take) = RingRun::join(instance, request);
@@ -903,6 +907,7 @@ async fn a_ring_can_be_left_while_it_fills_and_refusals_end_what_they_refuse() {
         seat: table.members[1].seat(),
         feerate_sat_vb: 2,
         instance_node: None,
+        expires_at: NOW + 86_400,
     };
     let (mut refused, _) = RingRun::join(instance, request(5));
     let refusal = |request_id: u64| RingIncoming::Refused {
@@ -2260,4 +2265,170 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
         );
         assert_eq!(run.unsent().len(), owed, "refused={refuse}");
     }
+}
+
+/// A ring offer or a slot take that reached a relay while the instance was down is never read,
+/// and nothing answers it (#108). The run ends `Canceled` an hour past the ring's expiry: ours
+/// when we created the ring, the order's when we joined. A run the instance answered is left
+/// to the instance.
+#[tokio::test]
+async fn an_unanswered_offer_or_take_ends_an_hour_past_the_rings_expiry() {
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    let expires_at = NOW + 86_400;
+    let given_up_at = expires_at + RING_ANSWER_GRACE_SECS;
+
+    let (mut creator, _) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
+    assert!(!creator.expire_unanswered(given_up_at - 1));
+    assert_eq!(creator.state(), RingState::Offering);
+    let mut creator = restarted(creator);
+    assert!(creator.expire_unanswered(given_up_at));
+    assert_eq!(creator.state(), RingState::Canceled);
+    assert!(creator.finished());
+    assert!(!creator.outcome_owed());
+    // Once over, it is not ended again.
+    assert!(!creator.expire_unanswered(given_up_at + 1));
+
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 5,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: table.members[1].seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (joiner, _) = RingRun::join(instance, request);
+    // The order's expiry is kept with the run.
+    let mut joiner = restarted(joiner);
+    assert!(!joiner.expire_unanswered(given_up_at - 1));
+    assert_eq!(joiner.state(), RingState::Joining);
+    assert!(joiner.expire_unanswered(given_up_at));
+    assert_eq!(joiner.state(), RingState::Canceled);
+    assert!(joiner.finished());
+
+    // A joiner stored before the expiry was kept still loads, and waits for the instance.
+    let (old, _) = RingRun::join(
+        instance,
+        JoinRequest {
+            order_id: table.order_id,
+            request_id: 6,
+            trade_index: 9,
+            terms: table.terms(),
+            slots: 2,
+            seat: table.members[1].seat(),
+            feerate_sat_vb: 2,
+            instance_node: None,
+            expires_at,
+        },
+    );
+    let mut record: serde_json::Value =
+        serde_json::from_str(&old.to_json().expect("json")).expect("record");
+    assert!(
+        record
+            .as_object_mut()
+            .expect("an object")
+            .remove("order_expires_at")
+            .is_some(),
+        "a joiner's record names the order's expiry"
+    );
+    let mut old = RingRun::from_json(&record.to_string()).expect("an older record loads");
+    assert!(!old.expire_unanswered(u64::MAX));
+    assert_eq!(old.state(), RingState::Joining);
+
+    // A creator's record keeps the expiry in its offer only: it is written as before.
+    let (fresh, _) = RingRun::create(instance, table.offer(2), 2, 10, 2, None);
+    let record: serde_json::Value =
+        serde_json::from_str(&fresh.to_json().expect("json")).expect("record");
+    assert!(record.get("order_expires_at").is_none(), "{record}");
+
+    // Runs the instance answered wait for it, whatever the time.
+    for mut run in table.seated().await {
+        assert!(!run.expire_unanswered(u64::MAX));
+        assert_eq!(run.state(), RingState::Seated);
+    }
+}
+
+/// The expiry of an unanswered offer is applied only on a step whose relay fetch worked, and
+/// after the messages it brought: an answer sent in time that reaches us late still counts, and
+/// a round that could not read the relays cannot tell an answer from none (#108, as #83).
+#[tokio::test]
+async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-unanswered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let given_up_at = offer.expires_at + RING_ANSWER_GRACE_SECS;
+    let link = || {
+        Link::shared(
+            Client::default(),
+            member.identity.clone(),
+            member.trade.clone(),
+            instance,
+            0,
+        )
+    };
+
+    let (mut run, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    store.save(&run).expect("save");
+    // A round that could not read the relays ends nothing.
+    let mut failed = link();
+    failed.deliver_failed("the relays could not be read this round".into());
+    let report = step(&mut run, &mut failed, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    assert_eq!(run.state(), RingState::Offering);
+    // A round that read them, before the hour is over, ends nothing either.
+    let mut read = link();
+    read.deliver(Vec::new());
+    step(&mut run, &mut read, &member.node, &store, given_up_at - 1)
+        .await
+        .expect("step");
+    assert_eq!(run.state(), RingState::Offering);
+    // After it, the run ends, and is stored ended.
+    step(&mut run, &mut read, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(run.state(), RingState::Canceled);
+    assert_eq!(
+        store.load().expect("load").runs[0].state(),
+        RingState::Canceled
+    );
+
+    // The instance's answer, sent in time, reaching us in the round that would end the run:
+    // the answer is applied first.
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let (mut run, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    store.save(&run).expect("save");
+    let echo = Message::new_order(
+        Some(table.order_id),
+        Some(1),
+        None,
+        Action::RingOffer,
+        Some(Payload::Ring(RingPayload::Offer(offer))),
+    );
+    let event =
+        lease_wire::seal_for_peer(&echo, &table.instance, member.trade.public_key()).expect("seal");
+    let mut late = link();
+    late.deliver(vec![event]);
+    let report = step(&mut run, &mut late, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(report.handled, 1, "{:?}", report.problems);
+    assert_eq!(run.state(), RingState::Seated);
+    assert_eq!(run.order_id(), Some(table.order_id));
+    let _ = std::fs::remove_dir_all(&dir);
 }
