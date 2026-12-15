@@ -69,6 +69,12 @@ fn send_again_wait(again: u32) -> u64 {
     (RING_SEND_AGAIN_FIRST_SECS << again.min(4)).min(RING_SEND_AGAIN_MAX_SECS)
 }
 
+/// How long past the ring's expiry an offer or a slot take still waits for the instance's
+/// answer before its run ends: an answer sent in time can reach us late, after a relay outage or
+/// failed fetches. One that reached a relay while the instance was down is never read, and is
+/// never answered (#108).
+pub const RING_ANSWER_GRACE_SECS: u64 = 3_600;
+
 /// The messages a member sends again while the instance has not acted on them.
 const REPEATED: [Action; 3] = [
     Action::RingCommit,
@@ -183,6 +189,8 @@ pub struct JoinRequest {
     pub seat: RingSeat,
     /// Fee rate of our funding transaction, in sat/vB.
     pub feerate_sat_vb: u64,
+    /// When the ring expires (unix seconds), as the order showed it.
+    pub expires_at: u64,
 }
 
 /// What the edge check says of a channel that is confirmed but not active.
@@ -199,6 +207,9 @@ pub struct RingRun {
     slots: u8,
     /// Our own offer, when we created the ring.
     offer: Option<RingOffer>,
+    /// When the ring expires, as the order showed it, when we joined it (our own offer holds it
+    /// when we created the ring). None for a joiner stored before it was kept.
+    order_expires_at: Option<u64>,
     seat: RingSeat,
     order_id: Option<Uuid>,
     state: RingState,
@@ -253,6 +264,9 @@ struct RingRecord {
     open_window_secs: u64,
     slots: u8,
     offer: Option<RingOffer>,
+    /// A joiner's: when the ring expires, as the order showed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order_expires_at: Option<u64>,
     seat: RingSeat,
     order_id: Option<String>,
     state: RingState,
@@ -328,6 +342,7 @@ impl RingRun {
             terms,
             slots,
             offer: None,
+            order_expires_at: None,
             seat,
             order_id: None,
             state: RingState::Offering,
@@ -394,6 +409,7 @@ impl RingRun {
             request.seat,
         );
         run.order_id = Some(request.order_id);
+        run.order_expires_at = Some(request.expires_at);
         run.state = RingState::Joining;
         run.instance_node = request.instance_node;
         (run, message)
@@ -537,6 +553,32 @@ impl RingRun {
     /// us is not finished until our claim is paid, or the time to claim has passed.
     pub fn finished(&self) -> bool {
         self.ended() && !self.outcome_owed()
+    }
+
+    /// Ends the run when the instance never answered our offer or our slot take, an hour past
+    /// the ring's expiry ([`RING_ANSWER_GRACE_SECS`]). One that reached a relay while the
+    /// instance was down is never read, and nothing else ends `Offering` or `Joining` (#108).
+    /// Nothing is paid or locked before the roster is fixed, so nothing is lost, and by then the
+    /// instance takes neither the offer nor a take for that ring. What is still owed of the
+    /// offer or the take is dropped with it. The caller asks only in a round whose relay fetch
+    /// worked, after that round's messages: an answer sent in time is applied first. A joiner
+    /// stored before the order's expiry was kept has none, and waits for the instance as before.
+    /// True when it ended the run.
+    pub fn expire_unanswered(&mut self, now: u64) -> bool {
+        let expires_at = self
+            .offer
+            .as_ref()
+            .map(|offer| offer.expires_at)
+            .or(self.order_expires_at);
+        let unanswered = matches!(self.state, RingState::Offering | RingState::Joining);
+        match expires_at {
+            Some(at) if unanswered && now >= at.saturating_add(RING_ANSWER_GRACE_SECS) => {
+                self.state = RingState::Canceled;
+                self.unsent.clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// True once the ring is over for us (and any bond we are owed is paid), whether or not the
@@ -716,6 +758,7 @@ impl RingRun {
             open_window_secs: self.terms.open_window_secs,
             slots: self.slots,
             offer: self.offer.clone(),
+            order_expires_at: self.order_expires_at,
             seat: self.seat.clone(),
             order_id: self.order_id.map(|id| id.to_string()),
             state: self.state,
@@ -797,6 +840,7 @@ impl RingRun {
             terms,
             slots: record.slots,
             offer: record.offer,
+            order_expires_at: record.order_expires_at,
             seat: record.seat,
             order_id,
             state,

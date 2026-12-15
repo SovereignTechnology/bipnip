@@ -332,8 +332,9 @@ def mark_untaken(seller, run_id):
 
 
 def mark_unfilled(agent, run_id, deadline):
-    """Notes that a member could not join this run's ring: while the run's listing shows the
-    roster still open, the audit gives it until `deadline`."""
+    """Notes that this run's ring cannot fill (a member could not join it, or the instance never
+    answered its offer): while the run's listing shows the roster still open, the audit gives it
+    until `deadline`."""
     with runs_lock:
         for r in runs:
             if r["agent"] == agent and r["run"] == run_id:
@@ -359,6 +360,9 @@ def ring_deadline(create):
 # and how often bipnipd expires the rings that did not fill and tells their members (#99).
 RING_SLOTS_SECS = 86_400
 INSTANCE_HOUSEKEEPING_SECS = 60
+# The agent's RING_ANSWER_GRACE_SECS: a ring run whose offer or take the instance never answered
+# ends this long past the ring's expiry (#108).
+RING_ANSWER_GRACE_SECS = 3600
 
 
 def ring():
@@ -377,6 +381,9 @@ def ring():
     order = order_of(creator, run_id, "ring.list")
     if not order:
         note("ring-no-order", creator=creator, run=run_id)
+        # The instance never answered the offer (it reached a relay while the instance was down,
+        # say): nobody can join, and the run ends an hour past the ring's expiry (#108).
+        mark_unfilled(creator, run_id, created + RING_SLOTS_SECS + RING_ANSWER_GRACE_SECS + 2 * AUDIT)
         return
     seats, unfilled = [(creator, run_id)], False
     for member in members[1:]:
