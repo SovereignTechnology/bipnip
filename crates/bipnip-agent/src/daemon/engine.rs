@@ -1501,7 +1501,7 @@ impl Engine {
                 launch_buyer(run, first, &link, &self.leases).await
             }
             (Run::Ring(run), First::Ring(first)) => {
-                ring_link::launch(run, first, &link, &self.rings).await
+                ring_link::launch(run, first, &link, &self.rings, now).await
             }
             _ => {
                 return Err(ApiError::internal(

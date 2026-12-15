@@ -1616,7 +1616,7 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         instance,
         0,
     );
-    let report = launch(&mut run, &first, &dead, &store)
+    let report = launch(&mut run, &first, &dead, &store, NOW)
         .await
         .expect("launch");
     assert_eq!(report.sent, 0);
@@ -2254,7 +2254,7 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
         .await
         .expect("link");
         let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
-        let report = launch(&mut run, &first, &link, &store)
+        let report = launch(&mut run, &first, &link, &store, NOW)
             .await
             .expect("the first save held: the launch stands");
         assert_eq!(
@@ -2430,5 +2430,250 @@ async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
     assert_eq!(report.handled, 1, "{:?}", report.problems);
     assert_eq!(run.state(), RingState::Seated);
     assert_eq!(run.order_id(), Some(table.order_id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An offer or a slot take the instance has not answered goes out again after a growing wait,
+/// as it was, under its first request id: one that reached a relay while the instance was down
+/// is never read (#108). Only while the ring can still be taken: the instance answers a repeat
+/// with what its first copy made, and refuses one once the ring ended. Not once answered.
+#[tokio::test]
+async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+
+    // The creator's offer.
+    let identity = &table.members[0].identity;
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    run.note_sent(NOW, std::slice::from_ref(&first), false);
+    assert!(!run.send_again_due(NOW + FIRST - 1));
+    assert!(run.send_again_due(NOW + FIRST));
+    let again = run.repeats(identity, NOW + FIRST).expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
+    run.note_sent(NOW + FIRST, &again, true);
+    // The wait doubles, and the record survives a restart.
+    let mut run = restarted(run);
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
+    assert!(run.send_again_due(NOW + 3 * FIRST));
+    // Never from the ring's expiry on.
+    assert!(!run.send_again_due(expires_at));
+    assert!(
+        run.repeats(identity, expires_at)
+            .expect("repeats")
+            .is_empty()
+    );
+    // Answered: nothing more.
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer,
+    };
+    table.deliver(&mut run, 0, echo).await.expect("echo");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(!run.send_again_due(NOW + 3 * FIRST));
+    assert!(
+        run.repeats(identity, NOW + 3 * FIRST)
+            .expect("repeats")
+            .is_empty()
+    );
+
+    // A joiner's take.
+    let member = &table.members[1];
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: member.seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (mut run, take) = RingRun::join(instance, request.clone());
+    run.note_sent(NOW, std::slice::from_ref(&take), false);
+    assert!(!run.send_again_due(NOW + FIRST - 1));
+    assert!(run.send_again_due(NOW + FIRST));
+    let again = run.repeats(&member.identity, NOW + FIRST).expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
+    run.note_sent(NOW + FIRST, &again, true);
+    let mut run = restarted(run);
+    assert!(run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(expires_at));
+    assert!(
+        run.repeats(&member.identity, expires_at)
+            .expect("repeats")
+            .is_empty()
+    );
+    // A seat is signed anew each time it is made: the instance echoes the one we sent.
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat.clone(),
+    };
+    table.deliver(&mut run, 1, ack).await.expect("ack");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(!run.send_again_due(NOW + 3 * FIRST));
+
+    // A joiner stored before the order's expiry was kept knows no end to the ring: it waits for
+    // the instance, as before.
+    let (run, _) = RingRun::join(instance, request);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&run.to_json().expect("json")).expect("value");
+    json.as_object_mut()
+        .expect("object")
+        .remove("order_expires_at");
+    let run = RingRun::from_json(&json.to_string()).expect("an old joiner");
+    assert!(!run.send_again_due(NOW + FIRST));
+}
+
+/// The answer to a repeat of our offer or our take, once the first answer seated us, is the
+/// same answer again: it is handled, and changes nothing. Held as out of order, it would be read
+/// again at every step for as long as the ring runs (#108).
+#[tokio::test]
+async fn the_answer_to_a_repeated_offer_or_take_is_handled_once_seated() {
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    // A seat is signed anew each time it is made: the instance echoes the one we sent.
+    let offer = table.offer(2);
+    let (mut creator, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer: offer.clone(),
+    };
+    for answer in ["the echo", "the echo again"] {
+        assert!(
+            table
+                .deliver(&mut creator, 0, echo.clone())
+                .await
+                .expect(answer)
+                .is_empty()
+        );
+        assert_eq!(creator.state(), RingState::Seated);
+        assert_eq!(creator.order_id(), Some(table.order_id));
+    }
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: table.members[1].seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at: NOW + 86_400,
+    };
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat.clone(),
+    };
+    let (mut joiner, _) = RingRun::join(instance, request);
+    for answer in ["the ack", "the ack again"] {
+        assert!(
+            table
+                .deliver(&mut joiner, 1, ack.clone())
+                .await
+                .expect(answer)
+                .is_empty()
+        );
+        assert_eq!(joiner.state(), RingState::Seated);
+    }
+
+    // Another order for our offer is not an answer to it, nor another seat's ack.
+    let other = RingIncoming::Offered {
+        order_id: Uuid::new_v4(),
+        request_id: Some(1),
+        offer,
+    };
+    assert!(table.deliver(&mut creator, 0, other).await.is_err());
+    assert_eq!(creator.order_id(), Some(table.order_id));
+    let someone_else = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: table.members[0].seat(),
+    };
+    assert!(table.deliver(&mut joiner, 1, someone_else).await.is_err());
+}
+
+/// A step sends an unanswered offer again after the wait from when the launch sent it, and not
+/// before: the launch keeps the time (#108).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_an_unanswered_offer_again_after_the_wait_from_its_launch() {
+    use std::time::Duration;
+
+    use mostro_core::prelude::unwrap_message_nip44;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Filter, Kind};
+
+    use crate::lease::link::Link;
+    use crate::relay::connected;
+    use crate::ring::link::{launch, step};
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-offer-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        instance,
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+
+    let report = launch(&mut run, &first, &link, &store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(report.sent, 1);
+    let mut sent = Vec::new();
+    for now in [
+        NOW + 1,
+        NOW + RING_SEND_AGAIN_FIRST_SECS - 1,
+        NOW + RING_SEND_AGAIN_FIRST_SECS,
+        NOW + RING_SEND_AGAIN_FIRST_SECS + 1,
+    ] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 0, 1, 0]);
+    assert_eq!(run.state(), RingState::Offering);
+
+    // The instance finds the same offer twice, under one request id.
+    let client = connected(&relays).await.expect("connect");
+    let events = client
+        .fetch_events(
+            Filter::new()
+                .kind(Kind::PrivateDirectMessage)
+                .pubkey(instance),
+        )
+        .timeout(Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        let opened = unwrap_message_nip44(event, &table.instance)
+            .expect("unwrap")
+            .expect("for the instance");
+        let kind = opened.message.get_inner_message_kind();
+        assert_eq!(kind.action, Action::RingOffer);
+        assert_eq!(kind.request_id, Some(1));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

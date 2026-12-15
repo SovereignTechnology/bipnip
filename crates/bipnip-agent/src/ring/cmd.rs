@@ -121,7 +121,7 @@ pub async fn create(
 ) -> Result<(RingRun, Link), String> {
     let (mut ring, first, link) = prepare_create(session, params).await?;
     let store = store(session.config)?;
-    let report = launch(&mut ring, &first, &link, &store)
+    let report = launch(&mut ring, &first, &link, &store, unix_now())
         .await
         .map_err(|e| e.to_string())?;
     note_unsent(&report, "the ring");
@@ -174,7 +174,7 @@ pub async fn prepare_create(
 pub async fn join(session: &Session<'_>, params: JoinParams) -> Result<(RingRun, Link), String> {
     let (mut ring, first, link) = prepare_join(session, params).await?;
     let store = store(session.config)?;
-    let report = launch(&mut ring, &first, &link, &store)
+    let report = launch(&mut ring, &first, &link, &store, unix_now())
         .await
         .map_err(|e| e.to_string())?;
     note_unsent(&report, "the take");

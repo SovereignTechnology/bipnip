@@ -76,6 +76,13 @@ Mostro protocol v2 messages with these actions; all but the first carry the orde
 
 A `cancel` from the creator withdraws a ring whose slots are not full; from a member it gives its slot back.
 
+A creator with no answer to its `ring-offer`, or a member with none to its `take-ring-slot`, sends it again
+while the ring can be taken: unchanged, from the same identity and trade key, under the same request id. An
+instance that was down when the first copy reached the relays never reads it. The instance answers a repeat
+with what its first copy made, the same order or the same seat, so a repeat never makes a second ring or
+takes a second seat. It refuses one (`not_allowed_by_status`) once the ring has ended, or was never filled
+and has expired. One that never gets an answer gives up an hour after the ring's expiry.
+
 ## Flow
 
 1. **Offer.** The creator sends `ring-offer`. The instance checks the terms and that the creator's node binds
