@@ -189,7 +189,7 @@ log "AGENT E2E PASS: init, bind, publish, verify, revoke against a real LND node
 # completion invoice (#10), the vetting of nodes (#11), the instance's outcomes (#12), Mostro v0.20.3 (#13),
 # bond verdicts that wait some blocks past the window (#15), sealed preimages (#18), and an offer sent
 # again that gets its first order back (#20).
-BIPNIPD_REV=c045ca9273d6eabc2de04d24970aad643cc47fb5
+BIPNIPD_REV=3fa8a9e942fd8ae442168149f7cc0fe8f0bde681
 log "build the instance (bipnipd ${BIPNIPD_REV:0:12})"
 git clone --quiet https://github.com/SovereignTechnology/bipnipd "$W/bipnipd"
 git -C "$W/bipnipd" checkout --quiet "$BIPNIPD_REV"

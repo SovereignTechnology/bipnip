@@ -39,7 +39,7 @@ HOLD_V=v0.3.3
 HOLD_SHA=f9d916430fb70a3d75089f2d1b88d5d71d4987ef79933035978c1f44aab84be5
 LDK_SERVER_REV=d7e7a2e708664af922c53c786ad6a5df622f5dd8
 # The instance: the same revision run-lnd.sh uses.
-BIPNIPD_REV=c045ca9273d6eabc2de04d24970aad643cc47fb5
+BIPNIPD_REV=3fa8a9e942fd8ae442168149f7cc0fe8f0bde681
 
 log "tools"
 export DEBIAN_FRONTEND=noninteractive
