@@ -83,6 +83,12 @@ with what its first copy made, the same order or the same seat, so a repeat neve
 takes a second seat. It refuses one (`not_allowed_by_status`) once the ring has ended, or was never filled
 and has expired. One that never gets an answer gives up an hour after the ring's expiry.
 
+A creator or member that is seated but has no `ring-roster` yet keeps sending its offer or take the same way
+while the ring can be taken. The instance sends each roster once, when the ring fills. A roster sent while
+the instance was stopping is lost. So while the ring collects commits, the instance answers a repeat from a
+member that has not signed with the roster again, unchanged. A member that already has that roster ignores
+the copy.
+
 ## Flow
 
 1. **Offer.** The creator sends `ring-offer`. The instance checks the terms and that the creator's node binds

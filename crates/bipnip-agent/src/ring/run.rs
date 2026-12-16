@@ -452,7 +452,7 @@ impl RingRun {
     }
 
     /// What the instance must still act on at `now` of what this member sent: its offer or its
-    /// take until the instance answers it, its commit while no bond invoice shows the instance
+    /// take until the instance answers it and the roster is in, its commit while no bond invoice shows the instance
     /// holds every commit, its channel report until the next member's verification comes back,
     /// and its own verification while the ring is open. The offer and the take only before the
     /// ring's expiry: the instance answers a repeat with what its first copy made, and refuses
@@ -474,6 +474,12 @@ impl RingRun {
         match self.state {
             RingState::Offering if takeable && self.offer.is_some() => vec![Action::RingOffer],
             RingState::Joining if takeable => vec![Action::TakeRingSlot],
+            // Seated, and the roster not in: the instance sends it from memory once, and again
+            // with its answer to a repeat (bipnipd #21). The creator's repeat is its offer.
+            RingState::Seated if takeable && self.roster.is_none() => match self.offer {
+                Some(_) => vec![Action::RingOffer],
+                None => vec![Action::TakeRingSlot],
+            },
             RingState::Committed if self.bond.is_none() => vec![Action::RingCommit],
             RingState::Open if window_open => {
                 let mut owed = Vec::new();
@@ -1005,6 +1011,11 @@ impl RingRun {
             // The answer to a repeat of our take, after the first one seated us: the same
             // answer, already applied (#108).
             (RingIncoming::SeatTaken { seat, .. }, _) if seat == self.seat => Ok(Vec::new()),
+            // The roster again, sent with the answer to a repeat; the first may have crossed the
+            // repeat. Already applied (#108).
+            (RingIncoming::Roster { roster, .. }, _) if self.roster.as_ref() == Some(&roster) => {
+                Ok(Vec::new())
+            }
             (RingIncoming::Roster { roster, .. }, RingState::Seated) => {
                 let (ring, keys) = roster.check(now)?;
                 let own = self.seat.node_key()?;

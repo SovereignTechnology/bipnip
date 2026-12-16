@@ -2436,7 +2436,9 @@ async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
 /// An offer or a slot take the instance has not answered goes out again after a growing wait,
 /// as it was, under its first request id: one that reached a relay while the instance was down
 /// is never read (#108). Only while the ring can still be taken: the instance answers a repeat
-/// with what its first copy made, and refuses one once the ring ended. Not once answered.
+/// with what its first copy made, and refuses one once the ring ended. Once answered, it goes
+/// on until the roster is in: the instance sends the roster from memory once, and sends it
+/// again with its answer to a repeat. Not once the roster is in.
 #[tokio::test]
 async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken() {
     const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
@@ -2473,6 +2475,19 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     };
     table.deliver(&mut run, 0, echo).await.expect("echo");
     assert_eq!(run.state(), RingState::Seated);
+    // Seated, with no roster yet: the offer still goes out at its next wait, until the expiry.
+    assert!(run.send_again_due(NOW + 3 * FIRST));
+    let again = run.repeats(identity, NOW + 3 * FIRST).expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
+    assert!(!run.send_again_due(expires_at));
+    // The roster is in: the run signs, and its offer is owed no more.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 0, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW + 3 * FIRST, &commit, false);
     assert!(!run.send_again_due(NOW + 3 * FIRST));
     assert!(
         run.repeats(identity, NOW + 3 * FIRST)
@@ -2516,7 +2531,24 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     };
     table.deliver(&mut run, 1, ack).await.expect("ack");
     assert_eq!(run.state(), RingState::Seated);
+    assert!(run.send_again_due(NOW + 3 * FIRST));
+    let again = run
+        .repeats(&member.identity, NOW + 3 * FIRST)
+        .expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 1, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW + 3 * FIRST, &commit, false);
     assert!(!run.send_again_due(NOW + 3 * FIRST));
+    assert!(
+        run.repeats(&member.identity, NOW + 3 * FIRST)
+            .expect("repeats")
+            .is_empty()
+    );
 
     // A joiner stored before the order's expiry was kept knows no end to the ring: it waits for
     // the instance, as before.
@@ -2531,8 +2563,10 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
 }
 
 /// The answer to a repeat of our offer or our take, once the first answer seated us, is the
-/// same answer again: it is handled, and changes nothing. Held as out of order, it would be read
-/// again at every step for as long as the ring runs (#108).
+/// same answer again: it is handled, and changes nothing. So is the roster again, which the
+/// instance sends with that answer while we have not signed: a repeat and the first roster can
+/// cross. Held as out of order, either would be read again at every step for as long as the
+/// ring runs (#108).
 #[tokio::test]
 async fn the_answer_to_a_repeated_offer_or_take_is_handled_once_seated() {
     let table = Table::new(2);
@@ -2598,6 +2632,31 @@ async fn the_answer_to_a_repeated_offer_or_take_is_handled_once_seated() {
         seat: table.members[0].seat(),
     };
     assert!(table.deliver(&mut joiner, 1, someone_else).await.is_err());
+
+    // The roster: we sign once. The same roster again changes nothing; another is no answer.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table
+        .deliver(&mut joiner, 1, roster.clone())
+        .await
+        .expect("the roster");
+    assert_eq!(commit.len(), 1, "one commit");
+    assert_eq!(joiner.state(), RingState::Committed);
+    assert!(
+        table
+            .deliver(&mut joiner, 1, roster)
+            .await
+            .expect("the roster again")
+            .is_empty()
+    );
+    assert_eq!(joiner.state(), RingState::Committed);
+    let reordered = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[1, 0]),
+    };
+    assert!(table.deliver(&mut joiner, 1, reordered).await.is_err());
 }
 
 /// A step sends an unanswered offer again after the wait from when the launch sent it, and not
