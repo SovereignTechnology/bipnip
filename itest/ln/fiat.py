@@ -31,6 +31,9 @@ DB = os.environ["INSTANCE_DB"]
 LNC = {"seller": shlex.split(os.environ["LNC_SELLER"]), "buyer": shlex.split(os.environ["LNC_BUYER"])}
 SATS = 20000
 STEP_SECS = 300
+SOLVER_TRIES = 3  # requests to add the solver, each checked in the instance's database (#111)
+SOLVER_SETTLE_SECS = 10  # how long a failed add is given to show up there before it goes again
+SETUP_SECS = 240  # all of `setup`, identities and every try at the add: inside soak's 300 s limit
 
 
 def log(text):
@@ -62,9 +65,9 @@ def cli(who, *args, json_out=True, admin_nsec=None, timeout=120):
     return done.returncode, doc, done.stdout + done.stderr
 
 
-def ok(who, *args):
+def ok(who, *args, timeout=120):
     """A JSON command that must succeed; returns its data."""
-    code, doc, text = cli(who, *args)
+    code, doc, text = cli(who, *args, timeout=timeout)
     if code != 0 or not doc or doc.get("status") != "ok":
         raise Fail(f"{who}: mostro-cli {' '.join(args)} failed ({code}): {text.strip()[-600:]}")
     return doc.get("data") or {}
@@ -276,16 +279,50 @@ class Trade:
             raise Fail(f"{self.name}: the buyer was paid on a canceled trade")
 
 
+def solver_stored(key):
+    """True when the instance's own database has `key` (hex) as a solver (read-only)."""
+    try:
+        with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10) as db:
+            row = db.execute("SELECT is_solver FROM users WHERE pubkey = ?", (key,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] == 1
+
+
 def setup():
+    # Every step fits in SETUP_SECS, so setup fails on its own, saying where, before the caller's
+    # limit ends it.
+    deadline = time.time() + SETUP_SECS
     for who in ("seller", "buyer", "solver"):
-        ok(who, "identity", "init")
+        if deadline - time.time() < 1:
+            raise Fail(f"{who}: no time left for identity init within {SETUP_SECS} s")
+        ok(who, "identity", "init", timeout=min(120, deadline - time.time()))
     # The daemon's own key adds a solver (what Mostro's admin flow does); the solver then works
-    # disputes with its own key.
-    code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
-                        admin_nsec=os.environ["INSTANCE_NSEC"])
-    if code != 0 or "added" not in text.lower():
-        raise Fail(f"the instance's key could not add a solver: {text.strip()[-600:]}")
-    log("identities made; the solver is added")
+    # disputes with its own key. mostro-cli can miss the instance's confirmation of the add (#111),
+    # and the instance stays silent when asked to add a solver it has: as for a trade (#63), what
+    # the instance did is read in its database before the request goes again.
+    # SOLVER_PUB is hex, as test-key prints it and as the instance stores it.
+    solver = os.environ["SOLVER_PUB"].strip().lower()
+    if len(solver) != 64 or any(c not in "0123456789abcdef" for c in solver):
+        raise Fail("SOLVER_PUB is not a hex public key")
+    text, tries = "", 0
+    while tries < SOLVER_TRIES and deadline - time.time() >= 1:
+        tries += 1
+        code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
+                            admin_nsec=os.environ["INSTANCE_NSEC"], timeout=min(120, deadline - time.time()))
+        if code == 0 and "added" in text.lower():
+            log("identities made; the solver is added")
+            return
+        settle = min(time.time() + SOLVER_SETTLE_SECS, deadline)
+        while not solver_stored(solver) and time.time() < settle:
+            time.sleep(min(1, SOLVER_SETTLE_SECS))
+        if solver_stored(solver):
+            log(f"the instance stored the solver; its confirmation did not reach mostro-cli (try {tries})")
+            log("identities made; the solver is added")
+            return
+        log(f"the solver is not stored after try {tries}: {text.strip()[-200:]}")
+    raise Fail(f"the instance's key could not add a solver in {tries} tries within {SETUP_SECS} s: "
+               f"{text.strip()[-600:]}")
 
 
 def sell():
