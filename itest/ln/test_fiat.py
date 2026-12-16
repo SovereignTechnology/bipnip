@@ -17,8 +17,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# NIP-19's own example key.
-NPUB = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+# The solver's public key as test-key prints it (hex), which is how the instance stores it too.
 HEX = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
 LOST = "Solver was NOT added: no confirmation from Mostro (Timeout waiting for DM event)."
 
@@ -61,7 +60,7 @@ def load_fiat(work, plan):
     stub.chmod(0o755)
     os.environ.update({
         "W": str(work), "MCLI": str(stub), "INSTANCE_DB": str(db), "INSTANCE_NSEC": "unused",
-        "SOLVER_PUB": NPUB, "LNC_SELLER": "false", "LNC_BUYER": "false",
+        "SOLVER_PUB": HEX, "LNC_SELLER": "false", "LNC_BUYER": "false",
         "STUB_SOLVER_HEX": HEX, "STUB_LOST": LOST,
     })
     spec = importlib.util.spec_from_file_location("fiat_under_test", HERE / "fiat.py")
@@ -75,11 +74,19 @@ def adds(work):
     return len((work / "adds").read_text().split())
 
 
-def check_an_npub_reads_as_its_hex_key():
-    """The solver's npub, as the instance stores it: hex (NIP-19's example)."""
+def check_a_solver_key_that_is_not_hex_fails_the_setup():
+    """SOLVER_PUB is the hex test-key prints: anything else fails setup before any request."""
     with tempfile.TemporaryDirectory() as tmp:
-        fiat = load_fiat(Path(tmp), ["store-ok"])
-        assert fiat.npub_hex(NPUB) == HEX, fiat.npub_hex(NPUB)
+        work = Path(tmp)
+        fiat = load_fiat(work, ["store-ok"])
+        os.environ["SOLVER_PUB"] = "npub1" + "q" * 58
+        try:
+            fiat.setup()
+        except fiat.Fail as e:
+            assert "not a hex public key" in str(e), e
+        else:
+            raise AssertionError("setup passed with a solver key that is not hex")
+        assert not (work / "adds").exists(), "a request went out"
 
 
 def check_a_solver_added_is_set_up_once():
@@ -127,7 +134,7 @@ def check_a_solver_never_added_fails_the_setup():
 
 if __name__ == "__main__":
     failed = 0
-    for check in (check_an_npub_reads_as_its_hex_key, check_a_solver_added_is_set_up_once,
+    for check in (check_a_solver_key_that_is_not_hex_fails_the_setup, check_a_solver_added_is_set_up_once,
                   check_a_lost_confirmation_is_read_from_the_instances_database,
                   check_a_request_never_read_goes_again, check_a_solver_never_added_fails_the_setup):
         try:

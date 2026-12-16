@@ -278,24 +278,6 @@ class Trade:
             raise Fail(f"{self.name}: the buyer was paid on a canceled trade")
 
 
-def npub_hex(npub):
-    """The key of an npub (NIP-19, bech32) in hex, as the instance stores it. The checksum is not
-    checked: the npub comes from this harness's own key maker."""
-    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    hrp, _, data = npub.strip().lower().rpartition("1")
-    if hrp != "npub" or len(data) <= 6 or any(c not in charset for c in data):
-        raise Fail("SOLVER_PUB is not an npub")
-    acc, bits, key = 0, 0, bytearray()
-    for value in (charset.index(c) for c in data[:-6]):
-        acc, bits = ((acc << 5) | value) & 0xFFFF, bits + 5
-        while bits >= 8:
-            bits -= 8
-            key.append((acc >> bits) & 0xFF)
-    if len(key) != 32:
-        raise Fail("SOLVER_PUB is not a 32-byte key")
-    return key.hex()
-
-
 def solver_stored(key):
     """True when the instance's own database has `key` (hex) as a solver (read-only)."""
     try:
@@ -313,7 +295,10 @@ def setup():
     # disputes with its own key. mostro-cli can miss the instance's confirmation of the add (#111),
     # and the instance stays silent when asked to add a solver it has: as for a trade (#63), what
     # the instance did is read in its database before the request goes again.
-    solver = npub_hex(os.environ["SOLVER_PUB"])
+    # SOLVER_PUB is hex, as test-key prints it and as the instance stores it.
+    solver = os.environ["SOLVER_PUB"].strip().lower()
+    if len(solver) != 64 or any(c not in "0123456789abcdef" for c in solver):
+        raise Fail("SOLVER_PUB is not a hex public key")
     for attempt in range(1, SOLVER_TRIES + 1):
         code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
                             admin_nsec=os.environ["INSTANCE_NSEC"])
