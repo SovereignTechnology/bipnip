@@ -452,13 +452,13 @@ impl RingRun {
     }
 
     /// What the instance must still act on at `now` of what this member sent: its offer or its
-    /// take until the instance answers it and the roster is in, its commit while no bond invoice shows the instance
-    /// holds every commit, its channel report until the next member's verification comes back,
-    /// and its own verification while the ring is open. The offer and the take only before the
-    /// ring's expiry: the instance answers a repeat with what its first copy made, and refuses
-    /// one once the ring ended (#108). A joiner stored before the order's expiry was kept knows
-    /// none, and does not send its take again. Edge reports only before the window ends: the
-    /// instance refuses them after it.
+    /// take until the instance answers it and the roster is in, its commit while no bond invoice
+    /// shows the instance holds every commit, its channel report until the next member's
+    /// verification comes back, and its own verification while the ring is open. The offer and
+    /// the take only before the ring's expiry: the instance answers a repeat with what its first
+    /// copy made, and refuses one once the ring ended (#108). A joiner stored before the order's
+    /// expiry was kept knows none, and does not send its take again. Edge reports only before
+    /// the window ends: the instance refuses them after it.
     fn owed_to_instance(&self, now: u64) -> Vec<Action> {
         let window_open = self
             .roster
