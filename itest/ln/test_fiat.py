@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Checks of fiat.py's setup without an instance, nodes or relays, in a scratch work directory (#111).
+Standard library only; run where tests run (Kata):
+
+    kata-run --cwd ~/Projects/bipnip -- python3 itest/ln/test_fiat.py
+
+A stand-in mostro-cli answers every identity command, and answers `admaddsolver` the way the
+check asks: it stores the solver in a scratch copy of the instance's `users` table, or does not,
+and reports success or the lost confirmation that upstream mostro-cli prints.
+"""
+
+import importlib.util
+import os
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# NIP-19's own example key.
+NPUB = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+HEX = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+LOST = "Solver was NOT added: no confirmation from Mostro (Timeout waiting for DM event)."
+
+STUB = r'''#!/usr/bin/env python3
+import os, sqlite3, sys, time
+w = os.environ["W"]
+args = [a for a in sys.argv[1:] if a not in ("--output", "json")]
+if args[:1] != ["admaddsolver"]:
+    print('{"status": "ok", "data": {}}')
+    sys.exit(0)
+calls = os.path.join(w, "adds")
+n = len(open(calls).read().split()) + 1 if os.path.exists(calls) else 1
+open(calls, "a").write(f"{n}\n")
+plan = open(os.path.join(w, "plan")).read().split()
+step = plan[min(n, len(plan)) - 1]  # store-lost | lost | store-ok
+with sqlite3.connect(os.environ["INSTANCE_DB"]) as db:
+    there = db.execute("SELECT 1 FROM users WHERE pubkey = ?", (os.environ["STUB_SOLVER_HEX"],)).fetchone()
+    if step.startswith("store") and not there:
+        db.execute("INSERT INTO users (pubkey, is_solver, category, created_at) VALUES (?, 1, 2, ?)",
+                   (os.environ["STUB_SOLVER_HEX"], int(time.time())))
+if step.endswith("ok") and not there:
+    print("Solver added successfully")
+    sys.exit(0)
+print(os.environ["STUB_LOST"])
+sys.exit(1)
+'''
+
+
+def load_fiat(work, plan):
+    """fiat.py as a module, its environment pointed at `work`, with a stand-in mostro-cli that
+    follows `plan`: one word per `admaddsolver` call, the last one repeated."""
+    db = work / "mostro.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE users (pubkey char(64) primary key not null, is_admin integer not null "
+                     "default 0, is_solver integer not null default 0, category integer not null default 0, "
+                     "created_at integer not null)")
+    (work / "plan").write_text(" ".join(plan))
+    stub = work / "mostro-cli"
+    stub.write_text(STUB)
+    stub.chmod(0o755)
+    os.environ.update({
+        "W": str(work), "MCLI": str(stub), "INSTANCE_DB": str(db), "INSTANCE_NSEC": "unused",
+        "SOLVER_PUB": NPUB, "LNC_SELLER": "false", "LNC_BUYER": "false",
+        "STUB_SOLVER_HEX": HEX, "STUB_LOST": LOST,
+    })
+    spec = importlib.util.spec_from_file_location("fiat_under_test", HERE / "fiat.py")
+    fiat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fiat)
+    fiat.SOLVER_SETTLE_SECS = 0.2
+    return fiat
+
+
+def adds(work):
+    return len((work / "adds").read_text().split())
+
+
+def check_an_npub_reads_as_its_hex_key():
+    """The solver's npub, as the instance stores it: hex (NIP-19's example)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        fiat = load_fiat(Path(tmp), ["store-ok"])
+        assert fiat.npub_hex(NPUB) == HEX, fiat.npub_hex(NPUB)
+
+
+def check_a_solver_added_is_set_up_once():
+    """The instance adds the solver and its confirmation comes: one request."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fiat = load_fiat(work, ["store-ok"])
+        fiat.setup()
+        assert adds(work) == 1, adds(work)
+
+
+def check_a_lost_confirmation_is_read_from_the_instances_database():
+    """Run 9 (#111): the instance stored the solver and mostro-cli never saw its answer. Setup is
+    done, and the request does not go again: a second add of the same solver fails in the instance,
+    which stays silent on it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fiat = load_fiat(work, ["store-lost"])
+        fiat.setup()
+        assert adds(work) == 1, adds(work)
+
+
+def check_a_request_never_read_goes_again():
+    """The instance never read the first request (nothing stored): it goes again, and lands."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fiat = load_fiat(work, ["lost", "store-ok"])
+        fiat.setup()
+        assert adds(work) == 2, adds(work)
+
+
+def check_a_solver_never_added_fails_the_setup():
+    """Nothing stored after every try: setup fails, and says why."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fiat = load_fiat(work, ["lost"])
+        try:
+            fiat.setup()
+        except fiat.Fail as e:
+            assert "could not add a solver" in str(e), e
+        else:
+            raise AssertionError("setup passed without a solver")
+        assert adds(work) == fiat.SOLVER_TRIES, adds(work)
+
+
+if __name__ == "__main__":
+    failed = 0
+    for check in (check_an_npub_reads_as_its_hex_key, check_a_solver_added_is_set_up_once,
+                  check_a_lost_confirmation_is_read_from_the_instances_database,
+                  check_a_request_never_read_goes_again, check_a_solver_never_added_fails_the_setup):
+        try:
+            check()
+            print(f"ok   {check.__name__}", flush=True)
+        except Exception as e:  # report every check, then fail
+            failed += 1
+            print(f"FAIL {check.__name__}: {type(e).__name__}: {e}", flush=True)
+    print("FIAT CHECKS PASS" if not failed else f"FIAT CHECKS FAIL: {failed}", flush=True)
+    sys.exit(1 if failed else 0)

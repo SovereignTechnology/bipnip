@@ -31,6 +31,8 @@ DB = os.environ["INSTANCE_DB"]
 LNC = {"seller": shlex.split(os.environ["LNC_SELLER"]), "buyer": shlex.split(os.environ["LNC_BUYER"])}
 SATS = 20000
 STEP_SECS = 300
+SOLVER_TRIES = 3  # requests to add the solver, each checked in the instance's database (#111)
+SOLVER_SETTLE_SECS = 10  # how long a failed add is given to show up there before it goes again
 
 
 def log(text):
@@ -276,15 +278,56 @@ class Trade:
             raise Fail(f"{self.name}: the buyer was paid on a canceled trade")
 
 
+def npub_hex(npub):
+    """The key of an npub (NIP-19, bech32) in hex, as the instance stores it. The checksum is not
+    checked: the npub comes from this harness's own key maker."""
+    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    hrp, _, data = npub.strip().lower().rpartition("1")
+    if hrp != "npub" or len(data) <= 6 or any(c not in charset for c in data):
+        raise Fail("SOLVER_PUB is not an npub")
+    acc, bits, key = 0, 0, bytearray()
+    for value in (charset.index(c) for c in data[:-6]):
+        acc, bits = ((acc << 5) | value) & 0xFFFF, bits + 5
+        while bits >= 8:
+            bits -= 8
+            key.append((acc >> bits) & 0xFF)
+    if len(key) != 32:
+        raise Fail("SOLVER_PUB is not a 32-byte key")
+    return key.hex()
+
+
+def solver_stored(key):
+    """True when the instance's own database has `key` (hex) as a solver (read-only)."""
+    try:
+        with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10) as db:
+            row = db.execute("SELECT is_solver FROM users WHERE pubkey = ?", (key,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] == 1
+
+
 def setup():
     for who in ("seller", "buyer", "solver"):
         ok(who, "identity", "init")
     # The daemon's own key adds a solver (what Mostro's admin flow does); the solver then works
-    # disputes with its own key.
-    code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
-                        admin_nsec=os.environ["INSTANCE_NSEC"])
-    if code != 0 or "added" not in text.lower():
-        raise Fail(f"the instance's key could not add a solver: {text.strip()[-600:]}")
+    # disputes with its own key. mostro-cli can miss the instance's confirmation of the add (#111),
+    # and the instance stays silent when asked to add a solver it has: as for a trade (#63), what
+    # the instance did is read in its database before the request goes again.
+    solver = npub_hex(os.environ["SOLVER_PUB"])
+    for attempt in range(1, SOLVER_TRIES + 1):
+        code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
+                            admin_nsec=os.environ["INSTANCE_NSEC"])
+        if code == 0 and "added" in text.lower():
+            break
+        settle = time.time() + SOLVER_SETTLE_SECS
+        while not solver_stored(solver) and time.time() < settle:
+            time.sleep(min(1, SOLVER_SETTLE_SECS))
+        if solver_stored(solver):
+            log(f"the instance stored the solver; its confirmation did not reach mostro-cli (try {attempt})")
+            break
+        log(f"the solver is not stored after try {attempt}: {text.strip()[-200:]}")
+    else:
+        raise Fail(f"the instance's key could not add a solver in {SOLVER_TRIES} tries: {text.strip()[-600:]}")
     log("identities made; the solver is added")
 
 
