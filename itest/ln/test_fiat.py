@@ -14,6 +14,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,7 +33,9 @@ calls = os.path.join(w, "adds")
 n = len(open(calls).read().split()) + 1 if os.path.exists(calls) else 1
 open(calls, "a").write(f"{n}\n")
 plan = open(os.path.join(w, "plan")).read().split()
-step = plan[min(n, len(plan)) - 1]  # store-lost | lost | store-ok
+step = plan[min(n, len(plan)) - 1]  # store-lost | lost | store-ok | hang
+if step == "hang":  # an add the instance never answers, as mostro-cli waits on it
+    time.sleep(20)
 with sqlite3.connect(os.environ["INSTANCE_DB"]) as db:
     there = db.execute("SELECT 1 FROM users WHERE pubkey = ?", (os.environ["STUB_SOLVER_HEX"],)).fetchone()
     if step.startswith("store") and not there:
@@ -132,11 +135,30 @@ def check_a_solver_never_added_fails_the_setup():
         assert adds(work) == fiat.SOLVER_TRIES, adds(work)
 
 
+def check_a_hung_add_gives_up_within_the_setup_limit():
+    """Every try hangs (#111 review): setup gives up by SOLVER_SECS, whatever the tries, so it
+    fails inside the limit soak puts on `fiat.py setup` instead of being killed by it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fiat = load_fiat(work, ["hang"])
+        fiat.SOLVER_SECS = 3
+        began = time.monotonic()
+        try:
+            fiat.setup()
+        except fiat.Fail as e:
+            assert "could not add a solver" in str(e), e
+        else:
+            raise AssertionError("setup passed without a solver")
+        took = time.monotonic() - began
+        assert took < 10, f"setup took {took:.0f} s, past its {fiat.SOLVER_SECS} s limit"
+
+
 if __name__ == "__main__":
     failed = 0
     for check in (check_a_solver_key_that_is_not_hex_fails_the_setup, check_a_solver_added_is_set_up_once,
                   check_a_lost_confirmation_is_read_from_the_instances_database,
-                  check_a_request_never_read_goes_again, check_a_solver_never_added_fails_the_setup):
+                  check_a_request_never_read_goes_again, check_a_solver_never_added_fails_the_setup,
+                  check_a_hung_add_gives_up_within_the_setup_limit):
         try:
             check()
             print(f"ok   {check.__name__}", flush=True)

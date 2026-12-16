@@ -33,6 +33,7 @@ SATS = 20000
 STEP_SECS = 300
 SOLVER_TRIES = 3  # requests to add the solver, each checked in the instance's database (#111)
 SOLVER_SETTLE_SECS = 10  # how long a failed add is given to show up there before it goes again
+SOLVER_SECS = 240  # every try at the add together: inside soak's 300 s limit on `fiat.py setup`
 
 
 def log(text):
@@ -299,21 +300,27 @@ def setup():
     solver = os.environ["SOLVER_PUB"].strip().lower()
     if len(solver) != 64 or any(c not in "0123456789abcdef" for c in solver):
         raise Fail("SOLVER_PUB is not a hex public key")
-    for attempt in range(1, SOLVER_TRIES + 1):
+    # Every try, its wait and its check fit in SOLVER_SECS, so setup fails on its own before the
+    # caller's limit ends it.
+    deadline = time.time() + SOLVER_SECS
+    text, tries = "", 0
+    while tries < SOLVER_TRIES and deadline - time.time() >= 1:
+        tries += 1
         code, _, text = cli("admin", "admaddsolver", "-n", os.environ["SOLVER_PUB"], json_out=False,
-                            admin_nsec=os.environ["INSTANCE_NSEC"])
+                            admin_nsec=os.environ["INSTANCE_NSEC"], timeout=min(120, deadline - time.time()))
         if code == 0 and "added" in text.lower():
-            break
-        settle = time.time() + SOLVER_SETTLE_SECS
+            log("identities made; the solver is added")
+            return
+        settle = min(time.time() + SOLVER_SETTLE_SECS, deadline)
         while not solver_stored(solver) and time.time() < settle:
             time.sleep(min(1, SOLVER_SETTLE_SECS))
         if solver_stored(solver):
-            log(f"the instance stored the solver; its confirmation did not reach mostro-cli (try {attempt})")
-            break
-        log(f"the solver is not stored after try {attempt}: {text.strip()[-200:]}")
-    else:
-        raise Fail(f"the instance's key could not add a solver in {SOLVER_TRIES} tries: {text.strip()[-600:]}")
-    log("identities made; the solver is added")
+            log(f"the instance stored the solver; its confirmation did not reach mostro-cli (try {tries})")
+            log("identities made; the solver is added")
+            return
+        log(f"the solver is not stored after try {tries}: {text.strip()[-200:]}")
+    raise Fail(f"the instance's key could not add a solver in {tries} tries within {SOLVER_SECS} s: "
+               f"{text.strip()[-600:]}")
 
 
 def sell():
