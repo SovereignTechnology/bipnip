@@ -450,6 +450,17 @@ row = db.execute("SELECT 1 FROM liquidity_verdict_waits WHERE kind = ? AND order
 sys.exit(0 if row else 1)
 PY
 }
+# The states of the bonds a node holds (its hold invoices of that value that were paid), sorted. When
+# the take and the bond pass ask for the same bond at once, the one that loses cancels the invoice
+# it made, never paid and never sent (bipnipd `liquidity_bond::request`). Such a spare is no bond
+# and is left out; one that is not canceled shows as OPEN-SPARE.
+bonds_of() {
+  lnc "$1" listinvoices | python3 -c '
+import json, sys
+mine = [i for i in json.load(sys.stdin)["invoices"] if i["value"] == sys.argv[1]]
+spares = [i for i in mine if not i.get("htlcs") and i["state"] != "CANCELED"]
+print(sorted(i["state"] for i in mine if i.get("htlcs")) + ["OPEN-SPARE"] * len(spares))' "$2"
+}
 payments_of() { lnc "$1" listpayments --include_incomplete | python3 -c 'import json,sys; print(sorted(p["status"] for p in json.load(sys.stdin)["payments"] if p["value_sat"] == sys.argv[1]))' "$2"; }
 
 log "bonded ring: alice proposes two 271828 sat channels with a $BOND sat bond"
@@ -496,10 +507,10 @@ rows = db.execute("SELECT state, node_done, amount_sat FROM liquidity_bonds WHER
 assert sorted(rows) == [("released", 1, int(sys.argv[3]))] * 2, rows
 PY
 bonds_back() {
-  [ "$(invoices_of carol "$BOND")" = "['CANCELED', 'CANCELED']" ] || return 1
+  [ "$(bonds_of carol "$BOND")" = "['CANCELED', 'CANCELED']" ] || return 1
   for n in alice bob; do [ "$(payments_of "$n" "$BOND")" = "['FAILED']" ] || return 1; done
 }
-wait_until 60 bonds_back || { invoices_of carol "$BOND"; payments_of alice "$BOND"; payments_of bob "$BOND"; bond_dump; fail "a bond did not come back"; }
+wait_until 60 bonds_back || { bonds_of carol "$BOND"; payments_of alice "$BOND"; payments_of bob "$BOND"; bond_dump; fail "a bond did not come back"; }
 
 log "bonded ring: bob proposes another (161803 sat, 180 s to open); alice joins; bob's agent stops once its bond is paid"
 "$AGENT" --config "$W/bob.toml" ring create --capacity 161803 --slots 2 --feerate 2 --bond "$BOND" \
@@ -553,7 +564,7 @@ PY
 [ "$(payments_of alice "$BOND")" = "['FAILED', 'FAILED']" ] || { payments_of alice "$BOND"; fail "alice's second bond did not come back"; }
 [ "$(payments_of bob "$BOND")" = "['FAILED', 'SUCCEEDED']" ] || { payments_of bob "$BOND"; fail "bob's second bond was not taken"; }
 [ "$(invoices_of alice "$PAYOUT")" = "['SETTLED']" ] || { invoices_of alice "$PAYOUT"; fail "alice was not paid exactly the payout"; }
-[ "$(invoices_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'SETTLED']" ] || { invoices_of carol "$BOND"; fail "the instance's node did not settle exactly one bond"; }
+[ "$(bonds_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'SETTLED']" ] || { bonds_of carol "$BOND"; fail "the instance's node did not settle exactly one bond"; }
 lnc carol listpayments --include_incomplete | python3 -c '
 import json, sys
 bond, payout = int(sys.argv[1]), int(sys.argv[2])
@@ -619,9 +630,9 @@ assert rows == [("released", 1, int(sys.argv[3]))], rows
 PY
 lbond_back() {
   [ "$(payments_of alice "$BOND")" = "['FAILED', 'FAILED', 'FAILED']" ] || return 1
-  [ "$(invoices_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'CANCELED', 'SETTLED']" ] || return 1
+  [ "$(bonds_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'CANCELED', 'SETTLED']" ] || return 1
 }
-wait_until 60 lbond_back || { payments_of alice "$BOND"; invoices_of carol "$BOND"; lbond_dump; fail "the lease bond did not come back"; }
+wait_until 60 lbond_back || { payments_of alice "$BOND"; bonds_of carol "$BOND"; lbond_dump; fail "the lease bond did not come back"; }
 
 log "bonded lease: another; alice's agent is stopped once bob has opened the channel"
 "$AGENT" --config "$W/bob.toml" lease offer --min-capacity 300000 --max-capacity 1000000 \
@@ -668,11 +679,11 @@ PY
 lbond_taken() {
   [ "$(payments_of alice "$BOND")" = "['FAILED', 'FAILED', 'FAILED', 'SUCCEEDED']" ] || return 1
   [ "$(invoices_of bob "$PAYOUT")" = "['SETTLED']" ] || return 1
-  [ "$(invoices_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'CANCELED', 'SETTLED', 'SETTLED']" ] || return 1
+  [ "$(bonds_of carol "$BOND")" = "['CANCELED', 'CANCELED', 'CANCELED', 'CANCELED', 'SETTLED', 'SETTLED']" ] || return 1
   # Paid the bond, bob gave alice's upfront payment back: nothing of hers is still locked.
   lnc alice listpayments --include_incomplete | python3 -c 'import json,sys; sys.exit(any(p["status"] == "IN_FLIGHT" for p in json.load(sys.stdin)["payments"]))'
 }
-wait_until 60 lbond_taken || { payments_of alice "$BOND"; invoices_of bob "$PAYOUT"; invoices_of carol "$BOND"; lbond_dump; fail "the nodes do not show the lease bond taken and paid on"; }
+wait_until 60 lbond_taken || { payments_of alice "$BOND"; invoices_of bob "$PAYOUT"; bonds_of carol "$BOND"; lbond_dump; fail "the nodes do not show the lease bond taken and paid on"; }
 lnc carol listpayments --include_incomplete | python3 -c '
 import json, sys
 bond, payout = int(sys.argv[1]), int(sys.argv[2])
