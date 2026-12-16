@@ -76,7 +76,9 @@ fn send_again_wait(again: u32) -> u64 {
 pub const RING_ANSWER_GRACE_SECS: u64 = 3_600;
 
 /// The messages a member sends again while the instance has not acted on them.
-const REPEATED: [Action; 3] = [
+const REPEATED: [Action; 5] = [
+    Action::RingOffer,
+    Action::TakeRingSlot,
     Action::RingCommit,
     Action::RingEdgeOpened,
     Action::RingEdgeVerified,
@@ -427,9 +429,9 @@ impl RingRun {
     }
 
     /// Records that `messages` reached a relay at `now` (unix seconds): `again` when they were
-    /// repeats ([`Self::repeats`]), otherwise new messages. The commit, the channel report and
-    /// the verification each keep their own time; nothing else is sent again, so nothing else is
-    /// kept. Stored with the run.
+    /// repeats ([`Self::repeats`]), otherwise new messages. The offer, the take, the commit, the
+    /// channel report and the verification each keep their own time; nothing else is sent
+    /// again, so nothing else is kept. Stored with the run.
     pub fn note_sent(&mut self, now: u64, messages: &[Message], again: bool) {
         for message in messages {
             let action = message.get_inner_message_kind().action.clone();
@@ -449,17 +451,35 @@ impl RingRun {
         }
     }
 
-    /// What the instance must still act on at `now` of what this member sent: its commit while
-    /// no bond invoice shows the instance holds every commit, its channel report until the next
-    /// member's verification comes back, and its own verification while the ring is open. Edge
-    /// reports only before the window ends: the instance refuses them after it.
+    /// What the instance must still act on at `now` of what this member sent: its offer or its
+    /// take until the instance answers it and the roster is in, its commit while no bond invoice
+    /// shows the instance holds every commit, its channel report until the next member's
+    /// verification comes back, and its own verification while the ring is open. The offer and
+    /// the take only before the ring's expiry: the instance answers a repeat with what its first
+    /// copy made, and refuses one once the ring ended (#108). A joiner stored before the order's
+    /// expiry was kept knows none, and does not send its take again. Edge reports only before
+    /// the window ends: the instance refuses them after it.
     fn owed_to_instance(&self, now: u64) -> Vec<Action> {
         let window_open = self
             .roster
             .as_ref()
             .and_then(|roster| Ring::parse(&roster.ring).ok())
             .is_some_and(|ring| now < ring.window_ends_at());
+        let expires_at = self
+            .offer
+            .as_ref()
+            .map(|offer| offer.expires_at)
+            .or(self.order_expires_at);
+        let takeable = expires_at.is_some_and(|at| now < at);
         match self.state {
+            RingState::Offering if takeable && self.offer.is_some() => vec![Action::RingOffer],
+            RingState::Joining if takeable => vec![Action::TakeRingSlot],
+            // Seated, and the roster not in: the instance sends it from memory once, and again
+            // with its answer to a repeat (bipnipd #21). The creator's repeat is its offer.
+            RingState::Seated if takeable && self.roster.is_none() => match self.offer {
+                Some(_) => vec![Action::RingOffer],
+                None => vec![Action::TakeRingSlot],
+            },
             RingState::Committed if self.bond.is_none() => vec![Action::RingCommit],
             RingState::Open if window_open => {
                 let mut owed = Vec::new();
@@ -488,11 +508,12 @@ impl RingRun {
 
     /// True when a message the instance must still act on should go out again at `now` (unix
     /// seconds), although a relay took it: one that reached a relay while the instance was down
-    /// is never read (#74). Each message's wait grows with its repeats
+    /// is never read (#74, #108). Each message's wait grows with its repeats
     /// ([`RING_SEND_AGAIN_FIRST_SECS`], doubling up to an hour), and one that no relay took is
-    /// due at each step until one does. The instance refuses a commit, a channel report or a
-    /// verification it already has, and a refusal leaves `Committed` and `Open` as they are.
-    /// Never while an older message is still owed.
+    /// due at each step until one does. The instance answers a repeated offer or take with what
+    /// its first copy made. It refuses a commit, a channel report or a verification it already
+    /// has, and a refusal leaves `Committed` and `Open` as they are. Never while an older
+    /// message is still owed.
     pub fn send_again_due(&self, now: u64) -> bool {
         self.unsent.is_empty()
             && self
@@ -501,32 +522,53 @@ impl RingRun {
                 .any(|action| self.due(action, now))
     }
 
-    /// The messages due again at `now` (unix seconds), made again: the commit, signed with
-    /// `identity`; our channel report; our verification. No edge report once the window ended.
+    /// The messages due again at `now` (unix seconds), made again: our offer or our take, as
+    /// it first went, under its request id; the commit, signed with `identity`; our channel
+    /// report; our verification. No edge report once the window ended.
     pub fn repeats(&self, identity: &Keys, now: u64) -> Result<Vec<Message>, RingRunError> {
         let due: Vec<Action> = self
             .owed_to_instance(now)
             .into_iter()
             .filter(|action| self.due(action, now))
             .collect();
-        if due.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (Some(order_id), Some(roster)) = (self.order_id, self.roster.as_ref()) else {
-            return Ok(Vec::new());
-        };
-        let ring = roster.validate()?;
         let mut out = Vec::new();
+        let mut ring = None;
         for action in due {
-            match (action, &self.out_outpoint, &self.in_outpoint) {
-                (Action::RingCommit, _, _) => {
-                    out.push(ring_wire::commit(order_id, &ring, identity));
+            match (action, self.order_id) {
+                (Action::RingOffer, _) => {
+                    if let Some(offer) = &self.offer {
+                        out.push(ring_wire::offer(self.request_id, offer.clone()));
+                    }
                 }
-                (Action::RingEdgeOpened, Some(outpoint), _) => {
-                    out.push(ring_wire::edge_opened(order_id, &ring, outpoint)?);
+                (Action::TakeRingSlot, Some(order_id)) => {
+                    out.push(ring_wire::take(
+                        order_id,
+                        self.request_id,
+                        self.seat.clone(),
+                    ));
                 }
-                (Action::RingEdgeVerified, _, Some(outpoint)) => {
-                    out.push(ring_wire::edge_verified(order_id, &ring, outpoint)?);
+                (action, Some(order_id)) => {
+                    let Some(roster) = self.roster.as_ref() else {
+                        continue;
+                    };
+                    if ring.is_none() {
+                        ring = Some(roster.validate()?);
+                    }
+                    let Some(ring) = ring.as_ref() else {
+                        continue;
+                    };
+                    match (action, &self.out_outpoint, &self.in_outpoint) {
+                        (Action::RingCommit, _, _) => {
+                            out.push(ring_wire::commit(order_id, ring, identity));
+                        }
+                        (Action::RingEdgeOpened, Some(outpoint), _) => {
+                            out.push(ring_wire::edge_opened(order_id, ring, outpoint)?);
+                        }
+                        (Action::RingEdgeVerified, _, Some(outpoint)) => {
+                            out.push(ring_wire::edge_verified(order_id, ring, outpoint)?);
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -906,6 +948,11 @@ impl RingRun {
                     return Err(RingRunError::OtherOrder);
                 }
                 if self.state != RingState::Offering {
+                    // The answer to a repeat of our offer, after the first one seated us: the
+                    // same answer, already applied (#108).
+                    if self.order_id == Some(*order_id) {
+                        return Ok(Vec::new());
+                    }
                     return Err(RingRunError::OutOfOrder("the offer was already answered"));
                 }
                 self.order_id = Some(*order_id);
@@ -959,6 +1006,14 @@ impl RingRun {
                     ));
                 }
                 self.state = RingState::Seated;
+                Ok(Vec::new())
+            }
+            // The answer to a repeat of our take, after the first one seated us: the same
+            // answer, already applied (#108).
+            (RingIncoming::SeatTaken { seat, .. }, _) if seat == self.seat => Ok(Vec::new()),
+            // The roster again, sent with the answer to a repeat; the first may have crossed the
+            // repeat. Already applied (#108).
+            (RingIncoming::Roster { roster, .. }, _) if self.roster.as_ref() == Some(&roster) => {
                 Ok(Vec::new())
             }
             (RingIncoming::Roster { roster, .. }, RingState::Seated) => {
