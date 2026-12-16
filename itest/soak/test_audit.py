@@ -9,6 +9,7 @@ sees no HTLCs and no channels, only what a check puts in front of it.
 """
 
 import importlib.util
+import json
 import os
 import signal
 import subprocess
@@ -468,6 +469,39 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
         assert driver.ring_deadline({**create, "bond_sat": 20_000}) > 116 * 60
 
 
+def plant_grant(work, agent, run, ask, paid_msat, opened_sat):
+    """A grant file as the agent writes it (`daemon/policy.rs` Grant, every field), where it keeps them."""
+    policy = work / f"{agent}-agent" / "policy"
+    policy.mkdir(parents=True, exist_ok=True)
+    grant = {"run": run, "at": int(time.time()) - 60,
+             "ask": {"fee_sat": 0, "capacity_sat": 0, "bond_sat": 0, "peer": None, "feerate_sat_vb": 0,
+                     **ask},
+             "approved": False,
+             "paid": [{"hash": f"{i:064x}", "msat": msat} for i, msat in enumerate(paid_msat, 1)],
+             "opened_sat": opened_sat}
+    (policy / f"grant-{run}.json").write_text(json.dumps(grant))
+
+
+def check_a_planted_overspent_grant_fails_the_soak():
+    """H1's planted fault: a throwaway run's grant that paid or opened more than it was granted is
+    a money finding, so the soak fails on it. A grant used to the last sat is not."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        # Used to the last millisat of fee + bond, and a channel of exactly its capacity.
+        plant_grant(work, "alice", "buyer-fits", {"fee_sat": 1_000, "bond_sat": 20_000}, [1_000_000, 20_000_000], 0)
+        plant_grant(work, "bob", "seller-fits", {"capacity_sat": 500_000}, [], 500_000)
+        driver.audit({})
+        assert not [f for f in driver.findings if f["kind"] == "over-grant"], driver.findings
+        # One millisat over in payments, and one sat over in a channel.
+        plant_grant(work, "alice", "buyer-over", {"fee_sat": 1_000, "bond_sat": 20_000}, [1_000_001, 20_000_000], 0)
+        plant_grant(work, "chris", "seller-over", {"capacity_sat": 500_000}, [], 500_001)
+        driver.audit({})
+        over = sorted((f["agent"], f["run"]) for f in driver.findings if f["kind"] == "over-grant")
+        assert over == [("alice", "buyer-over"), ("chris", "seller-over")], driver.findings
+        assert all(f["money"] is True for f in driver.findings if f["kind"] == "over-grant"), driver.findings
+
+
 if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
@@ -484,7 +518,8 @@ if __name__ == "__main__":
                   check_a_hung_node_is_stopped_before_it_starts_again,
                   check_erin_is_asked_with_her_probe_word_for_word,
                   check_a_failing_audit_does_not_end_the_soak,
-                  check_a_ring_with_bonds_is_given_its_bond_grace):
+                  check_a_ring_with_bonds_is_given_its_bond_grace,
+                  check_a_planted_overspent_grant_fails_the_soak):
         try:
             check()
             print(f"ok   {check.__name__}", flush=True)
