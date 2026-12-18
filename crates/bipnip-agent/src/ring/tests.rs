@@ -698,6 +698,62 @@ async fn no_channel_is_opened_until_every_member_has_committed() {
     assert_eq!(table.channels().len(), 1);
 }
 
+/// In a ring of two, each member's next member is also its previous one. Both opening at once can
+/// cross: Core Lightning refuses the other's open, drops the connection, and with it its own open
+/// that the other node had already signed and stored as pending (#116). The member whose node key
+/// sorts first opens at once; the other only once its node shows that channel.
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_once_its_node_shows_the_first_channel() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (first, second) = if table.members[0].node.id() < table.members[1].node.id() {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+
+    // The second member waits, however often it looks.
+    for at in [NOW + 10, NOW + 20] {
+        let out = runs[second]
+            .tick(&table.members[second].node, at)
+            .await
+            .expect("tick");
+        assert!(out.is_empty(), "{out:?}");
+    }
+    assert!(table.channels().is_empty());
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // The first opens at once.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 30)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    let first_id = table.members[first].node.id();
+    let second_id = table.members[second].node.id();
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone())]
+    );
+
+    // Its channel is still pending, and the second member's node shows it: the second opens.
+    let out = runs[second]
+        .tick(&table.members[second].node, NOW + 40)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone()), (second_id, first_id)]
+    );
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
 #[tokio::test]
 async fn a_channel_reported_to_us_is_confirmed_only_as_our_node_sees_it() {
     // An old channel from the previous member, with the ring's very capacity.
