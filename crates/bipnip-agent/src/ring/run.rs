@@ -202,9 +202,11 @@ const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
 /// How long the second member of a ring of two waits for the first member's channel before it
 /// opens its own all the same (#116), and never more than a tenth of the window: a member whose
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
-/// bond, to keep its bond). It never waits when its next look, one poll away, would come in the
-/// window's last stretch of that length either, so a run that comes back late in the window (the
-/// wait is not stored), or looks seldom, opens with time left.
+/// bond, to keep its bond). It ends at the first look after that long, so a run that looks seldom
+/// waits until its next look. It never waits when its next look (one poll away, or as far as its
+/// last two looks were apart, if more) would come in the window's last stretch of that length
+/// either, so a run that comes back late in the window (the wait is not stored), or looks seldom,
+/// opens with time left.
 pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
@@ -263,6 +265,10 @@ pub struct RingRun {
     open_seen_at: Option<u64>,
     /// How often this run is looked at, in seconds (the agent's poll). Not stored.
     poll_secs: u64,
+    /// When this run was last looked at, and how far apart its last two looks were: the caller's
+    /// round can take longer than its poll. Not stored.
+    last_look: Option<u64>,
+    look_gap: u64,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -385,6 +391,8 @@ impl RingRun {
             dial: Dial::default(),
             open_seen_at: None,
             poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         }
     }
 
@@ -937,6 +945,8 @@ impl RingRun {
             dial: Dial::default(),
             open_seen_at: None,
             poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         })
     }
 
@@ -1291,6 +1301,9 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        if let Some(last) = self.last_look.replace(now) {
+            self.look_gap = now.saturating_sub(last);
+        }
         match self.state {
             RingState::Committed => {
                 self.pay_bond(backend).await?;
@@ -1331,14 +1344,16 @@ impl RingRun {
             // its own open that the other node had already signed and keeps pending (#116). The
             // member whose node key sorts first opens at once; the other waits until its node
             // shows that channel (pending counts), or for a short while at most.
-            // It waits only while its next look still comes before the window's last stretch.
+            // It waits only while its next look still comes before the window's last stretch:
+            // one poll away, or as far as its last two looks were apart, if more.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
             let cutoff = ring.window_ends_at().saturating_sub(wait);
+            let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
             let waits = next == previous
                 && own.serialize() > next.serialize()
                 && now < seen_open.saturating_add(wait)
-                && now.saturating_add(self.poll_secs) < cutoff;
+                && next_look < cutoff;
             let first_shown = channels.iter().any(|channel| {
                 !channel.local_initiator
                     && channel.capacity_sat == capacity

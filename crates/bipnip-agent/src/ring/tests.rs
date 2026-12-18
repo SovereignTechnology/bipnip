@@ -838,6 +838,27 @@ async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_com
     assert_eq!(runs[second].waiting_on(), None);
 }
 
+/// The caller's round can take longer than its poll: a run times its next look by how far apart
+/// its last two looks were, when that is more (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_times_its_next_look_by_the_gap_between_its_looks() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    let cutoff = ring.window_ends_at() - RING_OF_TWO_WAIT_SECS;
+    runs[second].set_poll_secs(5);
+
+    let out = runs[second].tick(node, cutoff - 200).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Its looks came 100 s apart, not 5: the next would come at the cutoff, so it opens now.
+    let out = runs[second].tick(node, cutoff - 100).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
 /// While the second member of a ring of two waits to open, that is what its run says holds it,
 /// even when an edge report names a channel its node does not have (#116).
 #[tokio::test]
