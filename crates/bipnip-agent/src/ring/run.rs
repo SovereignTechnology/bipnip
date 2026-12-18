@@ -202,8 +202,9 @@ const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
 /// How long the second member of a ring of two waits for the first member's channel before it
 /// opens its own all the same (#116), and never more than a tenth of the window: a member whose
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
-/// bond, to keep its bond). It never waits in the window's last stretch of that length either, so
-/// a run that comes back late in the window (the wait is not stored) opens at once.
+/// bond, to keep its bond). It never waits when its next look, one poll away, would come in the
+/// window's last stretch of that length either, so a run that comes back late in the window (the
+/// wait is not stored), or looks seldom, opens with time left.
 pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
@@ -260,6 +261,8 @@ pub struct RingRun {
     /// When this run first looked at the ring open: the second member of a ring of two waits
     /// from then (#116). Not stored: a restart waits again.
     open_seen_at: Option<u64>,
+    /// How often this run is looked at, in seconds (the agent's poll). Not stored.
+    poll_secs: u64,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -381,6 +384,7 @@ impl RingRun {
             stall: Stall::default(),
             dial: Dial::default(),
             open_seen_at: None,
+            poll_secs: 0,
         }
     }
 
@@ -784,6 +788,12 @@ impl RingRun {
         self.waiting_on.as_deref()
     }
 
+    /// How often the caller looks at this run, in seconds: the second member of a ring of two
+    /// never waits past a look that would come too late (#116).
+    pub fn set_poll_secs(&mut self, secs: u64) {
+        self.poll_secs = secs;
+    }
+
     /// A stable name for this run's stored state: the instance, the request id and our node.
     pub fn store_key(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -926,6 +936,7 @@ impl RingRun {
             stall: Stall::default(),
             dial: Dial::default(),
             open_seen_at: None,
+            poll_secs: 0,
         })
     }
 
@@ -1320,12 +1331,14 @@ impl RingRun {
             // its own open that the other node had already signed and keeps pending (#116). The
             // member whose node key sorts first opens at once; the other waits until its node
             // shows that channel (pending counts), or for a short while at most.
+            // It waits only while its next look still comes before the window's last stretch.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
-            let wait_ends = seen_open
-                .saturating_add(wait)
-                .min(ring.window_ends_at().saturating_sub(wait));
-            let waits = next == previous && own.serialize() > next.serialize() && now < wait_ends;
+            let cutoff = ring.window_ends_at().saturating_sub(wait);
+            let waits = next == previous
+                && own.serialize() > next.serialize()
+                && now < seen_open.saturating_add(wait)
+                && now.saturating_add(self.poll_secs) < cutoff;
             let first_shown = channels.iter().any(|channel| {
                 !channel.local_initiator
                     && channel.capacity_sat == capacity

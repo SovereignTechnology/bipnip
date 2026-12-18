@@ -812,6 +812,32 @@ async fn in_a_ring_of_two_the_second_member_never_waits_into_the_end_of_the_wind
     assert_eq!(runs[second].waiting_on(), None);
 }
 
+/// A run that looks seldom waits only while its next look still comes before the window's last
+/// stretch: otherwise that look could come after the window, and the run would never open (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_comes_too_late() {
+    const POLL: u64 = 600;
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    let cutoff = ring.window_ends_at() - RING_OF_TWO_WAIT_SECS;
+
+    // Early in the window it waits, though its next look is ten minutes away.
+    runs[second].set_poll_secs(POLL);
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Come back five minutes before the cutoff, it opens at once: its next look would be past it.
+    let mut run = restarted(runs.remove(second));
+    run.set_poll_secs(POLL);
+    runs.insert(second, run);
+    let out = runs[second].tick(node, cutoff - 300).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
 /// While the second member of a ring of two waits to open, that is what its run says holds it,
 /// even when an edge report names a channel its node does not have (#116).
 #[tokio::test]
@@ -819,7 +845,8 @@ async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_open
     let table = Table::new(2);
     let (mut runs, ring) = table.opened(&[0, 1]).await;
     let (_, second) = first_and_second(&table);
-    let nowhere = format!("{}:7", "ee".repeat(32));
+    // A channel point no node has, made up afresh.
+    let nowhere = format!("{}:7", Keys::generate().public_key().to_hex());
     table
         .deliver(
             &mut runs[second],
