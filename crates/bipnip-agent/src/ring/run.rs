@@ -197,6 +197,13 @@ pub struct JoinRequest {
 
 /// What the edge check says of a channel that is confirmed but not active.
 const NOT_ACTIVE: &str = "it is not active yet";
+/// Why the second member of a ring of two has not opened yet (#116).
+const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
+/// How long the second member of a ring of two waits for the first member's channel before it
+/// opens its own all the same (#116), and never more than a tenth of the window: a member whose
+/// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
+/// bond, to keep its bond).
+pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
 #[derive(Debug)]
@@ -249,6 +256,9 @@ pub struct RingRun {
     stall: Stall,
     /// When we last dialed the next member's node over our channel not active (#92). Not stored.
     dial: Dial,
+    /// When this run first looked at the ring open: the second member of a ring of two waits
+    /// from then (#116). Not stored: a restart waits again.
+    open_seen_at: Option<u64>,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -369,6 +379,7 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
         }
     }
 
@@ -913,6 +924,7 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
         })
     }
 
@@ -1288,37 +1300,62 @@ impl RingRun {
 
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
+            let channels = backend.channels_with(&next.to_string()).await?;
             // A run that stopped after opening and before it was saved finds its channel here.
-            let already = backend
-                .channels_with(&next.to_string())
-                .await?
-                .into_iter()
+            let already = channels
+                .iter()
                 .find(|channel| {
                     channel.local_initiator
                         && channel.capacity_sat == capacity
                         && !self.out_before.contains(&channel.funding_outpoint)
                 })
-                .map(|channel| channel.funding_outpoint);
+                .map(|channel| channel.funding_outpoint.clone());
+            // In a ring of two, the next member is also the previous one, and both opening at once
+            // can cross: Core Lightning refuses the other's open, drops the connection, and with it
+            // its own open that the other node had already signed and keeps pending (#116). The
+            // member whose node key sorts first opens at once; the other waits until its node
+            // shows that channel (pending counts), or for a short while at most.
+            let seen_open = *self.open_seen_at.get_or_insert(now);
+            let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
+            let waits = next == previous
+                && own.serialize() > next.serialize()
+                && now < seen_open.saturating_add(wait);
+            let first_shown = channels.iter().any(|channel| {
+                !channel.local_initiator
+                    && channel.capacity_sat == capacity
+                    && !self.in_before.contains(&channel.funding_outpoint)
+            });
             let outpoint = match already {
-                Some(outpoint) => outpoint,
+                Some(outpoint) => Some(outpoint),
+                None if waits && !first_shown => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
-                    backend
-                        .open_channel(&OpenRequest {
-                            remote_pubkey: next.to_string(),
-                            remote_addr: address,
-                            capacity_sat: capacity,
-                            announce: ring.terms.announce,
-                            feerate_sat_vb: self.feerate_sat_vb,
-                        })
-                        .await?
+                    Some(
+                        backend
+                            .open_channel(&OpenRequest {
+                                remote_pubkey: next.to_string(),
+                                remote_addr: address,
+                                capacity_sat: capacity,
+                                announce: ring.terms.announce,
+                                feerate_sat_vb: self.feerate_sat_vb,
+                            })
+                            .await?,
+                    )
                 }
             };
-            self.out_outpoint = Some(outpoint.clone());
-            out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+            match outpoint {
+                Some(outpoint) => {
+                    if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+                        self.waiting_on = None;
+                    }
+                    self.out_outpoint = Some(outpoint.clone());
+                    out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+                }
+                None => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
+            }
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the

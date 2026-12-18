@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
-    JoinRequest, RING_ANSWER_GRACE_SECS, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError,
-    RingState,
+    JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
+    RingRun, RingRunError, RingState,
 };
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -698,6 +698,15 @@ async fn no_channel_is_opened_until_every_member_has_committed() {
     assert_eq!(table.channels().len(), 1);
 }
 
+/// The positions of the member of a ring of two whose node key sorts first, and of the other.
+fn first_and_second(table: &Table) -> (usize, usize) {
+    if table.members[0].node.id() < table.members[1].node.id() {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
+
 /// In a ring of two, each member's next member is also its previous one. Both opening at once can
 /// cross: Core Lightning refuses the other's open, drops the connection, and with it its own open
 /// that the other node had already signed and stored as pending (#116). The member whose node key
@@ -706,14 +715,10 @@ async fn no_channel_is_opened_until_every_member_has_committed() {
 async fn in_a_ring_of_two_the_second_member_opens_once_its_node_shows_the_first_channel() {
     let table = Table::new(2);
     let (mut runs, _ring) = table.opened(&[0, 1]).await;
-    let (first, second) = if table.members[0].node.id() < table.members[1].node.id() {
-        (0, 1)
-    } else {
-        (1, 0)
-    };
+    let (first, second) = first_and_second(&table);
 
-    // The second member waits, however often it looks.
-    for at in [NOW + 10, NOW + 20] {
+    // The second member waits, however often it looks, up to the end of its wait.
+    for at in [NOW + 10, NOW + 20, NOW + 10 + RING_OF_TWO_WAIT_SECS - 1] {
         let out = runs[second]
             .tick(&table.members[second].node, at)
             .await
@@ -750,6 +755,29 @@ async fn in_a_ring_of_two_the_second_member_opens_once_its_node_shows_the_first_
         table.channels(),
         vec![(first_id.clone(), second_id.clone()), (second_id, first_id)]
     );
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// The second member of a ring of two whose first member never opens still opens, once its wait
+/// is over: the ring needs its channel, and in a ring with a bond its bond depends on it (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_after_its_wait_when_the_first_never_does() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(table.channels().is_empty());
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
     assert!(runs[second].opened_outpoint().is_some());
     assert_eq!(runs[second].waiting_on(), None);
 }
