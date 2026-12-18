@@ -202,7 +202,8 @@ const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
 /// How long the second member of a ring of two waits for the first member's channel before it
 /// opens its own all the same (#116), and never more than a tenth of the window: a member whose
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
-/// bond, to keep its bond).
+/// bond, to keep its bond). It never waits in the window's last stretch of that length either, so
+/// a run that comes back late in the window (the wait is not stored) opens at once.
 pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
@@ -1298,6 +1299,10 @@ impl RingRun {
         };
         let mut out = Vec::new();
 
+        // Set again below while the wait lasts; anything after it may say what else holds us.
+        if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+            self.waiting_on = None;
+        }
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
             let channels = backend.channels_with(&next.to_string()).await?;
@@ -1317,9 +1322,10 @@ impl RingRun {
             // shows that channel (pending counts), or for a short while at most.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
-            let waits = next == previous
-                && own.serialize() > next.serialize()
-                && now < seen_open.saturating_add(wait);
+            let wait_ends = seen_open
+                .saturating_add(wait)
+                .min(ring.window_ends_at().saturating_sub(wait));
+            let waits = next == previous && own.serialize() > next.serialize() && now < wait_ends;
             let first_shown = channels.iter().any(|channel| {
                 !channel.local_initiator
                     && channel.capacity_sat == capacity
@@ -1348,9 +1354,6 @@ impl RingRun {
             };
             match outpoint {
                 Some(outpoint) => {
-                    if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
-                        self.waiting_on = None;
-                    }
                     self.out_outpoint = Some(outpoint.clone());
                     out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
                 }
@@ -1406,7 +1409,11 @@ impl RingRun {
                 }
                 Some(why) => {
                     self.stall.clear();
-                    self.waiting_on = Some(why.to_string());
+                    // While we wait to open, that is what holds the ring; the edge report is
+                    // checked again once we have opened.
+                    if self.waiting_on.as_deref() != Some(OTHER_OPENS_FIRST) {
+                        self.waiting_on = Some(why.to_string());
+                    }
                 }
             }
         }

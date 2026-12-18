@@ -112,8 +112,9 @@ the copy.
    (`ring-edge-opened`). In a ring of two the next member is also the previous one. There, the member whose
    node key sorts first (its 33-byte compressed form, byte by byte) opens at once. The other opens once its own
    node shows that channel, so the two opens do not cross; it waits two minutes at most (a tenth of the window,
-   if that is shorter), and then opens all the same. A crossed open can leave one node holding a pending
-   channel the other never funds, and that node then refuses further opens from its peer.
+   if that is shorter), and never into the last stretch of the window of that length, and then opens all the
+   same. A crossed open can leave one node holding a pending channel the other never funds, and that node then
+   refuses further opens from its peer.
 7. **Verify.** The receiving member's agent looks on its own node for that outpoint: the remote node is the
    previous member, the capacity and the announce flag are the ring's, the other side opened it, it is
    confirmed, and it did not exist before the roster. It then sends `ring-edge-verified`.
