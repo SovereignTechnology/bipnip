@@ -1329,6 +1329,8 @@ impl RingRun {
         }
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
+            // The wait (below) counts from the first look, even one whose node did not answer.
+            let seen_open = *self.open_seen_at.get_or_insert(now);
             let channels = backend.channels_with(&next.to_string()).await?;
             // A run that stopped after opening and before it was saved finds its channel here.
             let already = channels
@@ -1346,7 +1348,6 @@ impl RingRun {
             // shows that channel (pending counts), or for a short while at most.
             // It waits only while its next look still comes before the window's last stretch:
             // one poll away, or as far as its last two looks were apart, if more.
-            let seen_open = *self.open_seen_at.get_or_insert(now);
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
             let cutoff = ring.window_ends_at().saturating_sub(wait);
             let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
@@ -1426,26 +1427,30 @@ impl RingRun {
                 None => {
                     self.stall.clear();
                     self.in_confirmed = true;
-                    self.waiting_on = None;
+                    self.hold(None);
                     out.push(ring_wire::edge_verified(order_id, &ring, &outpoint)?);
                 }
                 // Everything else holds: our node may need a new connection to the previous
                 // member's to set the channel up (#92).
                 Some(NOT_ACTIVE) => {
                     let why = self.stall.nudge(backend, &previous.to_string(), now).await;
-                    self.waiting_on = Some(why);
+                    self.hold(Some(why));
                 }
                 Some(why) => {
                     self.stall.clear();
-                    // While we wait to open, that is what holds the ring; the edge report is
-                    // checked again once we have opened.
-                    if self.waiting_on.as_deref() != Some(OTHER_OPENS_FIRST) {
-                        self.waiting_on = Some(why.to_string());
-                    }
+                    self.hold(Some(why.to_string()));
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Says what holds the edge reported to us, unless we still wait to open our own channel:
+    /// that holds the ring first, and the edge is checked again at the next look (#116).
+    fn hold(&mut self, why: Option<String>) {
+        if self.waiting_on.as_deref() != Some(OTHER_OPENS_FIRST) {
+            self.waiting_on = why;
+        }
     }
 
     /// While the ring is still filling: withdraws it if we created it, or gives our slot back.

@@ -897,6 +897,72 @@ async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_open
     );
 }
 
+/// The wait counts from the first look at the open ring, even one at which the node did not
+/// answer: a look that fails does not start the wait over (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_wait_counts_from_the_first_look_even_one_that_failed() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 10).await.is_err());
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // A full wait after the look that failed, it opens.
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+}
+
+/// While the second member of a ring of two waits to open, the edge reported to it can confirm
+/// between its two looks at its node's channels: the wait still holds it until it opens (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_confirmed_edge_leaves_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (first, second) = first_and_second(&table);
+
+    // The first opens, its channel confirms, and its report reaches the second.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    table.confirm_all();
+    let outpoint = runs[first].opened_outpoint().expect("opened").to_string();
+    table
+        .deliver(
+            &mut runs[second],
+            second,
+            table.edge_report(&ring, &outpoint),
+        )
+        .await
+        .expect("report");
+
+    // The second's node shows no channel at its first look, and the confirmed one at its second.
+    table.world.lock().expect("world").hide_channel_lists = 1;
+    let node = &table.members[second].node;
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge is verified: {out:?}");
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // At its next look it opens.
+    let out = runs[second].tick(node, NOW + 30).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
 #[tokio::test]
 async fn a_channel_reported_to_us_is_confirmed_only_as_our_node_sees_it() {
     // An old channel from the previous member, with the ring's very capacity.
