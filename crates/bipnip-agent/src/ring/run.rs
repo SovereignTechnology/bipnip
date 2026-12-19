@@ -197,6 +197,18 @@ pub struct JoinRequest {
 
 /// What the edge check says of a channel that is confirmed but not active.
 const NOT_ACTIVE: &str = "it is not active yet";
+/// Why the second member of a ring of two has not opened yet (#116).
+const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
+/// How long the second member of a ring of two waits for the first member's channel before it
+/// opens its own all the same (#116), and never more than a tenth of the window: a member whose
+/// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
+/// bond, to keep its bond). It ends at the first look after that long, so a run that looks seldom
+/// waits until its next look. It never waits when its next look (one poll away, or as far as its
+/// last two looks were apart, if more) would come in the second half of the window, so a run that
+/// comes back late (the wait is not stored), or looks seldom, opens with at least half the window
+/// left for its channel to confirm and be verified, and a round slower than its estimate has that
+/// much slack before it costs anything.
+pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
 #[derive(Debug)]
@@ -249,6 +261,15 @@ pub struct RingRun {
     stall: Stall,
     /// When we last dialed the next member's node over our channel not active (#92). Not stored.
     dial: Dial,
+    /// When this run first looked at the ring open: the second member of a ring of two waits
+    /// from then (#116). Not stored: a restart waits again.
+    open_seen_at: Option<u64>,
+    /// How often this run is looked at, in seconds (the agent's poll). Not stored.
+    poll_secs: u64,
+    /// When this run was last looked at, and how far apart its last two looks were: the caller's
+    /// round can take longer than its poll. Not stored.
+    last_look: Option<u64>,
+    look_gap: u64,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -369,6 +390,10 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
+            poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         }
     }
 
@@ -772,6 +797,12 @@ impl RingRun {
         self.waiting_on.as_deref()
     }
 
+    /// How often the caller looks at this run, in seconds: the second member of a ring of two
+    /// never waits past a look that would come too late (#116).
+    pub fn set_poll_secs(&mut self, secs: u64) {
+        self.poll_secs = secs;
+    }
+
     /// A stable name for this run's stored state: the instance, the request id and our node.
     pub fn store_key(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -913,6 +944,10 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
+            poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         })
     }
 
@@ -1267,6 +1302,9 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        if let Some(last) = self.last_look.replace(now) {
+            self.look_gap = now.saturating_sub(last);
+        }
         match self.state {
             RingState::Committed => {
                 self.pay_bond(backend).await?;
@@ -1288,37 +1326,76 @@ impl RingRun {
 
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
+            // The wait (below) counts from the first look, even one whose node did not answer.
+            let seen_open = *self.open_seen_at.get_or_insert(now);
+            let channels = backend.channels_with(&next.to_string()).await?;
             // A run that stopped after opening and before it was saved finds its channel here.
-            let already = backend
-                .channels_with(&next.to_string())
-                .await?
-                .into_iter()
+            let already = channels
+                .iter()
                 .find(|channel| {
                     channel.local_initiator
                         && channel.capacity_sat == capacity
                         && !self.out_before.contains(&channel.funding_outpoint)
                 })
-                .map(|channel| channel.funding_outpoint);
+                .map(|channel| channel.funding_outpoint.clone());
+            // In a ring of two, the next member is also the previous one, and both opening at once
+            // can cross: Core Lightning refuses the other's open, drops the connection, and with it
+            // its own open that the other node had already signed and keeps pending (#116). The
+            // member whose node key sorts first opens at once; the other waits until its node
+            // shows that channel (pending counts), or for a short while at most.
+            // It waits only while its next look still comes in the first half of the window: one
+            // poll away, or as far as its last two looks were apart, if more.
+            let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
+            let cutoff = ring
+                .created_at
+                .saturating_add(ring.terms.open_window_secs / 2);
+            let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
+            let waits = next == previous
+                && own.serialize() > next.serialize()
+                && now < seen_open.saturating_add(wait)
+                && next_look < cutoff;
+            let first_shown = channels.iter().any(|channel| {
+                !channel.local_initiator
+                    && channel.capacity_sat == capacity
+                    && !self.in_before.contains(&channel.funding_outpoint)
+            });
+            let holds = already.is_none() && waits && !first_shown;
+            // Kept through a look that fails; once a look shows the wait is over, anything after
+            // it may say what else holds us.
+            if !holds && self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+                self.waiting_on = None;
+            }
             let outpoint = match already {
-                Some(outpoint) => outpoint,
+                Some(outpoint) => Some(outpoint),
+                None if holds => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
-                    backend
-                        .open_channel(&OpenRequest {
-                            remote_pubkey: next.to_string(),
-                            remote_addr: address,
-                            capacity_sat: capacity,
-                            announce: ring.terms.announce,
-                            feerate_sat_vb: self.feerate_sat_vb,
-                        })
-                        .await?
+                    Some(
+                        backend
+                            .open_channel(&OpenRequest {
+                                remote_pubkey: next.to_string(),
+                                remote_addr: address,
+                                capacity_sat: capacity,
+                                announce: ring.terms.announce,
+                                feerate_sat_vb: self.feerate_sat_vb,
+                            })
+                            .await?,
+                    )
                 }
             };
-            self.out_outpoint = Some(outpoint.clone());
-            out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+            match outpoint {
+                Some(outpoint) => {
+                    self.out_outpoint = Some(outpoint.clone());
+                    out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+                }
+                None => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
+            }
+        } else if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+            // The window is over, or the channel opened: the wait holds nothing any more.
+            self.waiting_on = None;
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the
@@ -1358,22 +1435,30 @@ impl RingRun {
                 None => {
                     self.stall.clear();
                     self.in_confirmed = true;
-                    self.waiting_on = None;
+                    self.hold(None);
                     out.push(ring_wire::edge_verified(order_id, &ring, &outpoint)?);
                 }
                 // Everything else holds: our node may need a new connection to the previous
                 // member's to set the channel up (#92).
                 Some(NOT_ACTIVE) => {
                     let why = self.stall.nudge(backend, &previous.to_string(), now).await;
-                    self.waiting_on = Some(why);
+                    self.hold(Some(why));
                 }
                 Some(why) => {
                     self.stall.clear();
-                    self.waiting_on = Some(why.to_string());
+                    self.hold(Some(why.to_string()));
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Says what holds the edge reported to us, unless we still wait to open our own channel:
+    /// that holds the ring first, and the edge is checked again at the next look (#116).
+    fn hold(&mut self, why: Option<String>) {
+        if self.waiting_on.as_deref() != Some(OTHER_OPENS_FIRST) {
+            self.waiting_on = why;
+        }
     }
 
     /// While the ring is still filling: withdraws it if we created it, or gives our slot back.

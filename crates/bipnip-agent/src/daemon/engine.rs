@@ -15,6 +15,7 @@
 //! would have: the person who typed it gave it its limits.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bipnip_ln::LightningBackend;
 use mostro_core::lease::LeaseContract;
@@ -380,6 +381,8 @@ pub struct Engine {
     entries: Vec<Entry>,
     watchers: Vec<Watcher>,
     ticks: u32,
+    /// How often the engine is ticked, in seconds; ring runs time a wait by it (#116).
+    poll_secs: u64,
     /// When this engine started, unix seconds: a page's request dated before it is refused.
     started: u64,
     /// Until when pages may ask to be paired, unix seconds.
@@ -448,6 +451,11 @@ async fn step_run(
 }
 
 impl Engine {
+    /// How often the engine is ticked: a ring run of two times its wait by it (#116).
+    pub fn set_poll(&mut self, poll: Duration) {
+        self.poll_secs = poll.as_secs();
+    }
+
     /// Opens the stores, connects to the relays, settles each instance's proof of work, and
     /// takes up every stored run that is not finished. `log` gets a line for each thing worth
     /// telling: a run's change of state, a problem. It is never given a secret.
@@ -478,6 +486,7 @@ impl Engine {
             entries: Vec::new(),
             watchers: Vec::new(),
             ticks: 0,
+            poll_secs: 0,
             started: unix_now(),
             pairing_until: 0,
             pending: Vec::new(),
@@ -689,9 +698,13 @@ impl Engine {
     }
 
     async fn step(&mut self, index: usize, now: u64) {
+        let poll_secs = self.poll_secs;
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
+        if let Run::Ring(run) = &mut entry.run {
+            run.set_poll_secs(poll_secs);
+        }
         if entry.halted.is_some() || entry.run.finished() {
             return;
         }
