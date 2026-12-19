@@ -54,6 +54,9 @@ use crate::ring::store::RingStore;
 const BUYER_MAX_ROUTING_FEE_MSAT: u64 = 10_000;
 /// How many ticks pass between tries to reach an instance whose proof of work is not known yet.
 const RESOLVE_EVERY_TICKS: u32 = 12;
+/// Ceiling on events taken from the relays per tick. Filters are per trade key over a 3-day
+/// window, so a hostile relay could otherwise hand back an unbounded backlog.
+const MAX_EVENTS_PER_TICK: usize = 500;
 /// How many ticks pass between looks for finished runs that are old enough to put away.
 const TIDY_EVERY_TICKS: u32 = 720;
 /// How long a finished run stays where it is listed before it is put away, in seconds.
@@ -547,6 +550,11 @@ impl Engine {
             };
             let link = self.link(instance, run.trade_index())?;
             let grant = self.policy.grant(&name).map_err(|e| e.to_string())?;
+            if grant.is_none() {
+                (self.log)(format!(
+                    "warning: {name} has no grant: it was started outside this daemon and the spending limits do not apply to it"
+                ));
+            }
             let line = run.line();
             (self.log)(line.clone());
             self.entries.push(Entry {
@@ -648,7 +656,9 @@ impl Engine {
         let filter = Filter::new()
             .kind(Kind::PrivateDirectMessage)
             .pubkeys(keys)
-            .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)));
+            .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)))
+            // A hostile relay could answer with an unbounded backlog; bound one tick's work.
+            .limit(MAX_EVENTS_PER_TICK);
         match self
             .client
             .fetch_events(filter)
@@ -974,11 +984,13 @@ impl Engine {
                     params: parked.params.clone(),
                     call,
                 };
-                let result = self
-                    .start_run(&again, Some(&parked), lines, &Caller::Owner)
-                    .await?;
+                // Consume the approval *before* the run starts: if the daemon dies (or the run
+                // fails) after any side effect, the approval is already gone and cannot be
+                // spent twice. A failure before any side effect just means the operator
+                // approves again.
                 self.policy.unpark(approval).map_err(internal)?;
-                Ok(result)
+                self.start_run(&again, Some(&parked), lines, &Caller::Owner)
+                    .await
             }
             Call::Deny(approval) => {
                 self.policy

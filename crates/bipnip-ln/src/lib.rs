@@ -24,6 +24,8 @@ pub mod hexutil;
 pub mod ldk;
 #[cfg(feature = "lnd")]
 pub mod lnd;
+#[cfg(any(feature = "cln", feature = "ldk", feature = "lnd"))]
+mod secret;
 
 /// Why a backend call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1880,7 +1880,7 @@ impl BuyerRun {
                     &terms.instance_node,
                     terms.bond_sat,
                     self.lease.contract().network,
-                    None,
+                    Some(now),
                 )
                 .map_err(bond_error)?;
                 match &self.bond {

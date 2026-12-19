@@ -25,6 +25,7 @@
 //! it already handled.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;
@@ -58,6 +59,34 @@ enum Source {
     Shared(Vec<Event>),
 }
 
+/// How many processed event ids to remember per run. A relay resends everything it holds,
+/// so without a cap this set grows without bound in a long-lived daemon.
+const DONE_CAP: usize = 4096;
+
+/// A bounded set of handled event ids: eviction is oldest-first, and an event evicted
+/// before the run ends is at worst processed twice (runs are idempotent over replays).
+#[derive(Default)]
+struct DoneSet {
+    set: HashSet<EventId>,
+    order: VecDeque<EventId>,
+}
+
+impl DoneSet {
+    fn insert(&mut self, id: EventId) {
+        if self.set.insert(id) {
+            self.order.push_back(id);
+            while self.order.len() > DONE_CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+    fn contains(&self, id: &EventId) -> bool {
+        self.set.contains(id)
+    }
+}
+
 /// One run's connection to its instance's relays, under one trade key.
 pub struct Link {
     client: Client,
@@ -67,7 +96,7 @@ pub struct Link {
     instance: PublicKey,
     pow: u8,
     since: Timestamp,
-    done: HashSet<EventId>,
+    done: DoneSet,
     /// Which finished leases and ring edges this link writes up as outcomes.
     outcomes: PublishOutcomes,
 }
@@ -98,7 +127,7 @@ impl Link {
             instance,
             pow,
             since: Timestamp::from(since),
-            done: HashSet::new(),
+            done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
         })
     }
@@ -120,7 +149,7 @@ impl Link {
             instance,
             pow,
             since: Timestamp::from(0),
-            done: HashSet::new(),
+            done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
         }
     }
@@ -205,7 +234,8 @@ impl Link {
                 let filter = Filter::new()
                     .kind(Kind::PrivateDirectMessage)
                     .pubkey(self.trade.public_key())
-                    .since(self.since);
+                    .since(self.since)
+                    .limit(500);
                 let events = self
                     .client
                     .fetch_events(filter)

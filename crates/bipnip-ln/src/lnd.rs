@@ -144,6 +144,11 @@ impl LndBackend {
     ) -> Result<Self, BackendError> {
         // rustls needs a process-wide provider; installing it twice is harmless.
         let _ = rustls::crypto::ring::default_provider().install_default();
+        // Refuse credentials any other user can read (a macaroon is the node).
+        crate::secret::read_node_credential(macaroon).map_err(|e| {
+            BackendError::Unavailable(format!("LND macaroon {}: {e}", macaroon.display()))
+        })?;
+        // The TLS cert is public: only regular-file-ness is required, via the connector.
         let client = fedimint_tonic_lnd::connect(
             address.to_string(),
             tls_cert.to_path_buf(),

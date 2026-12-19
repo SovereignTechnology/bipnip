@@ -140,8 +140,10 @@ impl LdkBackend {
         let setup = |what: &str| BackendError::Unavailable(format!("LDK Server setup: {what}"));
         let cert =
             std::fs::read(tls_cert).map_err(|_| setup("the TLS certificate cannot be read"))?;
+        let macaroon = crate::secret::read_node_credential(macaroon)
+            .map_err(|e| BackendError::Unavailable(format!("the macaroon: {e}")))?;
         let macaroon =
-            std::fs::read_to_string(macaroon).map_err(|_| setup("the macaroon cannot be read"))?;
+            String::from_utf8(macaroon).map_err(|_| setup("the macaroon is not valid UTF-8"))?;
         // The client's own errors here name the certificate or the macaroon's form, not its
         // contents; they are still not passed on.
         let client = LdkServerClient::new(address.to_string(), macaroon.trim().to_string(), &cert)

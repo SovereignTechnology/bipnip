@@ -481,6 +481,7 @@ dependencies = [
  "cln-rpc",
  "fedimint-tonic-lnd",
  "ldk-server-client",
+ "libc",
  "rustls",
  "serde_json",
  "tokio",
