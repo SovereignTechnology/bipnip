@@ -109,7 +109,12 @@ the copy.
    the commits in `ring-open`. A member opens **only
    after** checking that there is exactly one valid commit per member, by the key that member's node vouches
    for. It then opens a channel of the ring's capacity to the next member and reports the funding outpoint
-   (`ring-edge-opened`).
+   (`ring-edge-opened`). In a ring of two the next member is also the previous one. There, the member whose
+   node key sorts first (its 33-byte compressed form, byte by byte) opens at once. The other opens once its own
+   node shows that channel, so the two opens do not cross; it waits until its first look two minutes after it
+   saw the ring open (a tenth of the window, if that is shorter), and never when its next look would come in
+   the second half of the window, and then opens all the same. A crossed open can leave one node holding a
+   pending channel the other never funds, and that node then refuses further opens from its peer.
 7. **Verify.** The receiving member's agent looks on its own node for that outpoint: the remote node is the
    previous member, the capacity and the announce flag are the ring's, the other side opened it, it is
    confirmed, and it did not exist before the roster. It then sends `ring-edge-verified`.

@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
-    JoinRequest, RING_ANSWER_GRACE_SECS, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError,
-    RingState,
+    JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
+    RingRun, RingRunError, RingState,
 };
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -696,6 +696,301 @@ async fn no_channel_is_opened_until_every_member_has_committed() {
         .expect("tick");
     assert_eq!(out.len(), 1);
     assert_eq!(table.channels().len(), 1);
+}
+
+/// The positions of the member of a ring of two whose node key sorts first, and of the other.
+fn first_and_second(table: &Table) -> (usize, usize) {
+    if table.members[0].node.id() < table.members[1].node.id() {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
+
+/// In a ring of two, each member's next member is also its previous one. Both opening at once can
+/// cross: Core Lightning refuses the other's open, drops the connection, and with it its own open
+/// that the other node had already signed and stored as pending (#116). The member whose node key
+/// sorts first opens at once; the other only once its node shows that channel.
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_once_its_node_shows_the_first_channel() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (first, second) = first_and_second(&table);
+
+    // The second member waits, however often it looks, up to the end of its wait.
+    for at in [NOW + 10, NOW + 20, NOW + 10 + RING_OF_TWO_WAIT_SECS - 1] {
+        let out = runs[second]
+            .tick(&table.members[second].node, at)
+            .await
+            .expect("tick");
+        assert!(out.is_empty(), "{out:?}");
+    }
+    assert!(table.channels().is_empty());
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // The first opens at once.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 30)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    let first_id = table.members[first].node.id();
+    let second_id = table.members[second].node.id();
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone())]
+    );
+
+    // Its channel is still pending, and the second member's node shows it: the second opens.
+    let out = runs[second]
+        .tick(&table.members[second].node, NOW + 40)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone()), (second_id, first_id)]
+    );
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// The second member of a ring of two whose first member never opens still opens, once its wait
+/// is over: the ring needs its channel, and in a ring with a bond its bond depends on it (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_after_its_wait_when_the_first_never_does() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(table.channels().is_empty());
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// A run that comes back late waits only while its next look still comes in the first half of the
+/// window, and opens with half the window left: its wait is not stored (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_never_waits_into_the_second_half_of_the_window() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // It comes back half a minute before the cutoff, and waits again, as long as there is time to.
+    let run = restarted(runs.remove(second));
+    runs.insert(second, run);
+    let out = runs[second].tick(node, cutoff - 30).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // At the cutoff it opens, well before a full wait has passed.
+    let out = runs[second].tick(node, cutoff).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// A run that looks seldom waits only while its next look still comes in the first half of the
+/// window: otherwise that look could come too late, or after the window, and the run would never
+/// open (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_comes_too_late() {
+    const POLL: u64 = 600;
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+
+    // Early in the window it waits, though its next look is ten minutes away.
+    runs[second].set_poll_secs(POLL);
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Come back five minutes before the cutoff, it opens at once: its next look would be past it.
+    let mut run = restarted(runs.remove(second));
+    run.set_poll_secs(POLL);
+    runs.insert(second, run);
+    let out = runs[second].tick(node, cutoff - 300).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// The caller's round can take longer than its poll: a run times its next look by how far apart
+/// its last two looks were, when that is more (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_times_its_next_look_by_the_gap_between_its_looks() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+    runs[second].set_poll_secs(5);
+
+    let out = runs[second].tick(node, cutoff - 200).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Its looks came 100 s apart, not 5: the next would come at the cutoff, so it opens now.
+    let out = runs[second].tick(node, cutoff - 100).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// While the second member of a ring of two waits to open, that is what its run says holds it,
+/// even when an edge report names a channel its node does not have (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_opens() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    // A channel point no node has, made up afresh.
+    let nowhere = format!("{}:7", Keys::generate().public_key().to_hex());
+    table
+        .deliver(
+            &mut runs[second],
+            second,
+            table.edge_report(&ring, &nowhere),
+        )
+        .await
+        .expect("report");
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // Once it has opened, the report is what holds it.
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("our node has no channel at that outpoint")
+    );
+}
+
+/// The wait counts from the first look at the open ring, even one at which the node did not
+/// answer: a look that fails does not start the wait over (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_wait_counts_from_the_first_look_even_one_that_failed() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 10).await.is_err());
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // A full wait after the look that failed, it opens.
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+}
+
+/// A look whose node does not answer leaves the wait as what holds the second member of a ring
+/// of two: nothing has changed, and the next look that works decides (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_look_that_fails_keeps_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 20).await.is_err());
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// While the second member of a ring of two waits to open, the edge reported to it can confirm
+/// between its two looks at its node's channels: the wait still holds it until it opens (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_confirmed_edge_leaves_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (first, second) = first_and_second(&table);
+
+    // The first opens, its channel confirms, and its report reaches the second.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    table.confirm_all();
+    let outpoint = runs[first].opened_outpoint().expect("opened").to_string();
+    table
+        .deliver(
+            &mut runs[second],
+            second,
+            table.edge_report(&ring, &outpoint),
+        )
+        .await
+        .expect("report");
+
+    // The second's node shows no channel at its first look, and the confirmed one at its second.
+    table.world.lock().expect("world").hide_channel_lists = 1;
+    let node = &table.members[second].node;
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge is verified: {out:?}");
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // At its next look it opens.
+    let out = runs[second].tick(node, NOW + 30).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
 }
 
 #[tokio::test]

@@ -267,6 +267,7 @@ pub async fn run(
 ) -> Result<(), String> {
     let store = store(session.config)?;
     let mut last = String::new();
+    ring.set_poll_secs(poll.as_secs());
     loop {
         let report = step(ring, link, session.backend, &store, unix_now())
             .await
@@ -314,10 +315,11 @@ pub async fn resume(
     }
     let since = unix_now().saturating_sub(RESUME_LOOKBACK_SECS);
     let mut rings = Vec::new();
-    for ring in loaded.runs {
+    for mut ring in loaded.runs {
         if !ring.finished() && ring.instance() == instance.pubkey {
             let link = link_for(session, instance, ring.trade_index(), since).await?;
             say(describe(&ring));
+            ring.set_poll_secs(poll.as_secs());
             rings.push((ring, link));
         }
     }
