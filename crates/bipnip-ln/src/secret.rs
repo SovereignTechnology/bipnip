@@ -84,7 +84,9 @@ pub(crate) fn open_node_credential(path: &Path) -> Result<File, SecretError> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // O_NONBLOCK: a FIFO swapped in after the check above must not block the open; the
+        // descriptor checks below then refuse it. Reads of a regular file are unaffected.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(io)?;
     let meta = file.metadata().map_err(io)?;
@@ -145,6 +147,22 @@ mod tests {
                 "{mode:03o}"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_fifo_without_waiting_for_a_writer() {
+        let dir = std::env::temp_dir().join(format!("bipnip-ln-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("macaroon");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        assert_eq!(read_node_credential(&fifo), Err(SecretError::NotRegular));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

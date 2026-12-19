@@ -21,10 +21,11 @@ use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Events per page when reading a trade key's messages.
+/// Events asked for per page when reading a trade key's messages.
 pub const PAGE_EVENTS: usize = 500;
-/// Pages per read. With [`PAGE_EVENTS`] this bounds one read at 4000 events, which still fits in
-/// a link's handled-event memory.
+/// Requests per relay in one read. A relay that caps a page below [`PAGE_EVENTS`] gives
+/// fewer events per request, so this bounds requests, not events: at most
+/// `MAX_PAGES * PAGE_EVENTS` events from each relay.
 pub const MAX_PAGES: usize = 8;
 
 /// What one paged read brought back.
@@ -32,55 +33,109 @@ pub const MAX_PAGES: usize = 8;
 pub struct Paged {
     /// Every event read, each once.
     pub events: Vec<Event>,
-    /// True when the read reached the start of the window: no page came back full. False when
-    /// the page budget ran out first, so older events (an answer a flood pushed back) may not
-    /// have been read.
+    /// True when every relay that answered was read to the end: each one's last page came back
+    /// empty, in time. False when a relay stopped answering part-way, or the page budget ran
+    /// out first, so older events (an answer a flood pushed back) may not have been read.
+    ///
+    /// A relay that does not answer its first request at all (down, refusing, too slow) is
+    /// left out, as an unreachable relay always was: what it holds is not in the read either
+    /// way, and the offer's grace after its expiry is what covers an answer only it holds.
     pub complete: bool,
 }
 
-/// Reads `filter` newest first, one page of `page` events at a time, each page ending where the
-/// previous one did (`until`, inclusive, with repeats dropped), for at most `max_pages` pages.
-/// A relay answers a `limit` with the newest events, so anyone who floods a trade key could
-/// otherwise push its real messages out of a single capped read.
+/// Reads `filter` from each of the client's relays separately, newest first, one page of at
+/// most `page` events at a time, each page ending where that relay's previous one did, for
+/// at most `max_pages` pages per relay.
+///
+/// A relay answers a `limit` with its newest events, so anyone who floods a trade key could
+/// otherwise push its real messages out of a single capped read. Each relay keeps its own
+/// cursor (relays hold different events), and a relay is read to the end only when a page
+/// comes back empty: a short page is not proof, since a relay may cap pages below `page`.
+/// A page that brings nothing new (a full page in one second) moves the cursor one second
+/// back; events past the relay's cap within that one second are not read.
 pub async fn fetch_paged(
     client: &Client,
     filter: Filter,
     page: usize,
     max_pages: usize,
 ) -> Result<Paged, String> {
-    let mut paged = Paged::default();
+    let relays = client.relays().await;
+    if relays.is_empty() {
+        return Err("no relays".into());
+    }
+    let mut paged = Paged {
+        events: Vec::new(),
+        complete: true,
+    };
     let mut seen = HashSet::new();
-    let mut until: Option<Timestamp> = None;
-    for _ in 0..max_pages {
-        let mut one = filter.clone().limit(page);
-        if let Some(until) = until {
-            one = one.until(until);
-        }
-        let events = client
-            .fetch_events(one)
-            .timeout(RELAY_TIMEOUT)
-            .await
-            .map_err(|e| format!("fetch: {e}"))?;
-        let got = events.len();
-        let mut oldest: Option<Timestamp> = None;
-        let mut new = 0usize;
-        for event in events {
-            oldest = Some(oldest.map_or(event.created_at, |o| o.min(event.created_at)));
-            if seen.insert(event.id) {
-                paged.events.push(event);
-                new += 1;
+    let mut answered = 0usize;
+    let mut last_error = None;
+    for (url, relay) in relays {
+        let mut until: Option<Timestamp> = None;
+        let mut mine = HashSet::new();
+        let mut reached_end = false;
+        let mut pages_answered = 0usize;
+        for _ in 0..max_pages {
+            let mut one = filter.clone().limit(page);
+            if let Some(until) = until {
+                one = one.until(until);
             }
+            let started = std::time::Instant::now();
+            let events = match relay.fetch_events(one).timeout(RELAY_TIMEOUT).await {
+                Ok(events) => events,
+                Err(e) => {
+                    last_error = Some(format!("{url}: {e}"));
+                    break;
+                }
+            };
+            // The SDK ends a request that times out as if it had finished, with what it
+            // had by then: a page that took the whole timeout is not an answer.
+            if started.elapsed() + Duration::from_millis(500) >= RELAY_TIMEOUT {
+                last_error = Some(format!("{url}: timed out"));
+                break;
+            }
+            pages_answered += 1;
+            if events.is_empty() {
+                reached_end = true;
+                break;
+            }
+            let mut oldest: Option<Timestamp> = None;
+            let mut new = 0usize;
+            for event in events {
+                oldest = Some(oldest.map_or(event.created_at, |o| o.min(event.created_at)));
+                if mine.insert(event.id) {
+                    new += 1;
+                }
+                if seen.insert(event.id) {
+                    paged.events.push(event);
+                }
+            }
+            let Some(oldest) = oldest else { break };
+            until = Some(if new == 0 {
+                // Nothing new: every event this relay gives at `oldest` is in hand.
+                match oldest.as_secs().checked_sub(1) {
+                    Some(earlier) => Timestamp::from(earlier),
+                    None => {
+                        reached_end = true;
+                        break;
+                    }
+                }
+            } else {
+                oldest
+            });
         }
-        if got < page {
-            paged.complete = true;
-            return Ok(paged);
+        if pages_answered == 0 {
+            // Unreachable this round: left out (see `Paged::complete`).
+            continue;
         }
-        // A full page brought nothing new: a full page's worth share one second. Stop rather
-        // than ask for the same page again.
-        if new == 0 {
-            return Ok(paged);
-        }
-        until = oldest;
+        answered += 1;
+        paged.complete &= reached_end;
+    }
+    if answered == 0 {
+        return Err(format!(
+            "fetch: {}",
+            last_error.unwrap_or_else(|| "no relay answered".into())
+        ));
     }
     Ok(paged)
 }
@@ -488,8 +543,8 @@ mod tests {
         let client = connected(&relays).await.expect("connect");
         let filter = Filter::new().kind(Kind::TextNote).author(keys.public_key());
 
-        // Pages of 10: three pages reach the oldest (the last one comes back short).
-        let all = fetch_paged(&client, filter.clone(), 10, 5)
+        // Pages of 10: the read goes on until a page comes back empty.
+        let all = fetch_paged(&client, filter.clone(), 10, 8)
             .await
             .expect("read");
         assert!(all.complete);
@@ -501,20 +556,26 @@ mod tests {
         );
 
         // A budget of two pages stops short of the oldest and says so.
-        let short = fetch_paged(&client, filter, 10, 2).await.expect("read");
+        let short = fetch_paged(&client, filter.clone(), 10, 2)
+            .await
+            .expect("read");
         assert!(!short.complete);
-        assert!(short.events.len() < 25);
         assert!(
             !short
                 .events
                 .iter()
                 .any(|e| e.created_at == Timestamp::from(1_000))
         );
+
+        // Three pages bring all 25 events, but no empty page yet: not proof of the end.
+        let unproven = fetch_paged(&client, filter, 10, 3).await.expect("read");
+        assert_eq!(unproven.events.len(), 25);
+        assert!(!unproven.complete, "a short page is not the end");
         client.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_page_in_one_second_is_an_incomplete_read() {
+    async fn a_flood_in_one_second_does_not_hide_an_older_answer() {
         let relay = MockRelay::run().await.expect("relay");
         let relays = vec![relay.url().await.to_string()];
         let keys = Keys::generate();
@@ -523,8 +584,46 @@ mod tests {
         notes(&relays, &keys, &[2_000; 12]).await;
         let client = connected(&relays).await.expect("connect");
         let filter = Filter::new().kind(Kind::TextNote).author(keys.public_key());
-        let read = fetch_paged(&client, filter, 10, 5).await.expect("read");
-        assert!(!read.complete, "the flood hides the answer: not complete");
+        let read = fetch_paged(&client, filter, 10, 8).await.expect("read");
+        assert!(
+            read.events
+                .iter()
+                .any(|e| e.created_at == Timestamp::from(1_000)),
+            "the answer behind the flood is read"
+        );
+        assert!(read.complete);
+        client.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_relay_is_paged_on_its_own() {
+        // A holds the answer behind a run of newer events; B holds one old event. A cursor
+        // shared between them would jump from A's page straight to B's old event.
+        let a = MockRelay::run().await.expect("relay a");
+        let b = MockRelay::run().await.expect("relay b");
+        let on_a = vec![a.url().await.to_string()];
+        let on_b = vec![b.url().await.to_string()];
+        let keys = Keys::generate();
+        let mut times = vec![1_000];
+        times.extend((1..=25).map(|i| 1_000 + i));
+        notes(&on_a, &keys, &times).await;
+        notes(&on_b, &keys, &[100]).await;
+        let both = [on_a, on_b].concat();
+        let client = connected(&both).await.expect("connect");
+        let filter = Filter::new().kind(Kind::TextNote).author(keys.public_key());
+        let read = fetch_paged(&client, filter, 10, 8).await.expect("read");
+        assert!(read.complete);
+        assert!(
+            read.events
+                .iter()
+                .any(|e| e.created_at == Timestamp::from(1_000))
+        );
+        assert!(
+            read.events
+                .iter()
+                .any(|e| e.created_at == Timestamp::from(100))
+        );
+        assert_eq!(read.events.len(), 27);
         client.shutdown().await;
     }
 
