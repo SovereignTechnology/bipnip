@@ -204,9 +204,10 @@ const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
 /// bond, to keep its bond). It ends at the first look after that long, so a run that looks seldom
 /// waits until its next look. It never waits when its next look (one poll away, or as far as its
-/// last two looks were apart, if more) would come in the window's last stretch of that length
-/// either, so a run that comes back late in the window (the wait is not stored), or looks seldom,
-/// opens with time left.
+/// last two looks were apart, if more) would come in the second half of the window, so a run that
+/// comes back late (the wait is not stored), or looks seldom, opens with at least half the window
+/// left for its channel to confirm and be verified, and a round slower than its estimate has that
+/// much slack before it costs anything.
 pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
@@ -1323,10 +1324,6 @@ impl RingRun {
         };
         let mut out = Vec::new();
 
-        // Set again below while the wait lasts; anything after it may say what else holds us.
-        if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
-            self.waiting_on = None;
-        }
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
             // The wait (below) counts from the first look, even one whose node did not answer.
@@ -1346,10 +1343,12 @@ impl RingRun {
             // its own open that the other node had already signed and keeps pending (#116). The
             // member whose node key sorts first opens at once; the other waits until its node
             // shows that channel (pending counts), or for a short while at most.
-            // It waits only while its next look still comes before the window's last stretch:
-            // one poll away, or as far as its last two looks were apart, if more.
+            // It waits only while its next look still comes in the first half of the window: one
+            // poll away, or as far as its last two looks were apart, if more.
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
-            let cutoff = ring.window_ends_at().saturating_sub(wait);
+            let cutoff = ring
+                .created_at
+                .saturating_add(ring.terms.open_window_secs / 2);
             let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
             let waits = next == previous
                 && own.serialize() > next.serialize()
@@ -1360,9 +1359,15 @@ impl RingRun {
                     && channel.capacity_sat == capacity
                     && !self.in_before.contains(&channel.funding_outpoint)
             });
+            let holds = already.is_none() && waits && !first_shown;
+            // Kept through a look that fails; once a look shows the wait is over, anything after
+            // it may say what else holds us.
+            if !holds && self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+                self.waiting_on = None;
+            }
             let outpoint = match already {
                 Some(outpoint) => Some(outpoint),
-                None if waits && !first_shown => None,
+                None if holds => None,
                 None => {
                     let address = ring
                         .position(&next)
@@ -1388,6 +1393,9 @@ impl RingRun {
                 }
                 None => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
             }
+        } else if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+            // The window is over, or the channel opened: the wait holds nothing any more.
+            self.waiting_on = None;
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the

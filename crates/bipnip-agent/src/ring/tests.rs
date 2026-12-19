@@ -782,15 +782,16 @@ async fn in_a_ring_of_two_the_second_member_opens_after_its_wait_when_the_first_
     assert_eq!(runs[second].waiting_on(), None);
 }
 
-/// A run that comes back late in the window waits only until the window's last stretch, and
-/// opens with that much time left: its wait is not stored (#116).
+/// A run that comes back late waits only while its next look still comes in the first half of the
+/// window, and opens with half the window left: its wait is not stored (#116).
 #[tokio::test]
-async fn in_a_ring_of_two_the_second_member_never_waits_into_the_end_of_the_window() {
+async fn in_a_ring_of_two_the_second_member_never_waits_into_the_second_half_of_the_window() {
     let table = Table::new(2);
     let (mut runs, ring) = table.opened(&[0, 1]).await;
     let (_, second) = first_and_second(&table);
     let node = &table.members[second].node;
-    let cutoff = ring.window_ends_at() - RING_OF_TWO_WAIT_SECS;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
 
     let out = runs[second].tick(node, NOW + 10).await.expect("tick");
     assert!(out.is_empty(), "{out:?}");
@@ -812,8 +813,9 @@ async fn in_a_ring_of_two_the_second_member_never_waits_into_the_end_of_the_wind
     assert_eq!(runs[second].waiting_on(), None);
 }
 
-/// A run that looks seldom waits only while its next look still comes before the window's last
-/// stretch: otherwise that look could come after the window, and the run would never open (#116).
+/// A run that looks seldom waits only while its next look still comes in the first half of the
+/// window: otherwise that look could come too late, or after the window, and the run would never
+/// open (#116).
 #[tokio::test]
 async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_comes_too_late() {
     const POLL: u64 = 600;
@@ -821,7 +823,8 @@ async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_com
     let (mut runs, ring) = table.opened(&[0, 1]).await;
     let (_, second) = first_and_second(&table);
     let node = &table.members[second].node;
-    let cutoff = ring.window_ends_at() - RING_OF_TWO_WAIT_SECS;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
 
     // Early in the window it waits, though its next look is ten minutes away.
     runs[second].set_poll_secs(POLL);
@@ -846,7 +849,8 @@ async fn in_a_ring_of_two_the_second_member_times_its_next_look_by_the_gap_betwe
     let (mut runs, ring) = table.opened(&[0, 1]).await;
     let (_, second) = first_and_second(&table);
     let node = &table.members[second].node;
-    let cutoff = ring.window_ends_at() - RING_OF_TWO_WAIT_SECS;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
     runs[second].set_poll_secs(5);
 
     let out = runs[second].tick(node, cutoff - 200).await.expect("tick");
@@ -918,6 +922,32 @@ async fn in_a_ring_of_two_the_wait_counts_from_the_first_look_even_one_that_fail
         .expect("tick");
     assert_eq!(out.len(), 1);
     assert_eq!(table.channels().len(), 1);
+}
+
+/// A look whose node does not answer leaves the wait as what holds the second member of a ring
+/// of two: nothing has changed, and the next look that works decides (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_look_that_fails_keeps_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 20).await.is_err());
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
 }
 
 /// While the second member of a ring of two waits to open, the edge reported to it can confirm
