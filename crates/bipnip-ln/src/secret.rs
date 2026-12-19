@@ -14,7 +14,7 @@
     allow(dead_code)
 )]
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -26,7 +26,7 @@ pub(crate) enum SecretError {
     Io(String),
     /// Not a regular file (a symlink, directory, device…).
     NotRegular,
-    /// Others can read or write it, or the group can write it; carries the mode.
+    /// Others can open it, or the group can write or execute it; carries the mode.
     TooOpen(u32),
     /// Others can connect to the CLN socket; carries the mode.
     SocketTooOpen(u32),
@@ -41,7 +41,7 @@ impl std::fmt::Display for SecretError {
             SecretError::NotRegular => write!(f, "not a regular file"),
             SecretError::TooOpen(mode) => write!(
                 f,
-                "mode {mode:03o} lets other users in or the group write; it must be 640 or narrower (chmod 640)"
+                "mode {mode:03o} lets other users in or the group write or execute it; it must be 640 or narrower (chmod 640)"
             ),
             SecretError::SocketTooOpen(mode) => write!(
                 f,
@@ -54,7 +54,7 @@ impl std::fmt::Display for SecretError {
 
 /// Bits that refuse a credential file: any access for others, and write or
 /// execute for the group. Group read is allowed (LND's own 0640).
-const FILE_REFUSED: u32 = 0o027;
+const FILE_REFUSED: u32 = 0o037;
 
 /// Bits that refuse a CLN socket: any access for others. Connecting needs
 /// write, so the group's write is what gives it access, as for the file.
@@ -64,6 +64,16 @@ const SOCKET_REFUSED: u32 = 0o007;
 /// read. The check is made on the opened file (O_NOFOLLOW), so the bytes read
 /// are the bytes checked.
 pub(crate) fn read_node_credential(path: &Path) -> Result<Vec<u8>, SecretError> {
+    let mut file = open_node_credential(path)?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).map_err(io)?;
+    Ok(contents)
+}
+
+/// Opens a node credential file that only its owner and the owner's group may
+/// read, and checks the opened file (O_NOFOLLOW): what is read through the
+/// returned handle is what was checked, whatever happens to the path after.
+pub(crate) fn open_node_credential(path: &Path) -> Result<File, SecretError> {
     let link = fs::symlink_metadata(path).map_err(io)?;
     if !link.file_type().is_file() {
         return Err(SecretError::NotRegular);
@@ -72,7 +82,7 @@ pub(crate) fn read_node_credential(path: &Path) -> Result<Vec<u8>, SecretError> 
     if mode & FILE_REFUSED != 0 {
         return Err(SecretError::TooOpen(mode));
     }
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
@@ -85,9 +95,7 @@ pub(crate) fn read_node_credential(path: &Path) -> Result<Vec<u8>, SecretError> 
     if mode & FILE_REFUSED != 0 {
         return Err(SecretError::TooOpen(mode));
     }
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents).map_err(io)?;
-    Ok(contents)
+    Ok(file)
 }
 
 /// Checks a Core Lightning RPC socket: it must exist, be a socket, and be
@@ -120,7 +128,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("macaroon");
         std::fs::write(&file, b"s3cret").unwrap();
-        for mode in [0o644, 0o604, 0o660, 0o606, 0o670] {
+        for mode in [0o644, 0o604, 0o660, 0o606, 0o670, 0o650, 0o710] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(
                 read_node_credential(&file),

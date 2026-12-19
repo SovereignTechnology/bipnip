@@ -13,6 +13,7 @@
 //! `invoices:write`, `offchain:read`, `offchain:write`, `peers:write`, `onchain:write` (opens).
 
 use std::future::Future;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -145,17 +146,21 @@ impl LndBackend {
         // rustls needs a process-wide provider; installing it twice is harmless.
         let _ = rustls::crypto::ring::default_provider().install_default();
         // Refuse credentials any other user can read (a macaroon is the node).
-        crate::secret::read_node_credential(macaroon).map_err(|e| {
+        let checked = crate::secret::open_node_credential(macaroon).map_err(|e| {
             BackendError::Unavailable(format!("LND macaroon {}: {e}", macaroon.display()))
         })?;
+        // The connector takes a path and reads it itself. Hand it the file already opened and
+        // checked, through its descriptor, so a file swapped in at the path after the check is
+        // never the one sent to LND.
+        let checked_path =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}", checked.as_raw_fd()));
         // The TLS cert is public: only regular-file-ness is required, via the connector.
-        let client = fedimint_tonic_lnd::connect(
-            address.to_string(),
-            tls_cert.to_path_buf(),
-            macaroon.to_path_buf(),
-        )
-        .await
-        .map_err(|e| BackendError::Unavailable(format!("LND connection setup: {e}")))?;
+        let connected =
+            fedimint_tonic_lnd::connect(address.to_string(), tls_cert.to_path_buf(), checked_path)
+                .await;
+        drop(checked);
+        let client = connected
+            .map_err(|e| BackendError::Unavailable(format!("LND connection setup: {e}")))?;
         Ok(LndBackend {
             client,
             gap: crate::ReconnectGap::default(),

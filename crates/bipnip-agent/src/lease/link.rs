@@ -37,7 +37,7 @@ use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::PublishOutcomes;
 use crate::lease_wire::{self, Incoming};
-use crate::relay::{RELAY_TIMEOUT, connected};
+use crate::relay::{MAX_PAGES, PAGE_EVENTS, RELAY_TIMEOUT, connected, fetch_paged};
 use crate::ring_wire::{self, RingIncoming};
 
 /// A message a poll found, not handled yet.
@@ -56,7 +56,11 @@ enum Source {
     /// The link asks the relays itself and owns its connection.
     Own,
     /// The daemon asks for all runs at once; these are the events it last found for this link.
-    Shared(Vec<Event>),
+    Shared {
+        inbox: Vec<Event>,
+        /// Whether the read that filled `inbox` reached the start of its window.
+        complete: bool,
+    },
 }
 
 /// How many processed event ids to remember per run. A relay resends everything it holds,
@@ -99,6 +103,9 @@ pub struct Link {
     done: DoneSet,
     /// Which finished leases and ring edges this link writes up as outcomes.
     outcomes: PublishOutcomes,
+    /// Whether the last poll read everything the relays hold in its window. Nothing may end
+    /// for want of an answer on a round that could not read it all.
+    read_complete: bool,
 }
 
 impl std::fmt::Debug for Link {
@@ -129,6 +136,7 @@ impl Link {
             since: Timestamp::from(since),
             done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
+            read_complete: false,
         })
     }
 
@@ -143,7 +151,10 @@ impl Link {
     ) -> Self {
         Link {
             client,
-            source: Source::Shared(Vec::new()),
+            source: Source::Shared {
+                inbox: Vec::new(),
+                complete: false,
+            },
             identity,
             trade,
             instance,
@@ -151,6 +162,7 @@ impl Link {
             since: Timestamp::from(0),
             done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
+            read_complete: false,
         }
     }
 
@@ -169,13 +181,21 @@ impl Link {
         self.publish(&event).await
     }
 
-    /// Hands a shared link everything the relays now hold for its trade key. The next poll
-    /// reads from this, skipping what is marked done. Nothing happens on a link with a
-    /// connection of its own.
-    pub fn deliver(&mut self, events: Vec<Event>) {
-        if let Source::Shared(inbox) = &mut self.source {
+    /// Hands a shared link what the relays now hold for its trade key, and whether that read
+    /// reached the start of its window. The next poll reads from this, skipping what is marked
+    /// done. Nothing happens on a link with a connection of its own.
+    pub fn deliver(&mut self, events: Vec<Event>, complete: bool) {
+        if let Source::Shared { inbox, complete: c } = &mut self.source {
             *inbox = events;
+            *c = complete;
         }
+    }
+
+    /// Whether the last poll read everything the relays hold for this trade key in its window.
+    /// False after a failed read, and after a read that ran out of pages (a flood may have
+    /// pushed an answer back).
+    pub fn read_complete(&self) -> bool {
+        self.read_complete
     }
 
     /// The trade key this link reads for.
@@ -222,34 +242,37 @@ impl Link {
         self.publish(&event).await
     }
 
-    /// The events the relays hold for our trade key that are not marked done, oldest first.
-    async fn fresh(&self) -> Result<Vec<Event>, String> {
-        let mut fresh: Vec<Event> = match &self.source {
-            Source::Shared(inbox) => inbox
-                .iter()
-                .filter(|event| !self.done.contains(&event.id))
-                .cloned()
-                .collect(),
+    /// The events the relays hold for our trade key that are not marked done, oldest first,
+    /// and whether the read reached the start of its window.
+    async fn fresh(&mut self) -> Result<Vec<Event>, String> {
+        self.read_complete = false;
+        let (mut fresh, complete): (Vec<Event>, bool) = match &self.source {
+            Source::Shared { inbox, complete } => (
+                inbox
+                    .iter()
+                    .filter(|event| !self.done.contains(&event.id))
+                    .cloned()
+                    .collect(),
+                *complete,
+            ),
             Source::Own => {
                 let filter = Filter::new()
                     .kind(Kind::PrivateDirectMessage)
                     .pubkey(self.trade.public_key())
-                    .since(self.since)
-                    .limit(500);
-                let events = self
-                    .client
-                    .fetch_events(filter)
-                    .timeout(RELAY_TIMEOUT)
-                    .await
-                    .map_err(|e| format!("fetch: {e}"))?;
-                events
-                    .iter()
-                    .filter(|event| !self.done.contains(&event.id))
-                    .cloned()
-                    .collect()
+                    .since(self.since);
+                let paged = fetch_paged(&self.client, filter, PAGE_EVENTS, MAX_PAGES).await?;
+                (
+                    paged
+                        .events
+                        .into_iter()
+                        .filter(|event| !self.done.contains(&event.id))
+                        .collect(),
+                    paged.complete,
+                )
             }
         };
         fresh.sort_by_key(|event| (event.created_at, event.id));
+        self.read_complete = complete;
         Ok(fresh)
     }
 
@@ -464,9 +487,10 @@ pub async fn step_seller(
                     }
                 }
             }
-            // Only after a fetch that worked, and after what it brought: an unanswered offer
-            // must not end on a round that could not read its answer (#83).
-            if run.expire_unanswered(now) {
+            // Only after a fetch that worked and read its whole window, and after what it
+            // brought: an unanswered offer must not end on a round that could not read its
+            // answer (#83), nor on one where a flood left older events unread.
+            if link.read_complete() && run.expire_unanswered(now) {
                 store.save_seller(run)?;
             }
         }

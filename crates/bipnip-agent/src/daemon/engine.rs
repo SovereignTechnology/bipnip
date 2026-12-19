@@ -43,7 +43,7 @@ use crate::lease::run::{BuyerConfig, BuyerRun, Outgoing, SellerConfig, SellerRun
 use crate::lease::store::{LeaseStore, StoreError};
 use crate::lease::watch::Watch;
 use crate::lease::{DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA};
-use crate::relay::{self, RELAY_TIMEOUT};
+use crate::relay;
 use crate::ring::cmd::{self as ring_cmd, CreateParams, JoinParams};
 use crate::ring::link as ring_link;
 use crate::ring::run::RingRun;
@@ -54,9 +54,6 @@ use crate::ring::store::RingStore;
 const BUYER_MAX_ROUTING_FEE_MSAT: u64 = 10_000;
 /// How many ticks pass between tries to reach an instance whose proof of work is not known yet.
 const RESOLVE_EVERY_TICKS: u32 = 12;
-/// Ceiling on events taken from the relays per tick. Filters are per trade key over a 3-day
-/// window, so a hostile relay could otherwise hand back an unbounded backlog.
-const MAX_EVENTS_PER_TICK: usize = 500;
 /// How many ticks pass between looks for finished runs that are old enough to put away.
 const TIDY_EVERY_TICKS: u32 = 720;
 /// How long a finished run stays where it is listed before it is put away, in seconds.
@@ -656,32 +653,37 @@ impl Engine {
         let filter = Filter::new()
             .kind(Kind::PrivateDirectMessage)
             .pubkeys(keys)
-            .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)))
-            // A hostile relay could answer with an unbounded backlog; bound one tick's work.
-            .limit(MAX_EVENTS_PER_TICK);
-        match self
-            .client
-            .fetch_events(filter)
-            .timeout(RELAY_TIMEOUT)
-            .await
-        {
-            Ok(events) => {
+            .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)));
+        // Filters cover every run's trade key over a 3-day window: read in pages, within a
+        // budget, so a hostile relay cannot hand back an unbounded backlog, nor a flood push a
+        // run's answer out of one capped read unnoticed.
+        match relay::fetch_paged(&self.client, filter, relay::PAGE_EVENTS, relay::MAX_PAGES).await {
+            Ok(paged) => {
+                if !paged.complete {
+                    (self.log)(format!(
+                        "problem: relays: more than {} events in the window; nothing ends for want of an answer this round",
+                        relay::PAGE_EVENTS * relay::MAX_PAGES
+                    ));
+                }
                 for entry in &mut self.entries {
                     let key = entry.link.trade_pubkey();
                     entry.link.deliver(
-                        events
+                        paged
+                            .events
                             .iter()
                             .filter(|event| addressed_to(event, &key))
                             .cloned()
                             .collect(),
+                        paged.complete,
                     );
                 }
             }
             Err(e) => {
-                // Nothing new this round; the runs still look at the node.
+                // Nothing new this round; the runs still look at the node, and nothing ends
+                // for want of an answer it could not read.
                 (self.log)(format!("problem: relays: {e}"));
                 for entry in &mut self.entries {
-                    entry.link.deliver(Vec::new());
+                    entry.link.deliver(Vec::new(), false);
                 }
             }
         }

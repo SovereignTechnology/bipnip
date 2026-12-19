@@ -4,6 +4,7 @@
 //! (`SignedStatement::from_event`) and anything that fails is dropped, so a relay can withhold a
 //! binding but cannot invent one.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use mostro_core::lease_order::{KIND_LEASE_ORDER, LeaseOrder};
@@ -12,13 +13,77 @@ use mostro_core::node_binding::{
 };
 use mostro_core::prelude::NOSTR_INFO_EVENT_KIND;
 use mostro_core::ring_order::RingOrder;
-use nostr_sdk::prelude::{Client, Event, Filter, Kind, PublicKey};
+use nostr_sdk::prelude::{Client, Event, Filter, Kind, PublicKey, Timestamp};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
 
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Events per page when reading a trade key's messages.
+pub const PAGE_EVENTS: usize = 500;
+/// Pages per read. With [`PAGE_EVENTS`] this bounds one read at 4000 events, which still fits in
+/// a link's handled-event memory.
+pub const MAX_PAGES: usize = 8;
+
+/// What one paged read brought back.
+#[derive(Debug, Default)]
+pub struct Paged {
+    /// Every event read, each once.
+    pub events: Vec<Event>,
+    /// True when the read reached the start of the window: no page came back full. False when
+    /// the page budget ran out first, so older events (an answer a flood pushed back) may not
+    /// have been read.
+    pub complete: bool,
+}
+
+/// Reads `filter` newest first, one page of `page` events at a time, each page ending where the
+/// previous one did (`until`, inclusive, with repeats dropped), for at most `max_pages` pages.
+/// A relay answers a `limit` with the newest events, so anyone who floods a trade key could
+/// otherwise push its real messages out of a single capped read.
+pub async fn fetch_paged(
+    client: &Client,
+    filter: Filter,
+    page: usize,
+    max_pages: usize,
+) -> Result<Paged, String> {
+    let mut paged = Paged::default();
+    let mut seen = HashSet::new();
+    let mut until: Option<Timestamp> = None;
+    for _ in 0..max_pages {
+        let mut one = filter.clone().limit(page);
+        if let Some(until) = until {
+            one = one.until(until);
+        }
+        let events = client
+            .fetch_events(one)
+            .timeout(RELAY_TIMEOUT)
+            .await
+            .map_err(|e| format!("fetch: {e}"))?;
+        let got = events.len();
+        let mut oldest: Option<Timestamp> = None;
+        let mut new = 0usize;
+        for event in events {
+            oldest = Some(oldest.map_or(event.created_at, |o| o.min(event.created_at)));
+            if seen.insert(event.id) {
+                paged.events.push(event);
+                new += 1;
+            }
+        }
+        if got < page {
+            paged.complete = true;
+            return Ok(paged);
+        }
+        // A full page brought nothing new: a full page's worth share one second. Stop rather
+        // than ask for the same page again.
+        if new == 0 {
+            return Ok(paged);
+        }
+        until = oldest;
+    }
+    Ok(paged)
+}
 
 /// Which relays took an event and which did not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -401,6 +466,66 @@ mod tests {
         .to_event_builder()
         .finalize(keys)
         .expect("sign")
+    }
+
+    async fn notes(relays: &[String], keys: &Keys, times: &[u64]) {
+        for (i, at) in times.iter().enumerate() {
+            let event = EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                .custom_created_at(Timestamp::from(*at))
+                .finalize(keys)
+                .expect("sign");
+            publish(&event, relays).await.expect("publish");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paged_read_reaches_the_oldest_event_or_says_it_did_not() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let keys = Keys::generate();
+        let times: Vec<u64> = (0..25).map(|i| 1_000 + i).collect();
+        notes(&relays, &keys, &times).await;
+        let client = connected(&relays).await.expect("connect");
+        let filter = Filter::new().kind(Kind::TextNote).author(keys.public_key());
+
+        // Pages of 10: three pages reach the oldest (the last one comes back short).
+        let all = fetch_paged(&client, filter.clone(), 10, 5)
+            .await
+            .expect("read");
+        assert!(all.complete);
+        assert_eq!(all.events.len(), 25);
+        assert!(
+            all.events
+                .iter()
+                .any(|e| e.created_at == Timestamp::from(1_000))
+        );
+
+        // A budget of two pages stops short of the oldest and says so.
+        let short = fetch_paged(&client, filter, 10, 2).await.expect("read");
+        assert!(!short.complete);
+        assert!(short.events.len() < 25);
+        assert!(
+            !short
+                .events
+                .iter()
+                .any(|e| e.created_at == Timestamp::from(1_000))
+        );
+        client.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_page_in_one_second_is_an_incomplete_read() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let keys = Keys::generate();
+        // An answer, then a flood all in one later second, more than a page.
+        notes(&relays, &keys, &[1_000]).await;
+        notes(&relays, &keys, &[2_000; 12]).await;
+        let client = connected(&relays).await.expect("connect");
+        let filter = Filter::new().kind(Kind::TextNote).author(keys.public_key());
+        let read = fetch_paged(&client, filter, 10, 5).await.expect("read");
+        assert!(!read.complete, "the flood hides the answer: not complete");
+        client.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
