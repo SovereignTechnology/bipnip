@@ -1,0 +1,3 @@
+# gitleaks fingerprints of known non-secrets in history (repo-scan 2026-12, R-15). Commit-bound: a new hit is never covered.
+# 8a21d69 (#21) config.rs test: secp256k1 generator x-coordinate (public key of secret key 1), a test instance pubkey.
+8a21d6906c56e3fbcbb515059194c03886d884d2:crates/bipnip-agent/src/config.rs:generic-api-key:179
