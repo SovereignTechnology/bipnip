@@ -97,13 +97,8 @@ impl RingStore {
                 .map_err(StoreError::File)
                 .and_then(|json| RingRun::from_json(&json));
             match run {
-                Ok(run) if run.store_key() == key => {
-                    if let Some(outpoint) = run.opened_outpoint() {
-                        self.held.hold_opened(outpoint);
-                    }
-                    if let Some(outpoint) = run.taken_outpoint() {
-                        self.held.hold_taken(outpoint);
-                    }
+                Ok(mut run) if run.store_key() == key => {
+                    run.take_up_held(self.held.clone());
                     loaded.runs.push(run);
                 }
                 Ok(_) => loaded.problems.push((

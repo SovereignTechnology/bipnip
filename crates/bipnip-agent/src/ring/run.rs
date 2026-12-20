@@ -48,7 +48,7 @@ use uuid::Uuid;
 pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
 use crate::config::Repeats;
-use crate::held::HeldChannels;
+use crate::held::{HeldChannels, Opening};
 use crate::lease::store::StoreError;
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -275,6 +275,12 @@ pub struct RingRun {
     /// The channels the runs stepped beside this one hold (#124). Not stored: the store fills
     /// it as it loads its runs.
     held: HeldChannels,
+    /// This run's open to the next member whose channel it has not looked for since (#124): one
+    /// under way, one that came back as an error (it may have funded the channel all the same),
+    /// or, in a run taken up again before it had a channel, one it may have made before it
+    /// stopped. Until then no other run takes a channel to that node or opens one beside it.
+    /// Not stored.
+    open_under_way: Option<Opening>,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -400,6 +406,7 @@ impl RingRun {
             last_look: None,
             look_gap: 0,
             held: HeldChannels::default(),
+            open_under_way: None,
         }
     }
 
@@ -806,6 +813,33 @@ impl RingRun {
         self.held = held;
     }
 
+    /// Shares what the runs stepped beside this one hold, as a run taken up again: holds the
+    /// channel it opened, and the one reported to it once confirmed; and counts an open it may
+    /// have made before it stopped as under way (#124).
+    pub fn take_up_held(&mut self, held: HeldChannels) {
+        if let Some(outpoint) = &self.out_outpoint {
+            held.hold_opened(outpoint);
+        }
+        if let (true, Some(outpoint)) = (self.in_confirmed, &self.in_outpoint) {
+            held.hold_taken(outpoint);
+        }
+        if self.state == RingState::Open
+            && self.out_outpoint.is_none()
+            && self.open_under_way.is_none()
+            && let Some(next) = self.next_node()
+        {
+            self.open_under_way = Some(held.opening(&next));
+        }
+        self.held = held;
+    }
+
+    /// The node we open our channel to, once the roster names it.
+    fn next_node(&self) -> Option<String> {
+        let ring = self.roster.as_ref()?.validate().ok()?;
+        let own = self.seat.node_key().ok()?;
+        ring.opens_to(&own).map(|next| next.to_string())
+    }
+
     /// True once the next member confirmed the channel we opened.
     pub fn our_channel_confirmed(&self) -> bool {
         self.out_confirmed
@@ -978,6 +1012,7 @@ impl RingRun {
             last_look: None,
             look_gap: 0,
             held: HeldChannels::default(),
+            open_under_way: None,
         })
     }
 
@@ -1195,16 +1230,15 @@ impl RingRun {
                         ));
                     }
                     Some(_) => {}
-                    // Nor is one another run of ours holds: one channel is paid for once (#124).
+                    // Nor is one another run of ours holds: one channel is paid for once (#124). A
+                    // report alone holds nothing (the channel is held once our node confirmed
+                    // it): a report the check refuses must not keep it from the run it is for.
                     None if self.held.taken_held(&outpoint) => {
                         return Err(RingRunError::NotOurRing(
                             "another run of ours holds that channel",
                         ));
                     }
-                    None => {
-                        self.held.hold_taken(&outpoint);
-                        self.in_outpoint = Some(outpoint);
-                    }
+                    None => self.in_outpoint = Some(outpoint),
                 }
                 Ok(Vec::new())
             }
@@ -1345,6 +1379,10 @@ impl RingRun {
         if let Some(last) = self.last_look.replace(now) {
             self.look_gap = now.saturating_sub(last);
         }
+        // Only an open ring looks for the channel of an open of its own (#124).
+        if self.state != RingState::Open {
+            self.open_under_way = None;
+        }
         match self.state {
             RingState::Committed => {
                 self.pay_bond(backend).await?;
@@ -1374,7 +1412,9 @@ impl RingRun {
             // no run holds yet may be that open's, and the node may refuse an open beside it:
             // this run neither takes a channel nor opens one until it is over (#124). Read once
             // the node has answered: an open that ended meanwhile holds its channel.
-            let other_opening = self.held.opening_to(&next_node);
+            let other_opening = self
+                .held
+                .opening_before(&next_node, self.open_under_way.as_ref());
             // A run that stopped after opening and before it was saved finds its channel here; a
             // channel another run holds is never its own (#124).
             let already = channels
@@ -1387,6 +1427,14 @@ impl RingRun {
                         && !self.held.opened_held(&channel.funding_outpoint)
                 })
                 .map(|channel| channel.funding_outpoint.clone());
+            // This look settles an open of ours not settled yet: the channel it gave, if any, is
+            // `already`, held before the open stops counting as under way.
+            if !other_opening {
+                if let Some(outpoint) = &already {
+                    self.held.hold_opened(outpoint);
+                }
+                self.open_under_way = None;
+            }
             // In a ring of two, the next member is also the previous one, and both opening at once
             // can cross: Core Lightning refuses the other's open, drops the connection, and with it
             // its own open that the other node had already signed and keeps pending (#116). The
@@ -1416,13 +1464,16 @@ impl RingRun {
             }
             let outpoint = match already {
                 Some(outpoint) => Some(outpoint),
-                None if holds || other_opening => None,
+                // Nor do we open beside another run's open to the same node (#124).
+                None if holds || other_opening || self.held.opening_to(&next_node) => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
-                    let under_way = self.held.opening(&next_node);
+                    // Kept until the next look if the open comes back as an error: it may have
+                    // funded the channel all the same (an answer lost) (#124).
+                    self.open_under_way = Some(self.held.opening(&next_node));
                     let opened = backend
                         .open_channel(&OpenRequest {
                             remote_pubkey: next_node.clone(),
@@ -1434,22 +1485,26 @@ impl RingRun {
                         .await?;
                     // Held before the open counts as over, with nothing between.
                     self.held.hold_opened(&opened);
-                    drop(under_way);
+                    self.open_under_way = None;
                     Some(opened)
                 }
             };
             match outpoint {
                 Some(outpoint) => {
-                    self.held.hold_opened(&outpoint);
                     self.out_outpoint = Some(outpoint.clone());
                     out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
                 }
                 None if holds => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
                 None => {}
             }
-        } else if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
-            // The window is over, or the channel opened: the wait holds nothing any more.
-            self.waiting_on = None;
+        } else {
+            // The window is over, or the channel opened: no look for it comes any more, and an
+            // open of ours not settled yet holds nothing back (#124).
+            self.open_under_way = None;
+            if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+                // Nor does the wait.
+                self.waiting_on = None;
+            }
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the
@@ -1483,10 +1538,16 @@ impl RingRun {
                 }
                 Some(c) if c.confirmations == 0 => Some("it is not confirmed yet"),
                 Some(c) if !c.active => Some(NOT_ACTIVE),
+                // Another run of ours confirmed the same channel first (#124).
+                Some(_) if self.held.taken_held(&outpoint) => {
+                    Some("another run of ours holds that channel")
+                }
                 Some(_) => None,
             };
             match problem {
                 None => {
+                    // Held with the confirmation, with nothing between the check above and here.
+                    self.held.hold_taken(&outpoint);
                     self.stall.clear();
                     self.in_confirmed = true;
                     self.hold(None);

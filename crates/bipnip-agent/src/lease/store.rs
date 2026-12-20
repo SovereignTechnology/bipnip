@@ -195,10 +195,8 @@ impl LeaseStore {
             };
             if let Some(key) = stem.strip_prefix("seller-") {
                 match SellerRun::from_json(&json) {
-                    Ok(run) if run.store_key() == key => {
-                        if let Some(outpoint) = run.funding_outpoint() {
-                            self.held.hold_opened(outpoint);
-                        }
+                    Ok(mut run) if run.store_key() == key => {
+                        run.take_up_held(self.held.clone());
                         loaded.sellers.push(run);
                     }
                     Ok(_) => loaded.problems.push((name, misnamed())),
@@ -208,10 +206,8 @@ impl LeaseStore {
                 let run = BuyerLease::load(&self.dir.join(format!("buyer-{key}.lease")))
                     .and_then(|lease| BuyerRun::from_json(&json, lease));
                 match run {
-                    Ok(run) if run.store_key() == key => {
-                        if let Some(outpoint) = run.funding_outpoint() {
-                            self.held.hold_taken(outpoint);
-                        }
+                    Ok(mut run) if run.store_key() == key => {
+                        run.take_up_held(self.held.clone());
                         loaded.buyers.push(run);
                     }
                     Ok(_) => loaded.problems.push((name, misnamed())),
