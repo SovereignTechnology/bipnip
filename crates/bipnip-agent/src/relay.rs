@@ -179,12 +179,18 @@ pub struct InstanceInfo {
 }
 
 /// What the newest of `events` that `instance` signed says. `None` when there is none. A relay
-/// can serve an older event or none; it cannot forge one.
+/// can serve an older event or none; it cannot forge one. Of events made in the same second,
+/// the one with the lowest liquidity revision (none lowest), whatever order the relays gave.
 fn newest_instance_info(events: &[Event], instance: &PublicKey) -> Option<InstanceInfo> {
     events
         .iter()
         .filter(|event| event.pubkey == *instance && event.verify().is_ok())
-        .max_by_key(|event| event.created_at)
+        .max_by_key(|event| {
+            (
+                event.created_at,
+                std::cmp::Reverse(liquidity_revision_of_info(event)),
+            )
+        })
         .map(|event| InstanceInfo {
             pow: pow_of_info(event),
             liquidity_revision: liquidity_revision_of_info(event),
@@ -215,7 +221,9 @@ pub async fn read_instance_info(
 /// event it came from was made: what the event found says, tag or no tag, unless it is older
 /// than the one the instance's revision came from ([`InstanceConfig::info_at`]). A relay that
 /// missed the newest event can still serve an older one, and an instance that took its tag
-/// away must not get it back that way. A read that failed, or found no event, keeps what the
+/// away must not get it back that way. An event made in the same second replaces the revision
+/// only with a lower one, so two such events never take turns. A read that failed, or found no
+/// event, keeps what the
 /// instance had: relays that do not answer in time end the read with no event and no error,
 /// and that says nothing about the instance (#115).
 pub fn revision_after_read(
@@ -223,7 +231,13 @@ pub fn revision_after_read(
     read: &Result<Option<InstanceInfo>, String>,
 ) -> (Option<u32>, Option<u64>) {
     match read {
-        Ok(Some(info)) if instance.info_at.is_none_or(|at| info.created_at >= at) => {
+        Ok(Some(info))
+            if instance.info_at.is_none_or(|at| {
+                info.created_at > at
+                    || (info.created_at == at
+                        && info.liquidity_revision < instance.liquidity_revision)
+            }) =>
+        {
             (info.liquidity_revision, Some(info.created_at))
         }
         _ => (instance.liquidity_revision, instance.info_at),
@@ -728,6 +742,11 @@ mod tests {
             read(&[new.clone(), garbled]).and_then(|info| info.liquidity_revision),
             None
         );
+        // Two events made in the same second: the lower revision, in either order.
+        let twin = info(&instance, 200, &[("pow", "3")]);
+        for events in [[new.clone(), twin.clone()], [twin.clone(), new.clone()]] {
+            assert_eq!(read(&events).and_then(|info| info.liquidity_revision), None);
+        }
         let forged = info(&Keys::generate(), 900, &[("liquidity_revision", "1")]);
         assert_eq!(
             read(&[old, forged]).and_then(|info| info.liquidity_revision),
@@ -771,6 +790,13 @@ mod tests {
             after(instance(None, Some(200)), found(Some(1), 100)),
             (None, Some(200))
         );
+        // Another event made in the same second: only a lower revision replaces it.
+        assert_eq!(after(tagged(), found(None, 100)), (None, Some(100)));
+        assert_eq!(
+            after(instance(None, Some(100)), found(Some(1), 100)),
+            (None, Some(100))
+        );
+        assert_eq!(after(tagged(), found(Some(2), 100)), (Some(1), Some(100)));
         // No event, or a failed read.
         assert_eq!(after(tagged(), Ok(None)), (Some(1), Some(100)));
         assert_eq!(after(instance(None, None), Ok(None)), (None, None));
