@@ -53,6 +53,14 @@ const INVALID_PARAMS: i32 = -32602;
 
 /// One call on a connection of its own, as `lightning-cli` makes it.
 async fn call_on(socket: &Path, method: &str, params: Value) -> Result<Value, BackendError> {
+    // Whoever can connect to this socket is the node: refuse one that is
+    // writable by group or others before opening it.
+    crate::secret::check_cln_socket(socket).map_err(|e| {
+        BackendError::Unavailable(format!(
+            "Core Lightning's RPC socket {}: {e}",
+            socket.display()
+        ))
+    })?;
     let mut rpc = ClnRpc::new(socket).await.map_err(|_| {
         BackendError::Unavailable("Core Lightning's RPC socket cannot be opened".into())
     })?;

@@ -25,6 +25,7 @@
 //! it already handled.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;
@@ -36,7 +37,7 @@ use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
-use crate::relay::{RELAY_TIMEOUT, connected};
+use crate::relay::{MAX_PAGES, PAGE_EVENTS, RELAY_TIMEOUT, connected, fetch_paged};
 use crate::ring_wire::{self, RingIncoming};
 
 /// A message a poll found, not handled yet.
@@ -54,9 +55,38 @@ pub struct Received {
 enum Source {
     /// The link asks the relays itself and owns its connection.
     Own,
-    /// The daemon asks for all runs at once; these are the events it last found for this link,
-    /// or why it could not ask this round.
-    Shared(Result<Vec<Event>, String>),
+    /// The daemon asks for all runs at once; these are the events it last found for this link
+    /// and whether that read reached the start of its window, or why it could not ask this
+    /// round.
+    Shared(Result<(Vec<Event>, bool), String>),
+}
+
+/// How many processed event ids to remember per run. A relay resends everything it holds,
+/// so without a cap this set grows without bound in a long-lived daemon.
+const DONE_CAP: usize = 4096;
+
+/// A bounded set of handled event ids: eviction is oldest-first, and an event evicted
+/// before the run ends is at worst processed twice (runs are idempotent over replays).
+#[derive(Default)]
+struct DoneSet {
+    set: HashSet<EventId>,
+    order: VecDeque<EventId>,
+}
+
+impl DoneSet {
+    fn insert(&mut self, id: EventId) {
+        if self.set.insert(id) {
+            self.order.push_back(id);
+            while self.order.len() > DONE_CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+    fn contains(&self, id: &EventId) -> bool {
+        self.set.contains(id)
+    }
 }
 
 /// One run's connection to its instance's relays, under one trade key.
@@ -68,9 +98,12 @@ pub struct Link {
     instance: PublicKey,
     pow: u8,
     since: Timestamp,
-    done: HashSet<EventId>,
+    done: DoneSet,
     /// Which finished leases and ring edges this link writes up as outcomes.
     outcomes: PublishOutcomes,
+    /// Whether the last poll read everything the relays hold in its window. Nothing may end
+    /// for want of an answer on a round that could not read it all.
+    read_complete: bool,
     /// Whether the instance answers an offer or a take sent again with what its first copy
     /// made, so a run may send one again (#115).
     repeats: Repeats,
@@ -102,8 +135,9 @@ impl Link {
             instance,
             pow,
             since: Timestamp::from(since),
-            done: HashSet::new(),
+            done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
+            read_complete: false,
             repeats: Repeats::default(),
         })
     }
@@ -119,14 +153,15 @@ impl Link {
     ) -> Self {
         Link {
             client,
-            source: Source::Shared(Ok(Vec::new())),
+            source: Source::Shared(Ok((Vec::new(), false))),
             identity,
             trade,
             instance,
             pow,
             since: Timestamp::from(0),
-            done: HashSet::new(),
+            done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
+            read_complete: false,
             repeats: Repeats::default(),
         }
     }
@@ -160,12 +195,12 @@ impl Link {
         self.publish(&event).await
     }
 
-    /// Hands a shared link everything the relays now hold for its trade key. The next poll
-    /// reads from this, skipping what is marked done. Nothing happens on a link with a
-    /// connection of its own.
-    pub fn deliver(&mut self, events: Vec<Event>) {
+    /// Hands a shared link what the relays now hold for its trade key, and whether that read
+    /// reached the start of its window. The next poll reads from this, skipping what is marked
+    /// done. Nothing happens on a link with a connection of its own.
+    pub fn deliver(&mut self, events: Vec<Event>, complete: bool) {
         if let Source::Shared(inbox) = &mut self.source {
-            *inbox = Ok(events);
+            *inbox = Ok((events, complete));
         }
     }
 
@@ -177,6 +212,13 @@ impl Link {
         if let Source::Shared(inbox) = &mut self.source {
             *inbox = Err(error);
         }
+    }
+
+    /// Whether the last poll read everything the relays hold for this trade key in its window.
+    /// False after a failed read, and after a read that ran out of pages (a flood may have
+    /// pushed an answer back).
+    pub fn read_complete(&self) -> bool {
+        self.read_complete
     }
 
     /// The trade key this link reads for.
@@ -223,34 +265,38 @@ impl Link {
         self.publish(&event).await
     }
 
-    /// The events the relays hold for our trade key that are not marked done, oldest first.
-    async fn fresh(&self) -> Result<Vec<Event>, String> {
-        let mut fresh: Vec<Event> = match &self.source {
+    /// The events the relays hold for our trade key that are not marked done, oldest first,
+    /// and whether the read reached the start of its window.
+    async fn fresh(&mut self) -> Result<Vec<Event>, String> {
+        self.read_complete = false;
+        let (mut fresh, complete): (Vec<Event>, bool) = match &self.source {
             Source::Shared(Err(e)) => return Err(e.clone()),
-            Source::Shared(Ok(inbox)) => inbox
-                .iter()
-                .filter(|event| !self.done.contains(&event.id))
-                .cloned()
-                .collect(),
+            Source::Shared(Ok((inbox, complete))) => (
+                inbox
+                    .iter()
+                    .filter(|event| !self.done.contains(&event.id))
+                    .cloned()
+                    .collect(),
+                *complete,
+            ),
             Source::Own => {
                 let filter = Filter::new()
                     .kind(Kind::PrivateDirectMessage)
                     .pubkey(self.trade.public_key())
                     .since(self.since);
-                let events = self
-                    .client
-                    .fetch_events(filter)
-                    .timeout(RELAY_TIMEOUT)
-                    .await
-                    .map_err(|e| format!("fetch: {e}"))?;
-                events
-                    .iter()
-                    .filter(|event| !self.done.contains(&event.id))
-                    .cloned()
-                    .collect()
+                let paged = fetch_paged(&self.client, filter, PAGE_EVENTS, MAX_PAGES).await?;
+                (
+                    paged
+                        .events
+                        .into_iter()
+                        .filter(|event| !self.done.contains(&event.id))
+                        .collect(),
+                    paged.complete,
+                )
             }
         };
         fresh.sort_by_key(|event| (event.created_at, event.id));
+        self.read_complete = complete;
         Ok(fresh)
     }
 
@@ -466,10 +512,11 @@ pub async fn step_seller(
                     }
                 }
             }
-            // Only after a fetch that worked, and after what it brought: an unanswered offer
-            // must not end on a round that could not read its answer (#83), nor an untaken one
-            // on a round that could not read a take (#98).
-            if run.expire_unanswered(now) {
+            // Only after a fetch that worked and read its whole window, and after what it
+            // brought: an unanswered offer must not end on a round that could not read its
+            // answer (#83), nor an untaken one on a round that could not read a take (#98), nor
+            // on one where a flood left older events unread.
+            if link.read_complete() && run.expire_unanswered(now) {
                 store.save_seller(run)?;
             }
         }

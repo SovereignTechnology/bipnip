@@ -2731,7 +2731,7 @@ async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
     assert_eq!(run.state(), RingState::Offering);
     // A round that read them, before the hour is over, ends nothing either.
     let mut read = link();
-    read.deliver(Vec::new());
+    read.deliver(Vec::new(), true);
     step(&mut run, &mut read, &member.node, &store, given_up_at - 1)
         .await
         .expect("step");
@@ -2762,7 +2762,7 @@ async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
     let event =
         lease_wire::seal_for_peer(&echo, &table.instance, member.trade.public_key()).expect("seal");
     let mut late = link();
-    late.deliver(vec![event]);
+    late.deliver(vec![event], true);
     let report = step(&mut run, &mut late, &member.node, &store, given_up_at)
         .await
         .expect("step");

@@ -485,6 +485,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "ldk-server-client",
+ "libc",
  "prost 0.13.5",
  "rustls",
  "rustls-pemfile",

@@ -45,7 +45,7 @@ use crate::lease::run::{BuyerConfig, BuyerRun, Outgoing, SellerConfig, SellerRun
 use crate::lease::store::{LeaseStore, StoreError};
 use crate::lease::watch::Watch;
 use crate::lease::{DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA};
-use crate::relay::{self, RELAY_TIMEOUT};
+use crate::relay;
 use crate::ring::cmd::{self as ring_cmd, CreateParams, JoinParams};
 use crate::ring::link as ring_link;
 use crate::ring::run::RingRun;
@@ -697,6 +697,11 @@ impl Engine {
             };
             let link = self.link(instance, run.trade_index())?;
             let grant = self.policy.grant(&name).map_err(|e| e.to_string())?;
+            if grant.is_none() {
+                (self.log)(format!(
+                    "warning: {name} has no grant: it was started outside this daemon and the spending limits do not apply to it"
+                ));
+            }
             let line = run.line();
             (self.log)(line.clone());
             self.entries.push(Entry {
@@ -802,21 +807,27 @@ impl Engine {
             .kind(Kind::PrivateDirectMessage)
             .pubkeys(keys)
             .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)));
-        match self
-            .client
-            .fetch_events(filter)
-            .timeout(RELAY_TIMEOUT)
-            .await
-        {
-            Ok(events) => {
+        // Filters cover every run's trade key over a 3-day window: read in pages, within a
+        // budget, so a hostile relay cannot hand back an unbounded backlog, nor a flood push a
+        // run's answer out of one capped read unnoticed.
+        match relay::fetch_paged(&self.client, filter, relay::PAGE_EVENTS, relay::MAX_PAGES).await {
+            Ok(paged) => {
+                if !paged.complete {
+                    (self.log)(format!(
+                        "problem: relays: more than {} events in the window; nothing ends for want of an answer this round",
+                        relay::PAGE_EVENTS * relay::MAX_PAGES
+                    ));
+                }
                 for entry in &mut self.entries {
                     let key = entry.link.trade_pubkey();
                     entry.link.deliver(
-                        events
+                        paged
+                            .events
                             .iter()
                             .filter(|event| addressed_to(event, &key))
                             .cloned()
                             .collect(),
+                        paged.complete,
                     );
                 }
             }
@@ -1112,11 +1123,13 @@ impl Engine {
                     params: parked.params.clone(),
                     call,
                 };
-                let result = self
-                    .start_run(&again, Some(&parked), lines, &Caller::Owner)
-                    .await?;
+                // Consume the approval *before* the run starts: if the daemon dies (or the run
+                // fails) after any side effect, the approval is already gone and cannot be
+                // spent twice. A failure before any side effect just means the operator
+                // approves again.
                 self.policy.unpark(approval).map_err(internal)?;
-                Ok(result)
+                self.start_run(&again, Some(&parked), lines, &Caller::Owner)
+                    .await
             }
             Call::Deny(approval) => {
                 self.policy

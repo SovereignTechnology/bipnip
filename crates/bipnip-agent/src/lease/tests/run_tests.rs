@@ -2619,6 +2619,8 @@ fn claimed(out: Vec<Outgoing>, lease_id: &str) -> String {
         panic!("not a claim");
     };
     assert_eq!(claim.lease_id, lease_id);
+    // It goes under a request id of its own, so the instance's refusal can name it.
+    assert_eq!(kind.request_id, Some(claim_request_id(&claim.invoice)));
     claim.invoice.clone()
 }
 
@@ -2670,11 +2672,7 @@ async fn a_seller_owed_the_buyers_bond_claims_it_and_then_gives_the_upfront_paym
 
     // The instance refuses the claim (the bond is not settled yet): a new one goes out, but
     // only after a while.
-    let refusal = Message::cant_do(
-        Some(stage.order_id),
-        None,
-        Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
-    );
+    let refusal = refusal_of(&stage, &first);
     let refused = stage.to_seller(&mut seller, &refusal).await;
     assert!(matches!(refused, Err(RunError::Refused(_))), "{refused:?}");
     assert_eq!(seller.bond_status(), "owed");
@@ -2731,19 +2729,51 @@ async fn owed_a_bond(stage: &Stage, seller: &mut SellerRun) -> (String, Message)
         seller.tick(&stage.seller_node, NOW).await.expect("tick"),
         &contract.id(),
     );
-    let refusal = Message::cant_do(
-        Some(stage.order_id),
-        None,
-        Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
-    );
+    let refusal = refusal_of(stage, &first);
     (first, refusal)
+}
+
+/// The request id a bond claim for `invoice` went under.
+fn claim_request_id(invoice: &str) -> u64 {
+    let hash = crate::ring::bond::payment_hash_of(invoice).expect("payment hash");
+    u64::from_str_radix(&hash[..13], 16).expect("hex")
+}
+
+/// The instance's refusal of the bond claim for `invoice`, naming the claim's request id.
+fn refusal_of(stage: &Stage, invoice: &str) -> Message {
+    Message::cant_do(
+        Some(stage.order_id),
+        Some(claim_request_id(invoice)),
+        Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+    )
+}
+
+#[tokio::test]
+async fn a_refusal_of_another_message_leaves_the_bond_claim_alone() {
+    // A refusal that names another request, or none (a step sent again, or a refusal read
+    // again once its event left the done set), is not about the claim: it stays as it is, and
+    // no second claim goes out.
+    let (stage, _house) = bonded_stage();
+    let (mut seller, _buyer) = stage.opened().await;
+    let (first, _) = owed_a_bond(&stage, &mut seller).await;
+    for request_id in [None, Some(claim_request_id(&first) ^ 1)] {
+        let other = Message::cant_do(
+            Some(stage.order_id),
+            request_id,
+            Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+        );
+        let refused = stage.to_seller(&mut seller, &other).await;
+        assert!(matches!(refused, Err(RunError::Refused(_))), "{refused:?}");
+        assert_eq!(seller.bond_status(), "claimed");
+    }
+    assert!(next_claim(&mut seller, &stage.seller_node).await.is_none());
 }
 
 #[tokio::test]
 async fn a_claim_set_aside_on_a_refusal_is_still_watched_and_its_payment_ends_the_lease() {
-    // A refusal does not say which message it answers. One that answers a step sent again can
-    // reach the seller after its claim went out, and the instance pays that claim all the same
-    // (#75): dropping it would leave the seller paid and still claiming.
+    // The instance can refuse a claim (the bond not settled yet) and pay it all the same, or a
+    // refusal can cross the payment (#75): dropping the claim would leave the seller paid and
+    // still claiming.
     let (stage, house) = bonded_stage();
     let (mut seller, _buyer) = stage.opened().await;
     let contract = seller.contract().expect("contract").clone();
@@ -2823,14 +2853,18 @@ async fn a_seller_claims_no_more_than_it_can_watch_until_a_claim_set_aside_expir
     let (mut seller, _buyer) = stage.opened().await;
     let contract = seller.contract().expect("contract").clone();
     let node = &stage.seller_node;
-    let (_first, refusal) = owed_a_bond(&stage, &mut seller).await;
+    let (mut latest, _) = owed_a_bond(&stage, &mut seller).await;
     // Eight claims refused one after another: each is set aside, and a new one goes out.
     for _ in 0..7 {
-        let _ = stage.to_seller(&mut seller, &refusal).await;
+        let _ = stage
+            .to_seller(&mut seller, &refusal_of(&stage, &latest))
+            .await;
         let out = next_claim(&mut seller, node).await.expect("claimed again");
-        claimed(out, &contract.id());
+        latest = claimed(out, &contract.id());
     }
-    let _ = stage.to_seller(&mut seller, &refusal).await;
+    let _ = stage
+        .to_seller(&mut seller, &refusal_of(&stage, &latest))
+        .await;
     // Eight set aside, each still payable: no ninth claim, however long the seller waits.
     assert!(next_claim(&mut seller, node).await.is_none());
     // Once they expire, they are forgotten and the seller claims again.
