@@ -749,8 +749,10 @@ impl SellerRun {
     /// repeat with the order its first copy made, and refuses it once that order ended, which
     /// rightly ends the run. The offer only to an instance that says it answers a repeat that
     /// way (`repeats`, #115): to any other it goes once, since a second copy could make a second
-    /// order. Never while the buyer's bond is owed or claimed (a refusal drops an unpaid claim),
-    /// or once the instance canceled the lease.
+    /// order. That holds for a run that stopped while its offer was going out, too: it cannot
+    /// tell whether a relay took the offer, and a lost one only ends the run unanswered
+    /// ([`OFFER_ANSWER_GRACE_SECS`]). Never while the buyer's bond is owed or claimed (a refusal
+    /// drops an unpaid claim), or once the instance canceled the lease.
     pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         let waits_on_instance = match self.state {
             SellerState::Offering => repeats == Repeats::Answered && now < self.offer.expires_at,

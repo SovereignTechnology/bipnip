@@ -2930,6 +2930,8 @@ async fn an_offer_or_a_take_goes_once_to_an_instance_that_does_not_answer_repeat
     // The creator's offer, before and after the instance answers it.
     let identity = &table.members[0].identity;
     let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    // Not even a run with no record yet: it may have stopped while the offer was going out.
+    assert!(never(&run, identity));
     run.note_sent(NOW, std::slice::from_ref(&first), false);
     assert!(never(&run, identity));
     assert!(

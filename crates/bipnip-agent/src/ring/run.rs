@@ -484,9 +484,11 @@ impl RingRun {
     /// the take only before the ring's expiry: the instance answers a repeat with what its first
     /// copy made, and refuses one once the ring ended (#108). The offer and the take only to an
     /// instance that says it answers a repeat that way (`repeats`, #115): to any other each goes
-    /// once, since a second copy could make a second ring or take a second seat. A joiner stored
-    /// before the order's expiry was kept knows none, and does not send its take again. Edge
-    /// reports only before the window ends: the instance refuses them after it.
+    /// once, since a second copy could make a second ring or take a second seat. That holds for a
+    /// run that stopped while its first message was going out, too: it cannot tell whether a
+    /// relay took it, and a lost one only ends the run unanswered ([`RING_ANSWER_GRACE_SECS`]).
+    /// A joiner stored before the order's expiry was kept knows none, and does not send its take
+    /// again. Edge reports only before the window ends: the instance refuses them after it.
     fn owed_to_instance(&self, now: u64, repeats: Repeats) -> Vec<Action> {
         let window_open = self
             .roster

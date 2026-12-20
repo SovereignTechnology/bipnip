@@ -666,6 +666,8 @@ impl Engine {
             .map(|entry| entry.link.trade_pubkey())
             .collect();
         if keys.is_empty() {
+            // Idle: the status still follows what the instances' info events say.
+            self.read_info_if_due().await;
             return;
         }
         let filter = Filter::new()
@@ -710,6 +712,12 @@ impl Engine {
         self.entries
             .retain(|entry| entry.halted.is_some() || !entry.run.finished());
         // After the runs, so that their looks this round wait on no extra relay query.
+        self.read_info_if_due().await;
+    }
+
+    /// Reads the instances' info events again once [`INFO_EVERY_SECS`] passed since the last
+    /// time, whether or not any run is going.
+    async fn read_info_if_due(&mut self) {
         let now = unix_now();
         if now >= self.next_info_at {
             self.next_info_at = now.saturating_add(INFO_EVERY_SECS);
@@ -718,30 +726,29 @@ impl Engine {
     }
 
     /// Reads each usable instance's newest info event again and keeps the liquidity revision it
-    /// advertises now. The proof of work stays as it was settled. An instance whose info event
-    /// could not be read keeps what it had: a relay that fails says nothing about the instance.
-    /// One whose relays hold no info event, or an event with no revision, gets none, and its runs
-    /// send no offer or take twice from their next step (#115).
+    /// advertises now ([`relay::revision_after_read`]). The proof of work stays as it was
+    /// settled. An event with no revision takes the instance's away, and its runs send no offer
+    /// or take twice from their next step (#115). A read that failed or found no event keeps
+    /// what the instance had.
     async fn read_info_again(&mut self) {
         for index in 0..self.instances.len() {
             let pubkey = self.instances[index].pubkey;
-            match relay::read_instance_info(&self.client, &pubkey).await {
-                Ok(info) => {
-                    let revision = info.and_then(|info| info.liquidity_revision);
-                    let instance = &mut self.instances[index];
-                    if instance.liquidity_revision != revision {
-                        instance.liquidity_revision = revision;
-                        (self.log)(format!(
-                            "instance {} (liquidity revision: {})",
-                            pubkey.to_hex(),
-                            revision_text(revision)
-                        ));
-                    }
-                }
-                Err(e) => (self.log)(format!(
+            let read = relay::read_instance_info(&self.client, &pubkey).await;
+            if let Err(e) = &read {
+                (self.log)(format!(
                     "problem: the info event of instance {} could not be read again: {e}",
                     pubkey.to_hex()
-                )),
+                ));
+            }
+            let instance = &mut self.instances[index];
+            let revision = relay::revision_after_read(instance.liquidity_revision, &read);
+            if instance.liquidity_revision != revision {
+                instance.liquidity_revision = revision;
+                (self.log)(format!(
+                    "instance {} (liquidity revision: {})",
+                    pubkey.to_hex(),
+                    revision_text(revision)
+                ));
             }
         }
     }

@@ -208,6 +208,20 @@ pub async fn read_instance_info(
     Ok(newest_instance_info(&events, instance))
 }
 
+/// The liquidity revision an instance has after its info event was read again, `last` being
+/// what it had: what the newest event found says, tag or no tag. A read that failed, or found no
+/// event, keeps `last`. Relays that do not answer in time end the read with no event and no
+/// error, and that says nothing about the instance (#115).
+pub fn revision_after_read(
+    last: Option<u32>,
+    read: &Result<Option<InstanceInfo>, String>,
+) -> Option<u32> {
+    match read {
+        Ok(Some(info)) => info.liquidity_revision,
+        Ok(None) | Err(_) => last,
+    }
+}
+
 /// [`read_instance_info`] over a connection to `relays` of its own.
 pub async fn fetch_instance_info(
     instance: &PublicKey,
@@ -707,6 +721,28 @@ mod tests {
         assert_eq!(
             read(&[old, forged]).and_then(|info| info.liquidity_revision),
             None
+        );
+    }
+
+    /// Read again, an instance's revision follows its newest info event, tag or no tag. A read
+    /// that failed, or found no event (as when no relay answered in time), keeps the last one
+    /// (#115).
+    #[test]
+    fn a_read_with_no_info_event_keeps_the_last_revision() {
+        let found = |liquidity_revision| {
+            Ok(Some(InstanceInfo {
+                pow: Some(2),
+                liquidity_revision,
+            }))
+        };
+        assert_eq!(revision_after_read(None, &found(Some(1))), Some(1));
+        assert_eq!(revision_after_read(Some(1), &found(Some(2))), Some(2));
+        assert_eq!(revision_after_read(Some(1), &found(None)), None);
+        assert_eq!(revision_after_read(Some(1), &Ok(None)), Some(1));
+        assert_eq!(revision_after_read(None, &Ok(None)), None);
+        assert_eq!(
+            revision_after_read(Some(1), &Err("fetch: closed".to_string())),
+            Some(1)
         );
     }
 
