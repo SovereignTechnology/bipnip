@@ -49,6 +49,8 @@ nostr = { version = "0.45.1", features = ["nip06"] }
 # Order ids in Mostro messages, and in the daemon's requests.
 uuid = { version = "1", features = ["serde"] }
 zeroize = "1"
+# `join_all`, to step every run of a round at once (#118). Already built for nostr-sdk.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 secp256k1 = "0.30"
 
 [dev-dependencies]

@@ -6,22 +6,20 @@
 
 use std::future::Future;
 
-/// Steps each of `runs` once with `step`, and gives back what each step returned, in the
-/// order of `runs`.
+/// Steps each of `runs` once with `step`, all at once, and gives back what each step returned,
+/// in the order of `runs`. A round then lasts as long as its slowest run, and one run's node or
+/// relay calls never hold back another's look. Every call has a time limit of its own, and no
+/// step is cut off: an open in flight ends as it would have alone.
 pub async fn step_each<'a, T, F, Fut>(
     runs: impl IntoIterator<Item = &'a mut T>,
-    mut step: F,
+    step: F,
 ) -> Vec<Fut::Output>
 where
     T: 'a,
     F: FnMut(&'a mut T) -> Fut,
     Fut: Future,
 {
-    let mut said = Vec::new();
-    for run in runs {
-        said.push(step(run).await);
-    }
-    said
+    futures_util::future::join_all(runs.into_iter().map(step)).await
 }
 
 #[cfg(test)]
