@@ -15,7 +15,7 @@ use super::store::RingStore;
 use crate::config::Config;
 use crate::lease::cmd::{
     NEW_RUN_LOOKBACK_SECS, RESUME_LOOKBACK_SECS, Session, link_for, next_trade_index, own_binding,
-    problem_lines, unix_now,
+    problem_lines, say_round, unix_now,
 };
 use crate::lease::link::{Link, StepReport};
 use crate::{relay, round};
@@ -344,13 +344,7 @@ pub async fn resume(
             Ok::<_, String>(Some(lines))
         })
         .await;
-        let mut busy = false;
-        for said in said {
-            if let Some(lines) = said? {
-                busy = true;
-                lines.into_iter().for_each(&mut *say);
-            }
-        }
+        let busy = say_round(said, say)?;
         if !busy {
             return Ok(());
         }

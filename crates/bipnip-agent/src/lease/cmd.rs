@@ -448,6 +448,23 @@ fn tell(report: StepReport, say: &mut dyn FnMut(String)) {
     problem_lines(report).into_iter().for_each(say);
 }
 
+/// Says what a resume round's steps had to say, in the order of the runs: each step gives its
+/// lines, `None` for a run already finished, or why its run could not be saved. Gives back
+/// whether any run was stepped, or why a run could not be saved.
+pub(crate) fn say_round(
+    said: impl IntoIterator<Item = Result<Option<Vec<String>>, String>>,
+    say: &mut dyn FnMut(String),
+) -> Result<bool, String> {
+    let mut busy = false;
+    for said in said {
+        if let Some(lines) = said? {
+            busy = true;
+            lines.into_iter().for_each(&mut *say);
+        }
+    }
+    Ok(busy)
+}
+
 /// A step's problems, as [`tell`] says them.
 pub(crate) fn problem_lines(report: StepReport) -> Vec<String> {
     report
@@ -590,13 +607,7 @@ pub async fn resume(
             Ok::<_, String>(Some(lines))
         });
         let (seller_said, buyer_said) = tokio::join!(seller_steps, buyer_steps);
-        let mut busy = false;
-        for said in seller_said.into_iter().chain(buyer_said) {
-            if let Some(lines) = said? {
-                busy = true;
-                lines.into_iter().for_each(&mut *say);
-            }
-        }
+        let busy = say_round(seller_said.into_iter().chain(buyer_said), say)?;
         if !busy {
             return Ok(());
         }
@@ -608,6 +619,33 @@ pub async fn resume(
 mod tests {
     use super::*;
     use crate::lease::run::{BuyerState, SellerState};
+
+    /// A run that could not be saved ends the resume, but only once every other run of the
+    /// round has said what it had to: those steps were taken, and what they did is on disk
+    /// (CodeRabbit on #123).
+    #[test]
+    fn a_round_says_everything_before_a_save_error_ends_it() {
+        let round = vec![
+            Ok(Some(vec!["first".to_string()])),
+            Ok(None),
+            Err("second cannot be saved".to_string()),
+            Ok(Some(vec![
+                "problem: third".to_string(),
+                "third moved on".to_string(),
+            ])),
+            Err("fourth cannot be saved".to_string()),
+        ];
+        let mut said = Vec::new();
+        let ended = say_round(round, &mut |line| said.push(line));
+        assert_eq!(ended, Err("second cannot be saved".to_string()));
+        assert_eq!(said, ["first", "problem: third", "third moved on"]);
+        let mut said = Vec::new();
+        assert_eq!(
+            say_round(vec![Ok(None), Ok(None)], &mut |line| said.push(line)),
+            Ok(false)
+        );
+        assert!(said.is_empty());
+    }
 
     #[test]
     fn trade_indexes_are_handed_out_once_each() {
