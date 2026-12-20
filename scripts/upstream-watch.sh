@@ -144,7 +144,7 @@ for spec in "${FORKS[@]}"; do
     continue
   fi
   case "$base" in
-    merge-base) from=$(git -C "$dir" merge-base HEAD upstream/main) || from="" ;;
+    merge-base) from=$(git -C "$dir" merge-base main upstream/main) || from="" ;;
     tag:*) from=$(git -C "$dir" rev-parse --verify --quiet "${base#tag:}^{commit}") || from="" ;;
   esac
   if [ -z "$from" ]; then
