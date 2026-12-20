@@ -3049,6 +3049,51 @@ async fn a_report_that_fails_the_buyers_check_holds_no_channel() {
 }
 
 #[tokio::test]
+async fn a_halted_seller_settles_its_lost_open_by_a_look_alone() {
+    // #124 (CodeRabbit on #123): a run the engine halted (it could not be saved) moves nothing
+    // more, but an open of its own that lost its answer must not keep other runs off the buyer's
+    // node until a restart. A look at our node alone settles it: the channel is held as that
+    // run's, and nothing is recorded, sent or opened.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+    let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+    one.set_held(held.clone());
+    two.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    for (seller, stage) in [(&mut one, &first), (&mut two, &second)] {
+        let out = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+        assert!(out.is_empty());
+    }
+    first.world.lock().expect("world").lose_open_answers = 1;
+    assert!(one.tick(&first.seller_node, NOW).await.is_err(), "lost");
+    let lost = first.world.lock().expect("world").channels[0]
+        .outpoint
+        .clone();
+    let buyer = first.buyer_node.id();
+    assert!(held.opening_to(&buyer));
+
+    one.settle_open(&first.seller_node).await;
+    assert!(!held.opening_to(&buyer), "settled");
+    assert!(held.opened_held(&lost), "and its channel held");
+    assert_eq!(one.state(), SellerState::Opening);
+    assert_eq!(one.funding_outpoint(), None);
+    assert_eq!(first.channels(), 1);
+
+    to_instance(two.tick(&second.seller_node, NOW).await.expect("tick"));
+    assert_eq!(first.channels(), 2);
+    assert_ne!(two.funding_outpoint(), Some(lost.as_str()));
+}
+
+#[tokio::test]
 async fn a_seller_whose_open_lost_its_answer_keeps_its_channel_from_other_runs() {
     // #124 (CodeRabbit on #123): an open funds the channel and comes back as an error. Until that
     // run looks again, the channel stays its own: another run to the same buyer neither takes it

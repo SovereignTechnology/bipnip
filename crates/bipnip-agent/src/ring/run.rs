@@ -833,6 +833,9 @@ impl RingRun {
         self.held = held;
     }
 
+    /// For a run the engine halted: settles an open of its own not settled yet (#124).
+    pub async fn settle_open(&mut self, _backend: &dyn LightningBackend, _now: u64) {}
+
     /// The node we open our channel to, once the roster names it.
     fn next_node(&self) -> Option<String> {
         let ring = self.roster.as_ref()?.validate().ok()?;

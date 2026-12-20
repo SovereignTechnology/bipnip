@@ -760,6 +760,9 @@ impl SellerRun {
         self.held = held;
     }
 
+    /// For a run the engine halted: settles an open of its own not settled yet (#124).
+    pub async fn settle_open(&mut self, _backend: &dyn LightningBackend) {}
+
     /// True when the instance said `canceled` after the channel was opened. The run keeps
     /// waiting for the preimage regardless.
     pub fn canceled_by_instance(&self) -> bool {

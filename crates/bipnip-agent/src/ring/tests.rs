@@ -3320,6 +3320,36 @@ async fn a_member_whose_open_lost_its_answer_keeps_the_open_its_own() {
 }
 
 #[tokio::test]
+async fn a_halted_member_settles_its_lost_open_by_a_look_alone() {
+    // #124 (CodeRabbit on #123): a run the engine halted moves nothing more, but an open of its
+    // own that lost its answer must not keep other runs off the next member's node until a
+    // restart. A look at our node alone settles it, and holds the channel as the run's.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let next = table.members[2].node.id();
+    table.world.lock().expect("world").lose_open_answers = 1;
+    let node = &table.members[1].node;
+    assert!(runs[1].tick(node, NOW + 10).await.is_err(), "lost");
+    let lost = table
+        .world
+        .lock()
+        .expect("world")
+        .channels
+        .last()
+        .expect("funded")
+        .outpoint
+        .clone();
+    assert!(held.opening_to(&next));
+
+    runs[1].settle_open(node, NOW + 20).await;
+    assert!(!held.opening_to(&next), "settled");
+    assert!(held.opened_held(&lost), "and its channel held");
+    assert_eq!(runs[1].opened_outpoint(), None, "nothing recorded");
+}
+
+#[tokio::test]
 async fn a_channel_reported_to_a_member_is_held_only_once_confirmed() {
     // #124 (CodeRabbit on #123): a report alone holds nothing, or a report that fails the check
     // would keep the channel from the run it is for. The member holds it once its node confirms
