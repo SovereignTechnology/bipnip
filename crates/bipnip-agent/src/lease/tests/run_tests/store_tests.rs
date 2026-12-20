@@ -464,3 +464,42 @@ async fn a_store_holds_the_channels_of_the_runs_it_loads() {
     assert!(held.opened_held(&outpoint) && held.taken_held(&outpoint));
     assert!(!HeldChannels::default().opened_held(&outpoint));
 }
+
+#[tokio::test]
+async fn a_store_lends_runs_of_another_kind_its_channels_only() {
+    // #124: `lease resume` and `ring resume` step one kind of run, and the other kind's store
+    // only lends its channels. An open a stored run may have made before it stopped is that
+    // run's to settle, at a look of its own.
+    let stage = Stage::new();
+    let path = dir("lends");
+    let store = LeaseStore::open(&path).expect("store");
+    let lend = |held: &HeldChannels| {
+        LeaseStore::open(&path)
+            .expect("store")
+            .with_held(held.clone())
+            .hold_channels()
+            .expect("holds");
+    };
+    let buyer_node = stage.buyer_node.id();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opening);
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    lend(&held);
+    assert!(!held.opening_to(&buyer_node), "no open lent");
+
+    to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let outpoint = seller.funding_outpoint().expect("opened").to_string();
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    lend(&held);
+    assert!(held.opened_held(&outpoint));
+}

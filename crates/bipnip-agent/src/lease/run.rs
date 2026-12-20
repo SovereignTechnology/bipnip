@@ -745,12 +745,17 @@ impl SellerRun {
         self.held = held;
     }
 
-    /// Shares what the runs stepped beside this one hold, as a run taken up again: holds its
-    /// channel, and counts an open it may have made before it stopped as under way (#124).
-    pub fn take_up_held(&mut self, held: HeldChannels) {
+    /// Holds the channel this run has, in `held` (#124).
+    pub fn hold_in(&self, held: &HeldChannels) {
         if let Some(outpoint) = &self.outpoint {
             held.hold_opened(outpoint);
         }
+    }
+
+    /// Shares what the runs stepped beside this one hold, as a run taken up again: holds its
+    /// channel, and counts an open it may have made before it stopped as under way (#124).
+    pub fn take_up_held(&mut self, held: HeldChannels) {
+        self.hold_in(&held);
         if self.state == SellerState::Opening
             && self.open_under_way.is_none()
             && let Some(lease) = &self.lease
@@ -760,8 +765,23 @@ impl SellerRun {
         self.held = held;
     }
 
-    /// For a run the engine halted: settles an open of its own not settled yet (#124).
-    pub async fn settle_open(&mut self, _backend: &dyn LightningBackend) {}
+    /// For a run the engine halted (it could not be saved): settles an open of its own not
+    /// settled yet by a look at our node alone, recording, sending and opening nothing (#124).
+    /// Such an open may have funded the channel: the look holds it as this run's, so no other
+    /// run takes it, and the open stops keeping other runs off the buyer's node. A look that
+    /// cannot tell yet is tried again at the next call.
+    pub async fn settle_open(&mut self, backend: &dyn LightningBackend) {
+        if self.open_under_way.is_none() {
+            return;
+        }
+        match self.lease.clone() {
+            Some(lease) if self.state == SellerState::Opening => {
+                // What it found is held; nothing else of it matters to a halted run.
+                let _ = self.already_opened(&lease, backend).await;
+            }
+            _ => self.open_under_way = None,
+        }
+    }
 
     /// True when the instance said `canceled` after the channel was opened. The run keeps
     /// waiting for the preimage regardless.
@@ -1848,6 +1868,12 @@ impl BuyerRun {
     /// Shares what the runs stepped beside this one hold, as a run taken up again: holds its
     /// channel once it passed our check, not before (#124).
     pub fn take_up_held(&mut self, held: HeldChannels) {
+        self.hold_in(&held);
+        self.held = held;
+    }
+
+    /// Holds the channel this run has, in `held`, once it passed our check (#124).
+    pub fn hold_in(&self, held: &HeldChannels) {
         let checked = matches!(
             self.state,
             BuyerState::Released
@@ -1859,7 +1885,6 @@ impl BuyerRun {
         if let (true, Some(outpoint)) = (checked, &self.outpoint) {
             held.hold_taken(outpoint);
         }
-        self.held = held;
     }
 
     /// Where the run stands.

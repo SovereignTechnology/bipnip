@@ -313,7 +313,7 @@ pub async fn resume(
     // Lease runs are not stepped here, but the channels they hold are still theirs (#124).
     crate::lease::cmd::store(config)?
         .with_held(store.held().clone())
-        .load()
+        .hold_channels()
         .map_err(|e| format!("lease runs: {e}"))?;
     for (file, why) in &loaded.problems {
         say(format!("refused {file}: {why}"));

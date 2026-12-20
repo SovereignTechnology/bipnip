@@ -34,7 +34,7 @@
 //! ([`crate::ring::link`]).
 
 use crate::stall::{Dial, Stall};
-use bipnip_ln::{InvoiceStatus, LightningBackend, OpenRequest};
+use bipnip_ln::{ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
 use mostro_core::prelude::{Action, CantDoReason, Message};
@@ -813,16 +813,22 @@ impl RingRun {
         self.held = held;
     }
 
-    /// Shares what the runs stepped beside this one hold, as a run taken up again: holds the
-    /// channel it opened, and the one reported to it once confirmed; and counts an open it may
-    /// have made before it stopped as under way (#124).
-    pub fn take_up_held(&mut self, held: HeldChannels) {
+    /// Holds the channel this run opened, and the one reported to it once confirmed, in `held`
+    /// (#124).
+    pub fn hold_in(&self, held: &HeldChannels) {
         if let Some(outpoint) = &self.out_outpoint {
             held.hold_opened(outpoint);
         }
         if let (true, Some(outpoint)) = (self.in_confirmed, &self.in_outpoint) {
             held.hold_taken(outpoint);
         }
+    }
+
+    /// Shares what the runs stepped beside this one hold, as a run taken up again: holds the
+    /// channel it opened, and the one reported to it once confirmed; and counts an open it may
+    /// have made before it stopped as under way (#124).
+    pub fn take_up_held(&mut self, held: HeldChannels) {
+        self.hold_in(&held);
         if self.state == RingState::Open
             && self.out_outpoint.is_none()
             && self.open_under_way.is_none()
@@ -833,8 +839,33 @@ impl RingRun {
         self.held = held;
     }
 
-    /// For a run the engine halted: settles an open of its own not settled yet (#124).
-    pub async fn settle_open(&mut self, _backend: &dyn LightningBackend, _now: u64) {}
+    /// For a run the engine halted (it could not be saved): settles an open of its own not
+    /// settled yet by a look at our node alone, recording, sending and opening nothing (#124).
+    /// Such an open may have funded the channel: the look holds it as this run's, so no other
+    /// run takes it, and the open stops keeping other runs off the next member's node. A look
+    /// that cannot tell yet is tried again at the next call.
+    pub async fn settle_open(&mut self, backend: &dyn LightningBackend, now: u64) {
+        if self.open_under_way.is_none() {
+            return;
+        }
+        let ring = self
+            .roster
+            .as_ref()
+            .and_then(|roster| roster.validate().ok());
+        match (ring, self.next_node()) {
+            (Some(ring), Some(next))
+                if self.state == RingState::Open
+                    && self.out_outpoint.is_none()
+                    && now < ring.window_ends_at() =>
+            {
+                // What it found is held; nothing else of it matters to a halted run.
+                let _ = self
+                    .own_channel(backend, &next, ring.terms.capacity_sat)
+                    .await;
+            }
+            _ => self.open_under_way = None,
+        }
+    }
 
     /// The node we open our channel to, once the roster names it.
     fn next_node(&self) -> Option<String> {
@@ -1410,34 +1441,8 @@ impl RingRun {
             // The wait (below) counts from the first look, even one whose node did not answer.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let next_node = next.to_string();
-            let channels = backend.channels_with(&next_node).await?;
-            // While another run's open to the same node is under way, a channel of ours to it that
-            // no run holds yet may be that open's, and the node may refuse an open beside it:
-            // this run neither takes a channel nor opens one until it is over (#124). Read once
-            // the node has answered: an open that ended meanwhile holds its channel.
-            let other_opening = self
-                .held
-                .opening_before(&next_node, self.open_under_way.as_ref());
-            // A run that stopped after opening and before it was saved finds its channel here; a
-            // channel another run holds is never its own (#124).
-            let already = channels
-                .iter()
-                .find(|channel| {
-                    !other_opening
-                        && channel.local_initiator
-                        && channel.capacity_sat == capacity
-                        && !self.out_before.contains(&channel.funding_outpoint)
-                        && !self.held.opened_held(&channel.funding_outpoint)
-                })
-                .map(|channel| channel.funding_outpoint.clone());
-            // This look settles an open of ours not settled yet: the channel it gave, if any, is
-            // `already`, held before the open stops counting as under way.
-            if !other_opening {
-                if let Some(outpoint) = &already {
-                    self.held.hold_opened(outpoint);
-                }
-                self.open_under_way = None;
-            }
+            let (channels, already, other_opening) =
+                self.own_channel(backend, &next_node, capacity).await?;
             // In a ring of two, the next member is also the previous one, and both opening at once
             // can cross: Core Lightning refuses the other's open, drops the connection, and with it
             // its own open that the other node had already signed and keeps pending (#116). The
@@ -1569,6 +1574,48 @@ impl RingRun {
             }
         }
         Ok(out)
+    }
+
+    /// Looks at our node's channels with the next member, for one this run opened that it has
+    /// not recorded: an open that stopped before it was saved, or whose answer was lost. Returns
+    /// those channels, the one found (held as this run's), and whether another run's open to the
+    /// node is under way, in which case nothing is taken. Unless one is, the look settles an open
+    /// of ours not settled yet (#124).
+    async fn own_channel(
+        &mut self,
+        backend: &dyn LightningBackend,
+        next_node: &str,
+        capacity: u64,
+    ) -> Result<(Vec<ChannelView>, Option<String>, bool), RingRunError> {
+        let channels = backend.channels_with(next_node).await?;
+        // While another run's open to the same node is under way, a channel of ours to it that
+        // no run holds yet may be that open's, and the node may refuse an open beside it:
+        // this run neither takes a channel nor opens one until it is over (#124). Read once
+        // the node has answered: an open that ended meanwhile holds its channel.
+        let other_opening = self
+            .held
+            .opening_before(next_node, self.open_under_way.as_ref());
+        // A run that stopped after opening and before it was saved finds its channel here; a
+        // channel another run holds is never its own (#124).
+        let already = channels
+            .iter()
+            .find(|channel| {
+                !other_opening
+                    && channel.local_initiator
+                    && channel.capacity_sat == capacity
+                    && !self.out_before.contains(&channel.funding_outpoint)
+                    && !self.held.opened_held(&channel.funding_outpoint)
+            })
+            .map(|channel| channel.funding_outpoint.clone());
+        // This look settles an open of ours not settled yet: the channel it gave, if any, is
+        // `already`, held before the open stops counting as under way.
+        if !other_opening {
+            if let Some(outpoint) = &already {
+                self.held.hold_opened(outpoint);
+            }
+            self.open_under_way = None;
+        }
+        Ok((channels, already, other_opening))
     }
 
     /// Says what holds the edge reported to us, unless we still wait to open our own channel:

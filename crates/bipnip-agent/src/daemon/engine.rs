@@ -103,6 +103,16 @@ impl Run {
         }
     }
 
+    /// For a halted run: settles an open of its own not settled yet, by a look at our node
+    /// alone (#124).
+    async fn settle_open(&mut self, backend: &dyn LightningBackend, now: u64) {
+        match self {
+            Run::Seller(run) => run.settle_open(backend).await,
+            Run::Ring(run) => run.settle_open(backend, now).await,
+            Run::Buyer(_) => {}
+        }
+    }
+
     /// True for a lease that is active and only watched: it holds no slot under `max_runs`
     /// and is looked at once every [`WATCH_EVERY_SECS`].
     fn watching(&self) -> bool {
@@ -359,7 +369,14 @@ async fn step(entry: &mut Entry, shared: &Shared<'_>) -> Said {
     entry
         .link
         .set_repeats(repeats_of(shared.instances, &entry.link.instance()));
-    if entry.halted.is_some() || entry.run.finished() {
+    if entry.halted.is_some() {
+        // A run that cannot be saved moves nothing more. An open of its own that it has not
+        // looked for since would keep other runs off that node until a restart: a look at our
+        // node settles it, and holds the channel it may have funded as this run's (#124).
+        entry.run.settle_open(shared.backend, now).await;
+        return said;
+    }
+    if entry.run.finished() {
         return said;
     }
     if entry.run.watching() {

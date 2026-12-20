@@ -73,6 +73,19 @@ impl RingStore {
 
     /// Loads every run in the store. A file that is refused is listed in [`Loaded::problems`].
     pub fn load(&self) -> Result<Loaded, StoreError> {
+        self.read(true)
+    }
+
+    /// Holds the channels of the stored runs in the store's set, for runs of another kind
+    /// stepped without them (#124). Only the channels: an open a run may have made before it
+    /// stopped is settled by that run's own look, which only a step of it makes.
+    pub fn hold_channels(&self) -> Result<(), StoreError> {
+        self.read(false)?;
+        Ok(())
+    }
+
+    /// The runs in the store, taken up into its set of held channels, or only holding theirs.
+    fn read(&self, take_up: bool) -> Result<Loaded, StoreError> {
         let io = |e: std::io::Error| StoreError::File(SecretFileError::Io(e.to_string()));
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir).map_err(io)? {
@@ -98,7 +111,11 @@ impl RingStore {
                 .and_then(|json| RingRun::from_json(&json));
             match run {
                 Ok(mut run) if run.store_key() == key => {
-                    run.take_up_held(self.held.clone());
+                    if take_up {
+                        run.take_up_held(self.held.clone());
+                    } else {
+                        run.hold_in(&self.held);
+                    }
                     loaded.runs.push(run);
                 }
                 Ok(_) => loaded.problems.push((
