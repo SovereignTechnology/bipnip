@@ -752,9 +752,8 @@ impl SellerRun {
     /// order. Never while the buyer's bond is owed or claimed (a refusal drops an unpaid claim),
     /// or once the instance canceled the lease.
     pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
-        let _ = repeats; // fail-first: the gate comes in the next commit
         let waits_on_instance = match self.state {
-            SellerState::Offering => now < self.offer.expires_at,
+            SellerState::Offering => repeats == Repeats::Answered && now < self.offer.expires_at,
             SellerState::Invoiced
             | SellerState::Opened
             | SellerState::Active

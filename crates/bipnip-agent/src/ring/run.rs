@@ -500,8 +500,7 @@ impl RingRun {
             .or(self.order_expires_at);
         // While the ring can be taken, and only to an instance that answers a repeat with what
         // its first copy made (#115).
-        let _ = repeats; // fail-first: the gate comes in the next commit
-        let offer_again = expires_at.is_some_and(|at| now < at);
+        let offer_again = repeats == Repeats::Answered && expires_at.is_some_and(|at| now < at);
         match self.state {
             RingState::Offering if offer_again && self.offer.is_some() => vec![Action::RingOffer],
             RingState::Joining if offer_again => vec![Action::TakeRingSlot],
