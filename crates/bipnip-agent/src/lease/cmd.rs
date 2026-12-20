@@ -465,11 +465,11 @@ pub(crate) fn say_round(
                 lines.into_iter().for_each(&mut *say);
             }
             Ok(None) => {}
-            Err(e) => {
-                if unsaved.is_none() {
-                    unsaved = Some(e);
-                }
-            }
+            // The first ends the round; every other one is said, for each needs looking after.
+            Err(e) => match unsaved {
+                None => unsaved = Some(e),
+                Some(_) => say(format!("problem: {e}")),
+            },
         }
     }
     match unsaved {
