@@ -90,6 +90,9 @@ pub struct InstanceConfig {
     /// The liquidity revision the instance's newest info event advertises; `None` when the
     /// event has none or could not be read.
     pub liquidity_revision: Option<u32>,
+    /// When the info event `liquidity_revision` was read from was made (unix seconds); `None`
+    /// when none was read. A later read takes only an event at least as new (#115).
+    pub info_at: Option<u64>,
 }
 
 impl InstanceConfig {
@@ -541,6 +544,7 @@ macaroon = "/tmp/a.macaroon"
             pubkey: nostr_sdk::prelude::Keys::generate().public_key(),
             pow: 0,
             liquidity_revision,
+            info_at: None,
         };
         assert_eq!(instance(None).repeats(), Repeats::Once);
         assert_eq!(instance(Some(1)).repeats(), Repeats::Answered);

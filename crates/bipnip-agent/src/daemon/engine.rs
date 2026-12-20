@@ -728,8 +728,8 @@ impl Engine {
     /// Reads each usable instance's newest info event again and keeps the liquidity revision it
     /// advertises now ([`relay::revision_after_read`]). The proof of work stays as it was
     /// settled. An event with no revision takes the instance's away, and its runs send no offer
-    /// or take twice from their next step (#115). A read that failed or found no event keeps
-    /// what the instance had.
+    /// or take twice from their next step (#115). A read that failed or found no event, or found
+    /// one older than the last one taken, keeps what the instance had.
     async fn read_info_again(&mut self) {
         for index in 0..self.instances.len() {
             let pubkey = self.instances[index].pubkey;
@@ -741,7 +741,8 @@ impl Engine {
                 ));
             }
             let instance = &mut self.instances[index];
-            let revision = relay::revision_after_read(instance.liquidity_revision, &read);
+            let (revision, info_at) = relay::revision_after_read(instance, &read);
+            instance.info_at = info_at;
             if instance.liquidity_revision != revision {
                 instance.liquidity_revision = revision;
                 (self.log)(format!(
