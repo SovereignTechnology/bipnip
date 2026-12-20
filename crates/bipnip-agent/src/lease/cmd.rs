@@ -450,19 +450,32 @@ fn tell(report: StepReport, say: &mut dyn FnMut(String)) {
 
 /// Says what a resume round's steps had to say, in the order of the runs: each step gives its
 /// lines, `None` for a run already finished, or why its run could not be saved. Gives back
-/// whether any run was stepped, or why a run could not be saved.
+/// whether any run was stepped, or why the first run that could not be saved could not, once
+/// every other run's lines are said: those steps were taken (CodeRabbit on #123).
 pub(crate) fn say_round(
     said: impl IntoIterator<Item = Result<Option<Vec<String>>, String>>,
     say: &mut dyn FnMut(String),
 ) -> Result<bool, String> {
     let mut busy = false;
+    let mut unsaved = None;
     for said in said {
-        if let Some(lines) = said? {
-            busy = true;
-            lines.into_iter().for_each(&mut *say);
+        match said {
+            Ok(Some(lines)) => {
+                busy = true;
+                lines.into_iter().for_each(&mut *say);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if unsaved.is_none() {
+                    unsaved = Some(e);
+                }
+            }
         }
     }
-    Ok(busy)
+    match unsaved {
+        Some(e) => Err(e),
+        None => Ok(busy),
+    }
 }
 
 /// A step's problems, as [`tell`] says them.
@@ -577,7 +590,7 @@ pub async fn resume(
     loop {
         // Every run at once: one run's node or relay calls hold back no other run's look
         // (#118). Each reads the clock when its step starts. What the steps have to say is
-        // said after the round, sellers first; a run that cannot be saved ends the resume.
+        // said after the round, sellers first; a run that cannot be saved then ends the resume.
         let seller_steps = round::step_each(sellers.iter_mut(), |(run, link)| async move {
             if seller_done(run) {
                 return Ok(None);

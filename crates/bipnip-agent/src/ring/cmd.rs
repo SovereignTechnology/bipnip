@@ -327,7 +327,7 @@ pub async fn resume(
     loop {
         // Every run at once: one run's node or relay calls hold back no other run's look
         // (#118). Each reads the clock when its step starts. What the steps have to say is
-        // said after the round; a run that cannot be saved ends the resume.
+        // said after the round; a run that cannot be saved then ends the resume.
         let said = round::step_each(rings.iter_mut(), |(ring, link)| async move {
             if ring.finished() {
                 return Ok(None);
