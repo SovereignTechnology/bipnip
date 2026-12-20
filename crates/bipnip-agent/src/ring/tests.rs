@@ -3295,20 +3295,105 @@ async fn a_member_refuses_a_channel_reported_to_it_that_another_run_holds() {
 }
 
 #[tokio::test]
+async fn a_member_whose_open_lost_its_answer_keeps_the_open_its_own() {
+    // #124 (CodeRabbit on #123): the open funds the channel and comes back as an error. Until the
+    // member looks again its open counts as under way, so no other run takes that channel or
+    // opens beside it; the next look finds it.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let next = table.members[2].node.id();
+    let channels = || table.world.lock().expect("world").channels.len();
+    let before = channels();
+    table.world.lock().expect("world").lose_open_answers = 1;
+    let node = &table.members[1].node;
+    assert!(runs[1].tick(node, NOW + 10).await.is_err(), "lost");
+    assert_eq!(channels(), before + 1, "the open funded the channel");
+    assert!(held.opening_to(&next), "until the member looks again");
+
+    let out = runs[1].tick(node, NOW + 20).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+    assert!(runs[1].opened_outpoint().is_some());
+    assert!(!held.opening_to(&next));
+    assert_eq!(channels(), before + 1, "opened once");
+}
+
+#[tokio::test]
+async fn a_channel_reported_to_a_member_is_held_only_once_confirmed() {
+    // #124 (CodeRabbit on #123): a report alone holds nothing, or a report that fails the check
+    // would keep the channel from the run it is for. The member holds it once its node confirms
+    // it, unless another run of ours confirmed it first.
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let theirs = table.channel(0, 1, CAPACITY).await;
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &theirs))
+        .await
+        .expect("report");
+    assert!(!held.taken_held(&theirs), "a report alone holds nothing");
+    table.confirm_all();
+    held.hold_taken(&theirs);
+    runs[1]
+        .tick(&table.members[1].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert!(!runs[1].incoming_confirmed());
+    assert_eq!(
+        runs[1].waiting_on(),
+        Some("another run of ours holds that channel")
+    );
+
+    // With no other run holding it, the confirmed channel is the member's.
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let theirs = table.channel(0, 1, CAPACITY).await;
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &theirs))
+        .await
+        .expect("report");
+    table.confirm_all();
+    runs[1]
+        .tick(&table.members[1].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert!(runs[1].incoming_confirmed());
+    assert!(held.taken_held(&theirs));
+}
+
+#[tokio::test]
 async fn a_ring_store_holds_the_channels_of_the_runs_it_loads() {
-    // #124: the channel a member opened to the next is held as ours, the one reported to it as
-    // opened to us.
+    // #124: the channel a member opened to the next is held as ours; the one reported to it, as
+    // opened to us, once confirmed (a report alone holds nothing). A member that may have opened
+    // before it stopped counts as opening until it looks.
     use crate::ring::store::RingStore;
 
     let dir = std::env::temp_dir().join(format!("bipnip-rings-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = RingStore::open(&dir).expect("store");
+    let load = |held: &HeldChannels| {
+        RingStore::open(&dir)
+            .expect("store")
+            .with_held(held.clone())
+            .load()
+            .expect("load")
+    };
     let table = Table::new(3);
     let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
-    runs[1]
-        .tick(&table.members[1].node, NOW + 10)
-        .await
-        .expect("tick");
+    let next = table.members[2].node.id();
+    store.save(&runs[1]).expect("save");
+    let held = HeldChannels::default();
+    let loaded = load(&held);
+    assert!(held.opening_to(&next), "it may have opened");
+    drop(loaded);
+    assert!(!held.opening_to(&next), "only while the run is kept");
+
+    let node = &table.members[1].node;
+    runs[1].tick(node, NOW + 10).await.expect("tick");
     let ours = runs[1].opened_outpoint().expect("opened").to_string();
     let theirs = table.channel(0, 1, CAPACITY).await;
     table
@@ -3316,13 +3401,17 @@ async fn a_ring_store_holds_the_channels_of_the_runs_it_loads() {
         .await
         .expect("report");
     store.save(&runs[1]).expect("save");
-
     let held = HeldChannels::default();
-    RingStore::open(&dir)
-        .expect("store")
-        .with_held(held.clone())
-        .load()
-        .expect("load");
+    let _loaded = load(&held);
+    assert!(held.opened_held(&ours) && !held.taken_held(&theirs));
+    assert!(!held.opening_to(&next));
+
+    table.confirm_all();
+    runs[1].tick(node, NOW + 20).await.expect("tick");
+    assert!(runs[1].incoming_confirmed());
+    store.save(&runs[1]).expect("save");
+    let held = HeldChannels::default();
+    let _loaded = load(&held);
     assert!(held.opened_held(&ours) && held.taken_held(&theirs));
     assert!(!held.opened_held(&theirs) && !held.taken_held(&ours));
 }

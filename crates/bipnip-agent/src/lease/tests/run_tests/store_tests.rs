@@ -410,24 +410,57 @@ async fn finished_runs_are_put_away_once_they_are_old_and_nothing_is_deleted() {
 async fn a_store_holds_the_channels_of_the_runs_it_loads() {
     // #124: a run taken up again, or stepped beside others, must not take a channel a stored run
     // holds. Loading the runs holds their channels: the seller's as opened by our node, the
-    // buyer's as opened to it.
+    // buyer's as opened to it once it verified it (a report alone holds nothing). A seller that
+    // stopped mid-open may have funded its channel: its open counts as under way until it looks.
     let stage = Stage::new();
     let path = dir("held");
     let store = LeaseStore::open(&path).expect("store");
-    let (seller, buyer) = stage.opened().await;
+    let load = |held: &HeldChannels| {
+        let loaded = LeaseStore::open(&path)
+            .expect("store")
+            .with_held(held.clone())
+            .load()
+            .expect("load");
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        loaded
+    };
+    let buyer_node = stage.buyer_node.id();
+
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opening);
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    let loaded = load(&held);
+    assert!(held.opening_to(&buyer_node), "it may have opened");
+    drop(loaded);
+    assert!(!held.opening_to(&buyer_node), "only while the run is kept");
+
+    let report = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    assert_eq!(buyer.state(), BuyerState::Verifying);
     let outpoint = seller.funding_outpoint().expect("opened").to_string();
-    assert_eq!(buyer.funding_outpoint(), Some(outpoint.as_str()));
     store.save_seller(&seller).expect("save");
     store.save_buyer(&buyer).expect("save");
-
     let held = HeldChannels::default();
-    let loaded = LeaseStore::open(&path)
-        .expect("store")
-        .with_held(held.clone())
-        .load()
-        .expect("load");
-    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let _loaded = load(&held);
     assert!(held.opened_held(&outpoint), "the seller's");
-    assert!(held.taken_held(&outpoint), "the buyer's");
+    assert!(!held.taken_held(&outpoint), "not verified yet");
+    assert!(!held.opening_to(&buyer_node));
+
+    stage.confirm(&seller);
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    store.save_buyer(&buyer).expect("save");
+    let held = HeldChannels::default();
+    let _loaded = load(&held);
+    assert!(held.opened_held(&outpoint) && held.taken_held(&outpoint));
     assert!(!HeldChannels::default().opened_held(&outpoint));
 }
