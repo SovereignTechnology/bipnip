@@ -55,8 +55,10 @@ async fn send_or_owe(
     store.save(run)
 }
 
-/// Saves a new run, then sends its first message (the offer or the take). If no relay takes
-/// it, the run is saved again as owing it, and the next step sends it.
+/// Saves a new run, then sends its first message (the offer or the take) at `now` (unix
+/// seconds). If no relay takes it, the run is saved again as owing it, and the next step sends
+/// it. If one does, the run is saved with when, so the message goes out again only after the
+/// wait, while the instance has not answered it ([`RingRun::send_again_due`], #108).
 ///
 /// Fails only when the first save fails, before anything is sent. Once the message was handed
 /// to the relays it may be out, so a failed save after it is a problem in the report, and the
@@ -66,11 +68,11 @@ pub async fn launch(
     first: &Message,
     link: &Link,
     store: &RingStore,
+    now: u64,
 ) -> Result<StepReport, StoreError> {
     store.save(run)?;
     let mut report = StepReport::default();
-    // The offer or the take is never sent again once a relay took it: the time is not kept.
-    if let Err(e) = send_or_owe(run, vec![first.clone()], link, store, &mut report, 0).await {
+    if let Err(e) = send_or_owe(run, vec![first.clone()], link, store, &mut report, now).await {
         report
             .problems
             .push(format!("not saved after sending: {e}"));
@@ -123,14 +125,21 @@ pub async fn step(
                     }
                 }
             }
+            // Only after a fetch that worked and read its whole window, and after what it
+            // brought: an offer or a take must not end on a round that could not read its answer
+            // (#108, as #83 for leases), nor on one where a flood left older events unread.
+            if link.read_complete() && run.expire_unanswered(now) {
+                store.save(run)?;
+            }
         }
     }
     // What the instance must still act on goes out again after a wait, although a relay took
-    // it: an instance that was down when it came never reads it (#74). After the messages, so
-    // that what they answered is not sent again. Each message waits its own time: one no relay
-    // took goes at the next step, and holds back no other.
-    if run.send_again_due(now) {
-        match run.repeats(link.identity(), now) {
+    // it: an instance that was down when it came never reads it (#74). The offer and the take
+    // only to an instance that answers a repeat with what its first copy made (#115). After
+    // the messages, so that what they answered is not sent again. Each message waits its own
+    // time: one no relay took goes at the next step, and holds back no other.
+    if run.send_again_due(now, link.repeats()) {
+        match run.repeats(link.identity(), now, link.repeats()) {
             Ok(again) => {
                 for message in &again {
                     match link.send_to_instance(message).await {

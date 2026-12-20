@@ -63,6 +63,11 @@ pub(crate) struct World {
     pub(crate) refuse_opens: u32,
     /// How many channel opens to fund and then answer with an error, as an answer lost on the way.
     pub(crate) lose_open_answers: u32,
+    /// How many channel lists to fail next, as a node that does not answer.
+    pub(crate) fail_channel_lists: u32,
+    /// How many channel lists to answer next without any channel, as a node that has not seen
+    /// them yet.
+    pub(crate) hide_channel_lists: u32,
 }
 
 pub(crate) struct Node {
@@ -193,6 +198,9 @@ impl LightningBackend for NoHold {
         outpoint: &str,
     ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
         self.0.closed_channel(remote, outpoint).await
+    }
+    fn close_lag_blocks(&self) -> u32 {
+        self.0.close_lag_blocks()
     }
     async fn connect(&self, pubkey: &str, addr: &str) -> Result<(), BackendError> {
         self.0.connect(pubkey, addr).await
@@ -351,6 +359,10 @@ impl LightningBackend for Node {
         }
         Ok(w.closed.get(outpoint).copied())
     }
+    /// The simulated nodes drop a channel from their lists the moment it is closed.
+    fn close_lag_blocks(&self) -> u32 {
+        0
+    }
     async fn add_invoice(
         &self,
         amount_msat: u64,
@@ -418,7 +430,15 @@ impl LightningBackend for Node {
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
         let me = self.id();
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_channel_lists > 0 {
+            w.fail_channel_lists -= 1;
+            return Err(BackendError::Unavailable("the node did not answer".into()));
+        }
+        if w.hide_channel_lists > 0 {
+            w.hide_channel_lists -= 1;
+            return Ok(Vec::new());
+        }
         Ok(w.channels
             .iter()
             .filter(|c| {

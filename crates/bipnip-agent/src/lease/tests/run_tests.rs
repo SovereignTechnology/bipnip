@@ -17,6 +17,7 @@ use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret};
+use crate::config::Repeats;
 use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
     SellerConfig, SellerRun, SellerState, TakeRequest,
@@ -325,6 +326,7 @@ impl Stage {
             bipnip_ln::ClosedChannel {
                 closer,
                 close_height,
+                settling: false,
             },
         );
     }
@@ -937,7 +939,7 @@ async fn a_refused_open_is_tried_again_after_a_growing_wait() {
 
 /// The first moment at or after `from` when the run sends again, looked for up to two days on.
 fn next_send(seller: &SellerRun, from: u64) -> Option<u64> {
-    (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at))
+    (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at, Repeats::Answered))
 }
 
 #[tokio::test]
@@ -982,7 +984,38 @@ async fn a_seller_sends_what_the_instance_has_not_acted_on_again_less_and_less_o
         serde_json::from_str(&seller.to_json().expect("json")).expect("json");
     old.as_object_mut().expect("object").remove("sent_at");
     let old = SellerRun::from_json(&old.to_string()).expect("an older seller record");
-    assert!(old.send_again_due(at));
+    assert!(old.send_again_due(at, Repeats::Answered));
+}
+
+/// The offer goes out again only to an instance that says it answers a repeat with the order its
+/// first copy made (#115): to any other a second copy could make a second order, so it goes once.
+/// What the seller owes once its offer is taken still goes out again: the instance refuses a
+/// step it already acted on.
+#[tokio::test]
+async fn a_seller_sends_its_offer_once_to_an_instance_that_does_not_answer_repeats() {
+    let stage = Stage::new();
+    let (mut seller, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    // Not even a run with no record yet.
+    assert!(!seller.send_again_due(NOW, Repeats::Once));
+    seller.note_sent(NOW);
+    assert!(
+        (NOW..stage.offer.expires_at)
+            .step_by(60)
+            .all(|at| !seller.send_again_due(at, Repeats::Once)),
+        "never while the offer can be taken"
+    );
+    assert!(
+        seller.send_again_due(NOW + 600, Repeats::Answered),
+        "as before #115"
+    );
+
+    let (mut seller, _buyer, _invoice) = stage.taken().await;
+    seller.note_sent(NOW);
+    assert!(!seller.send_again_due(NOW + 599, Repeats::Once));
+    assert!(
+        seller.send_again_due(NOW + 600, Repeats::Once),
+        "the upfront invoice"
+    );
 }
 
 /// An offer the instance never answered goes out again after the wait while it can still be
@@ -1005,8 +1038,8 @@ async fn a_seller_sends_an_unanswered_offer_again_while_it_can_be_taken() {
     );
     // Not once the offer can no longer be taken; a run with no record yet sends before that.
     let (unrecorded, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
-    assert!(unrecorded.send_again_due(stage.offer.expires_at - 1));
-    assert!(!unrecorded.send_again_due(stage.offer.expires_at));
+    assert!(unrecorded.send_again_due(stage.offer.expires_at - 1, Repeats::Answered));
+    assert!(!unrecorded.send_again_due(stage.offer.expires_at, Repeats::Answered));
 
     let answer = |order_id| {
         Message::new_order(
@@ -1055,10 +1088,10 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
     let (mut seller, _offer) =
         SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
     seller.note_sent(NOW);
-    assert!(!seller.send_again_due(late), "offering");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "offering");
     let mut seller = stage.offered().await;
     assert_eq!(seller.state(), SellerState::Open);
-    assert!(!seller.send_again_due(late), "open");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "open");
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
     stage
@@ -1078,18 +1111,18 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
             .is_empty()
     );
     assert_eq!(seller.state(), SellerState::Opening);
-    assert!(!seller.send_again_due(late), "opening");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "opening");
     let report = seller.tick(&stage.seller_node, NOW).await.expect("tick");
     assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
     seller.note_sent(NOW);
-    assert!(seller.send_again_due(late), "opened");
+    assert!(seller.send_again_due(late, Repeats::Answered), "opened");
 
     // A bond owed: a refusal would drop an unpaid claim.
     let mut owed: serde_json::Value =
         serde_json::from_str(&seller.to_json().expect("json")).expect("json");
     owed["bond_owed"] = serde_json::Value::Bool(true);
     let owed = SellerRun::from_json(&owed.to_string()).expect("a run owed a bond");
-    assert!(!owed.send_again_due(late), "bond owed");
+    assert!(!owed.send_again_due(late, Repeats::Answered), "bond owed");
 
     // Canceled by the instance: it acts on nothing more for this lease.
     stage
@@ -1097,7 +1130,10 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
         .await
         .expect("canceled");
     assert!(seller.canceled_by_instance());
-    assert!(!seller.send_again_due(late), "canceled by the instance");
+    assert!(
+        !seller.send_again_due(late, Repeats::Answered),
+        "canceled by the instance"
+    );
 }
 
 #[tokio::test]
@@ -1179,6 +1215,101 @@ async fn the_completion_share_is_billed_once_the_lease_has_run_and_paid_while_th
     buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
     assert_eq!(buyer.state(), BuyerState::Complete);
     assert_eq!(stage.payments(), paid_before + 1);
+}
+
+#[tokio::test]
+async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_below_its_length() {
+    // A reorganisation that moves the funding tx takes the lease back below its length (#104):
+    // a bill the buyer kept while the lease had run waits, and is paid only once it has again.
+    let stage = Stage::new(); // half the fee upfront, 4 320 blocks
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let paid_before = stage.payments();
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    assert!(buyer.completion().is_some());
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(
+        stage.payments(),
+        paid_before,
+        "paid a share the lease no longer earned"
+    );
+    assert_eq!(buyer.state(), BuyerState::Active);
+    assert!(buyer.completion().is_some(), "the bill is kept");
+    stage.age(&seller, 4_320);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(stage.payments(), paid_before + 1);
+    assert_eq!(buyer.state(), BuyerState::Complete);
+
+    // The channel goes before the lease is back at its length: the share is never paid, the
+    // lease ends closed, as one never billed does, and its outcome is dated when it closed, not
+    // when the lease first seemed to have run.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let paid_before = stage.payments();
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    for _ in 0..2 {
+        buyer
+            .tick(&stage.buyer_node, NOW + 120)
+            .await
+            .expect("tick");
+    }
+    assert_eq!(stage.payments(), paid_before);
+    assert_eq!(buyer.state(), BuyerState::Closed);
+    assert_eq!(buyer.completion(), None);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(
+        event.created_at.as_secs(),
+        NOW + 120,
+        "dated from before the reorg"
+    );
+
+    // A payment already under way when the reorg came succeeds while the lease is below its
+    // length: the lease is complete, and ends when the payment is seen to have succeeded.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, PaymentState::InFlight);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Active);
+    stage.set_payment(
+        &hash,
+        PaymentState::Succeeded {
+            preimage: "00".repeat(32),
+        },
+    );
+    buyer
+        .tick(&stage.buyer_node, NOW + 120)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(event.created_at.as_secs(), NOW + 120, "no end time");
 }
 
 #[tokio::test]
@@ -1465,7 +1596,8 @@ async fn a_lease_paid_all_upfront_is_watched_to_its_end() {
 /// An offer the instance never answered ends the run an hour after the offer expires (#83). One
 /// that reached a relay while the instance was down is never read, and the run waited in
 /// `Offering` for good. Nothing is locked while offering, so nothing is lost by it. The hour
-/// leaves room for an answer sent in time that reaches us late; `tick` never ends it.
+/// leaves room for an answer sent in time that reaches us late; `tick` never ends it. An offer
+/// the instance listed and nobody took ends the same way (#98).
 #[tokio::test]
 async fn a_seller_whose_offer_is_never_answered_ends_an_hour_after_the_offer_expires() {
     let stage = Stage::new();
@@ -1486,10 +1618,25 @@ async fn a_seller_whose_offer_is_never_answered_ends_an_hour_after_the_offer_exp
     assert!(run.finished());
     assert!(run.pending().expect("pending").is_empty());
 
-    // An answered offer is the instance's to end, not ours.
+    // An answered offer nobody took ends the same way: the instance marks it expired and tells
+    // the seller nothing, and refuses a take after the expiry (#98). No invoice exists before a
+    // take, so nothing is locked either.
     let mut open = stage.offered().await;
-    assert!(!open.expire_unanswered(given_up_at));
+    assert!(!open.expire_unanswered(given_up_at - 1));
     assert_eq!(open.state(), SellerState::Open);
+    assert!(open.expire_unanswered(given_up_at));
+    assert_eq!(open.state(), SellerState::Canceled);
+    assert!(open.finished());
+    assert!(open.pending().expect("pending").is_empty());
+
+    // Giving an open offer up loses no take: the instance takes none after the expiry, and one it
+    // took before is stale to us by the time the grace is over (asserted where the grace is set).
+
+    // A taken offer is past the point where the run may give it up.
+    let (mut taken, _buyer, _invoice) = stage.taken().await;
+    assert_eq!(taken.state(), SellerState::Invoiced);
+    assert!(!taken.expire_unanswered(given_up_at));
+    assert_eq!(taken.state(), SellerState::Invoiced);
 }
 
 /// A seller checks its offer's rules on its own node's graph when a take arrives: the instance

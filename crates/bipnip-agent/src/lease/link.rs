@@ -35,7 +35,7 @@ use nostr_sdk::prelude::{
 
 use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
-use crate::config::PublishOutcomes;
+use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
 use crate::relay::{MAX_PAGES, PAGE_EVENTS, RELAY_TIMEOUT, connected, fetch_paged};
 use crate::ring_wire::{self, RingIncoming};
@@ -55,12 +55,10 @@ pub struct Received {
 enum Source {
     /// The link asks the relays itself and owns its connection.
     Own,
-    /// The daemon asks for all runs at once; these are the events it last found for this link.
-    Shared {
-        inbox: Vec<Event>,
-        /// Whether the read that filled `inbox` reached the start of its window.
-        complete: bool,
-    },
+    /// The daemon asks for all runs at once; these are the events it last found for this link
+    /// and whether that read reached the start of its window, or why it could not ask this
+    /// round.
+    Shared(Result<(Vec<Event>, bool), String>),
 }
 
 /// How many processed event ids to remember per run. A relay resends everything it holds,
@@ -106,6 +104,9 @@ pub struct Link {
     /// Whether the last poll read everything the relays hold in its window. Nothing may end
     /// for want of an answer on a round that could not read it all.
     read_complete: bool,
+    /// Whether the instance answers an offer or a take sent again with what its first copy
+    /// made, so a run may send one again (#115).
+    repeats: Repeats,
 }
 
 impl std::fmt::Debug for Link {
@@ -137,6 +138,7 @@ impl Link {
             done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
             read_complete: false,
+            repeats: Repeats::default(),
         })
     }
 
@@ -151,10 +153,7 @@ impl Link {
     ) -> Self {
         Link {
             client,
-            source: Source::Shared {
-                inbox: Vec::new(),
-                complete: false,
-            },
+            source: Source::Shared(Ok((Vec::new(), false))),
             identity,
             trade,
             instance,
@@ -163,6 +162,7 @@ impl Link {
             done: DoneSet::default(),
             outcomes: PublishOutcomes::default(),
             read_complete: false,
+            repeats: Repeats::default(),
         }
     }
 
@@ -171,6 +171,20 @@ impl Link {
     pub fn with_outcomes(mut self, outcomes: PublishOutcomes) -> Self {
         self.outcomes = outcomes;
         self
+    }
+
+    /// Sets whether the instance answers an offer or a take sent again with what its first copy
+    /// made ([`crate::config::InstanceConfig::repeats`]). A link starts with
+    /// [`Repeats::Once`]: each offer or take goes once.
+    pub fn with_repeats(mut self, repeats: Repeats) -> Self {
+        self.repeats = repeats;
+        self
+    }
+
+    /// As [`Link::with_repeats`], for a link already made: the daemon sets it before each step
+    /// from what the instance's info event last said.
+    pub fn set_repeats(&mut self, repeats: Repeats) {
+        self.repeats = repeats;
     }
 
     /// Signs `builder` with our liquidity identity and publishes it. For outcomes.
@@ -185,9 +199,18 @@ impl Link {
     /// reached the start of its window. The next poll reads from this, skipping what is marked
     /// done. Nothing happens on a link with a connection of its own.
     pub fn deliver(&mut self, events: Vec<Event>, complete: bool) {
-        if let Source::Shared { inbox, complete: c } = &mut self.source {
-            *inbox = events;
-            *c = complete;
+        if let Source::Shared(inbox) = &mut self.source {
+            *inbox = Ok((events, complete));
+        }
+    }
+
+    /// Tells a shared link the daemon could not ask the relays this round: its next poll fails
+    /// with `error`, as a link with its own connection does, so nothing that waits for a fetch
+    /// that worked happens on this round (an offer's expiry, #98). Nothing happens on a link with
+    /// a connection of its own.
+    pub fn deliver_failed(&mut self, error: String) {
+        if let Source::Shared(inbox) = &mut self.source {
+            *inbox = Err(error);
         }
     }
 
@@ -247,7 +270,8 @@ impl Link {
     async fn fresh(&mut self) -> Result<Vec<Event>, String> {
         self.read_complete = false;
         let (mut fresh, complete): (Vec<Event>, bool) = match &self.source {
-            Source::Shared { inbox, complete } => (
+            Source::Shared(Err(e)) => return Err(e.clone()),
+            Source::Shared(Ok((inbox, complete))) => (
                 inbox
                     .iter()
                     .filter(|event| !self.done.contains(&event.id))
@@ -440,7 +464,7 @@ pub async fn step_seller(
     // What the state owes goes out again when no relay took it, and also when a relay did but
     // the lease has not moved on for a while: the instance may have been down when it came, and
     // then never reads it (#72).
-    if run.unsent() || run.send_again_due(now) {
+    if run.unsent() || run.send_again_due(now, link.repeats()) {
         match run.pending() {
             Ok(owed) => {
                 if send_all(link, &owed, &mut report).await {
@@ -489,7 +513,8 @@ pub async fn step_seller(
             }
             // Only after a fetch that worked and read its whole window, and after what it
             // brought: an unanswered offer must not end on a round that could not read its
-            // answer (#83), nor on one where a flood left older events unread.
+            // answer (#83), nor an untaken one on a round that could not read a take (#98), nor
+            // on one where a flood left older events unread.
             if link.read_complete() && run.expire_unanswered(now) {
                 store.save_seller(run)?;
             }
@@ -627,5 +652,15 @@ impl Link {
     /// Which finished leases and ring edges this link writes up as outcomes.
     pub fn outcomes(&self) -> PublishOutcomes {
         self.outcomes
+    }
+
+    /// Whether a run may send its offer or its take to the instance again ([`Repeats`]).
+    pub fn repeats(&self) -> Repeats {
+        self.repeats
+    }
+
+    /// The instance this link talks to.
+    pub fn instance(&self) -> PublicKey {
+        self.instance
     }
 }

@@ -76,6 +76,22 @@ Mostro protocol v2 messages with these actions; all but the first carry the orde
 
 A `cancel` from the creator withdraws a ring whose slots are not full; from a member it gives its slot back.
 
+A creator with no answer to its `ring-offer`, or a member with none to its `take-ring-slot`, sends it again
+while the ring can be taken: unchanged, from the same identity and trade key, under the same request id. An
+instance that was down when the first copy reached the relays never reads it. The instance answers a repeat
+with what its first copy made, the same order or the same seat, so a repeat never makes a second ring or
+takes a second seat. It refuses one (`not_allowed_by_status`) once the ring has ended, or was never filled
+and has expired. One that never gets an answer gives up an hour after the ring's expiry. An instance says
+it answers repeats this way with its liquidity revision, 1 or higher (see the leases draft,
+[Liquidity revision](liquidity-leases.md#liquidity-revision)). A creator or member sends its offer or take
+again only to such an instance, and to any other only once.
+
+A creator or member that is seated but has no `ring-roster` yet keeps sending its offer or take the same way
+while the ring can be taken. The instance sends each roster once, when the ring fills. A roster sent while
+the instance was stopping is lost. So while the ring collects commits, the instance answers a repeat from a
+member that has not signed with the roster again, unchanged. A member that already has that roster ignores
+the copy.
+
 ## Flow
 
 1. **Offer.** The creator sends `ring-offer`. The instance checks the terms and that the creator's node binds
@@ -96,7 +112,12 @@ A `cancel` from the creator withdraws a ring whose slots are not full; from a me
    the commits in `ring-open`. A member opens **only
    after** checking that there is exactly one valid commit per member, by the key that member's node vouches
    for. It then opens a channel of the ring's capacity to the next member and reports the funding outpoint
-   (`ring-edge-opened`).
+   (`ring-edge-opened`). In a ring of two the next member is also the previous one. There, the member whose
+   node key sorts first (its 33-byte compressed form, byte by byte) opens at once. The other opens once its own
+   node shows that channel, so the two opens do not cross; it waits until its first look two minutes after it
+   saw the ring open (a tenth of the window, if that is shorter), and never when its next look would come in
+   the second half of the window, and then opens all the same. A crossed open can leave one node holding a
+   pending channel the other never funds, and that node then refuses further opens from its peer.
 7. **Verify.** The receiving member's agent looks on its own node for that outpoint: the remote node is the
    previous member, the capacity and the announce flag are the ring's, the other side opened it, it is
    confirmed, and it did not exist before the roster. It then sends `ring-edge-verified`.

@@ -138,6 +138,9 @@ pub struct ClosedChannel {
     /// Height of the block that confirmed the close, when the node gives it (not while the close
     /// is still pending).
     pub close_height: Option<u32>,
+    /// True while the close is not final on the node and the node gives its height once it is
+    /// (LND, from the close's third confirmation): a later look can tell when it closed.
+    pub settling: bool,
 }
 
 /// Parameters for a hold invoice.
@@ -355,8 +358,16 @@ pub trait LightningBackend: Send + Sync {
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
 
-    /// Pending and open channels with `remote_pubkey`. A channel that is closing is not here.
+    /// Pending and open channels with `remote_pubkey`. A channel that is closing is not here,
+    /// once the node knows it is ([`LightningBackend::close_lag_blocks`]).
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError>;
+
+    /// For how many blocks after a close of a channel confirmed the node may still list that
+    /// channel as open in [`LightningBackend::channels_with`]. A channel the node lists is known
+    /// to have been open only this many blocks below its tip. LND notices a close by its peer at
+    /// the close's third confirmation (`itest/ln/lnd-reorg-watch.sh`): 2. Every backend states
+    /// its own, wrappers pass on the one they wrap.
+    fn close_lag_blocks(&self) -> u32;
 
     /// The channel with `remote_pubkey` funded at `funding_outpoint` (`txid:vout`), if the node
     /// knows it as closing or closed; `None` when it does not (the channel may still be open,

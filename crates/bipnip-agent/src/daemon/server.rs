@@ -288,6 +288,7 @@ pub async fn serve(
         _ => None,
     };
     let mut engine = Engine::start(config, wallet, backend, log).await?;
+    engine.set_poll(poll);
     let (commands, mut inbox) = mpsc::channel::<Command>(MAX_CONNECTIONS);
     let _accepting = Accepting(tokio::spawn(accept(
         listener,

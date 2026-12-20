@@ -478,11 +478,16 @@ name = "bipnip-ln"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "bitcoin",
  "cln-rpc",
  "fedimint-tonic-lnd",
+ "hyper-rustls",
+ "hyper-util",
  "ldk-server-client",
  "libc",
+ "prost 0.13.5",
  "rustls",
+ "rustls-pemfile",
  "serde_json",
  "tokio",
 ]

@@ -159,7 +159,8 @@ pub(crate) async fn link_for(
     if let Some(hub) = session.hub {
         return Ok(
             Link::shared(hub.clone(), identity, trade, instance.pubkey, instance.pow)
-                .with_outcomes(outcomes),
+                .with_outcomes(outcomes)
+                .with_repeats(instance.repeats()),
         );
     }
     Link::connect(
@@ -171,7 +172,10 @@ pub(crate) async fn link_for(
         since,
     )
     .await
-    .map(|link| link.with_outcomes(outcomes))
+    .map(|link| {
+        link.with_outcomes(outcomes)
+            .with_repeats(instance.repeats())
+    })
 }
 
 /// Says so when a first message reached no relay (the run is stored as owing it, and the loop
@@ -695,6 +699,9 @@ mod tests {
                 o: &str,
             ) -> Result<Option<bipnip_ln::ClosedChannel>, BackendError> {
                 self.0.closed_channel(r, o).await
+            }
+            fn close_lag_blocks(&self) -> u32 {
+                self.0.close_lag_blocks()
             }
             async fn connect(&self, p: &str, a: &str) -> Result<(), BackendError> {
                 self.0.connect(p, a).await

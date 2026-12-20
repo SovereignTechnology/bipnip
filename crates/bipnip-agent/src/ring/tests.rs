@@ -18,9 +18,13 @@ use mostro_core::ring_message::{
 use nostr_sdk::prelude::{FinalizeEvent, Keys};
 use uuid::Uuid;
 
+use crate::config::Repeats;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
-use crate::ring::run::{JoinRequest, RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError, RingState};
+use crate::ring::run::{
+    JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
+    RingRun, RingRunError, RingState,
+};
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
 const CAPACITY: u64 = 2_000_000;
@@ -262,6 +266,7 @@ impl Table {
                 seat: member.seat(),
                 feerate_sat_vb: 2,
                 instance_node: self.instance_node(),
+                expires_at: NOW + 86_400,
             };
             let seat = request.seat.clone();
             let (mut run, take) = RingRun::join(instance, request);
@@ -694,6 +699,301 @@ async fn no_channel_is_opened_until_every_member_has_committed() {
     assert_eq!(table.channels().len(), 1);
 }
 
+/// The positions of the member of a ring of two whose node key sorts first, and of the other.
+fn first_and_second(table: &Table) -> (usize, usize) {
+    if table.members[0].node.id() < table.members[1].node.id() {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
+
+/// In a ring of two, each member's next member is also its previous one. Both opening at once can
+/// cross: Core Lightning refuses the other's open, drops the connection, and with it its own open
+/// that the other node had already signed and stored as pending (#116). The member whose node key
+/// sorts first opens at once; the other only once its node shows that channel.
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_once_its_node_shows_the_first_channel() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (first, second) = first_and_second(&table);
+
+    // The second member waits, however often it looks, up to the end of its wait.
+    for at in [NOW + 10, NOW + 20, NOW + 10 + RING_OF_TWO_WAIT_SECS - 1] {
+        let out = runs[second]
+            .tick(&table.members[second].node, at)
+            .await
+            .expect("tick");
+        assert!(out.is_empty(), "{out:?}");
+    }
+    assert!(table.channels().is_empty());
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // The first opens at once.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 30)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    let first_id = table.members[first].node.id();
+    let second_id = table.members[second].node.id();
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone())]
+    );
+
+    // Its channel is still pending, and the second member's node shows it: the second opens.
+    let out = runs[second]
+        .tick(&table.members[second].node, NOW + 40)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        table.channels(),
+        vec![(first_id.clone(), second_id.clone()), (second_id, first_id)]
+    );
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// The second member of a ring of two whose first member never opens still opens, once its wait
+/// is over: the ring needs its channel, and in a ring with a bond its bond depends on it (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_opens_after_its_wait_when_the_first_never_does() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(table.channels().is_empty());
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// A run that comes back late waits only while its next look still comes in the first half of the
+/// window, and opens with half the window left: its wait is not stored (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_never_waits_into_the_second_half_of_the_window() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // It comes back half a minute before the cutoff, and waits again, as long as there is time to.
+    let run = restarted(runs.remove(second));
+    runs.insert(second, run);
+    let out = runs[second].tick(node, cutoff - 30).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // At the cutoff it opens, well before a full wait has passed.
+    let out = runs[second].tick(node, cutoff).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// A run that looks seldom waits only while its next look still comes in the first half of the
+/// window: otherwise that look could come too late, or after the window, and the run would never
+/// open (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_does_not_wait_when_its_next_look_comes_too_late() {
+    const POLL: u64 = 600;
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+
+    // Early in the window it waits, though its next look is ten minutes away.
+    runs[second].set_poll_secs(POLL);
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Come back five minutes before the cutoff, it opens at once: its next look would be past it.
+    let mut run = restarted(runs.remove(second));
+    run.set_poll_secs(POLL);
+    runs.insert(second, run);
+    let out = runs[second].tick(node, cutoff - 300).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// The caller's round can take longer than its poll: a run times its next look by how far apart
+/// its last two looks were, when that is more (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_second_member_times_its_next_look_by_the_gap_between_its_looks() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+    // The middle of the window.
+    let cutoff = ring.created_at + ring.terms.open_window_secs / 2;
+    runs[second].set_poll_secs(5);
+
+    let out = runs[second].tick(node, cutoff - 200).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // Its looks came 100 s apart, not 5: the next would come at the cutoff, so it opens now.
+    let out = runs[second].tick(node, cutoff - 100).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// While the second member of a ring of two waits to open, that is what its run says holds it,
+/// even when an edge report names a channel its node does not have (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_opens() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    // A channel point no node has, made up afresh.
+    let nowhere = format!("{}:7", Keys::generate().public_key().to_hex());
+    table
+        .deliver(
+            &mut runs[second],
+            second,
+            table.edge_report(&ring, &nowhere),
+        )
+        .await
+        .expect("report");
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // Once it has opened, the report is what holds it.
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("our node has no channel at that outpoint")
+    );
+}
+
+/// The wait counts from the first look at the open ring, even one at which the node did not
+/// answer: a look that fails does not start the wait over (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_the_wait_counts_from_the_first_look_even_one_that_failed() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 10).await.is_err());
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+
+    // A full wait after the look that failed, it opens.
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(table.channels().len(), 1);
+}
+
+/// A look whose node does not answer leaves the wait as what holds the second member of a ring
+/// of two: nothing has changed, and the next look that works decides (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_look_that_fails_keeps_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    let (_, second) = first_and_second(&table);
+    let node = &table.members[second].node;
+
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(runs[second].tick(node, NOW + 20).await.is_err());
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    let out = runs[second]
+        .tick(node, NOW + 10 + RING_OF_TWO_WAIT_SECS)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
+/// While the second member of a ring of two waits to open, the edge reported to it can confirm
+/// between its two looks at its node's channels: the wait still holds it until it opens (#116).
+#[tokio::test]
+async fn in_a_ring_of_two_a_confirmed_edge_leaves_the_wait_holding_the_second_member() {
+    let table = Table::new(2);
+    let (mut runs, ring) = table.opened(&[0, 1]).await;
+    let (first, second) = first_and_second(&table);
+
+    // The first opens, its channel confirms, and its report reaches the second.
+    let out = runs[first]
+        .tick(&table.members[first].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1);
+    table.confirm_all();
+    let outpoint = runs[first].opened_outpoint().expect("opened").to_string();
+    table
+        .deliver(
+            &mut runs[second],
+            second,
+            table.edge_report(&ring, &outpoint),
+        )
+        .await
+        .expect("report");
+
+    // The second's node shows no channel at its first look, and the confirmed one at its second.
+    table.world.lock().expect("world").hide_channel_lists = 1;
+    let node = &table.members[second].node;
+    let out = runs[second].tick(node, NOW + 20).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge is verified: {out:?}");
+    assert_eq!(runs[second].opened_outpoint(), None);
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+
+    // At its next look it opens.
+    let out = runs[second].tick(node, NOW + 30).await.expect("tick");
+    assert_eq!(out.len(), 1);
+    assert!(runs[second].opened_outpoint().is_some());
+    assert_eq!(runs[second].waiting_on(), None);
+}
+
 #[tokio::test]
 async fn a_channel_reported_to_us_is_confirmed_only_as_our_node_sees_it() {
     // An old channel from the previous member, with the ring's very capacity.
@@ -903,6 +1203,7 @@ async fn a_ring_can_be_left_while_it_fills_and_refusals_end_what_they_refuse() {
         seat: table.members[1].seat(),
         feerate_sat_vb: 2,
         instance_node: None,
+        expires_at: NOW + 86_400,
     };
     let (mut refused, _) = RingRun::join(instance, request(5));
     let refusal = |request_id: u64| RingIncoming::Refused {
@@ -1610,8 +1911,9 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         member.trade.clone(),
         instance,
         0,
-    );
-    let report = launch(&mut run, &first, &dead, &store)
+    )
+    .with_repeats(Repeats::Answered);
+    let report = launch(&mut run, &first, &dead, &store, NOW)
         .await
         .expect("launch");
     assert_eq!(report.sent, 0);
@@ -1637,7 +1939,8 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
     let report = step(&mut run, &mut live, &member.node, &store, NOW)
         .await
         .expect("step");
@@ -1691,12 +1994,16 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let identity = &table.members[0].identity;
     let mut run = runs.remove(0);
     // A run stored before repeats has no record: once, at once.
-    assert!(run.send_again_due(NOW));
-    let first = run.repeats(identity, NOW).expect("repeats");
+    assert!(run.send_again_due(NOW, Repeats::Answered));
+    let first = run
+        .repeats(identity, NOW, Repeats::Answered)
+        .expect("repeats");
     run.note_sent(NOW, &first, false);
-    assert!(!run.send_again_due(NOW + FIRST - 1));
-    assert!(run.send_again_due(NOW + FIRST));
-    let again = run.repeats(identity, NOW + FIRST).expect("repeats");
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
     let [commit] = again.as_slice() else {
         panic!("expected the commit, got {again:?}");
     };
@@ -1710,25 +2017,29 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let run = restarted(run);
-    assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
-    assert!(run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
 
     // In a bonded ring, a bond invoice shows the instance holds every commit.
     let table = Table::bonded(3);
     let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
     let mut run = runs.remove(0);
     let identity = &table.members[0].identity;
-    let first = run.repeats(identity, NOW).expect("repeats");
+    let first = run
+        .repeats(identity, NOW, Repeats::Answered)
+        .expect("repeats");
     run.note_sent(NOW, &first, false);
     assert_eq!(
-        run.repeats(identity, NOW + FIRST).expect("repeats").len(),
+        run.repeats(identity, NOW + FIRST, Repeats::Answered)
+            .expect("repeats")
+            .len(),
         1
     );
     let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
     table.deliver(&mut run, 0, invoice).await.expect("invoice");
-    assert!(!run.send_again_due(NOW + FIRST));
+    assert!(!run.send_again_due(NOW + FIRST, Repeats::Answered));
     assert!(
-        run.repeats(identity, NOW + FIRST)
+        run.repeats(identity, NOW + FIRST, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -1745,7 +2056,7 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     let (mut runs, ring) = table.opened(&order).await;
     let identity = &table.members[0].identity;
     // Nothing to send again before our channel is opened.
-    assert!(!runs[0].send_again_due(NOW + FIRST));
+    assert!(!runs[0].send_again_due(NOW + FIRST, Repeats::Answered));
 
     let mut reports = Vec::new();
     for (i, run) in runs.iter_mut().enumerate() {
@@ -1758,10 +2069,13 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     }
     let mut run = runs.remove(0);
     run.note_sent(NOW + 10, &reports[..1], false);
-    assert!(!run.send_again_due(NOW + 10 + FIRST - 1));
-    assert!(run.send_again_due(NOW + 10 + FIRST));
+    assert!(!run.send_again_due(NOW + 10 + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 10 + FIRST, Repeats::Answered));
     assert_eq!(
-        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, NOW + 10 + FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
 
@@ -1783,12 +2097,17 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     // the report, which the instance may still not have (CodeRabbit on #89).
     run.note_sent(NOW + 40, std::slice::from_ref(verification), false);
     assert_eq!(
-        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, NOW + 10 + FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
     let at = NOW + 40 + FIRST;
-    assert!(run.send_again_due(at));
-    let both = run.repeats(identity, at).expect("repeats");
+    assert!(run.send_again_due(at, Repeats::Answered));
+    let both = run
+        .repeats(identity, at, Repeats::Answered)
+        .expect("repeats");
     assert_eq!(
         as_json(&both),
         as_json(&[reports[0].clone(), verification.clone()])
@@ -1800,25 +2119,37 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     let mut run = restarted(run);
     for now in [at + 1, at + 2] {
         assert_eq!(
-            as_json(&run.repeats(identity, now).expect("repeats")),
+            as_json(
+                &run.repeats(identity, now, Repeats::Answered)
+                    .expect("repeats")
+            ),
             as_json(std::slice::from_ref(verification))
         );
     }
     assert_eq!(
-        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, at + 2 * FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&both),
         "the report again at its own time"
     );
     // The verification went at the third step: each waits its own time from then on.
     run.note_sent(at + 3, &both[1..], true);
-    assert!(!run.send_again_due(at + 4));
+    assert!(!run.send_again_due(at + 4, Repeats::Answered));
     assert_eq!(
-        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, at + 2 * FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
     let later = at + 3 + 2 * FIRST;
     assert_eq!(
-        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(
+            &run.repeats(identity, later, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&both)
     );
     let mut run = restarted(run);
@@ -1836,14 +2167,17 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         .await
         .expect("verified");
     assert_eq!(
-        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(
+            &run.repeats(identity, later, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(std::slice::from_ref(verification))
     );
     // Past the window the instance refuses edge reports: none goes out again, and a step has
     // nothing to do for them.
-    assert!(!run.send_again_due(ring.window_ends_at()));
+    assert!(!run.send_again_due(ring.window_ends_at(), Repeats::Answered));
     assert!(
-        run.repeats(identity, ring.window_ends_at())
+        run.repeats(identity, ring.window_ends_at(), Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -1858,8 +2192,12 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         },
     };
     table.deliver(&mut run, 0, closed).await.expect("closed");
-    assert!(!run.send_again_due(at + 10 * FIRST));
-    assert!(run.repeats(identity, at).expect("repeats").is_empty());
+    assert!(!run.send_again_due(at + 10 * FIRST, Repeats::Answered));
+    assert!(
+        run.repeats(identity, at, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
 }
 
 /// A step sends the state's message again after the wait although a relay took it the first
@@ -1897,7 +2235,8 @@ async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
 
     let mut sent = Vec::new();
     for now in [
@@ -1915,7 +2254,8 @@ async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
     // A run stored before repeats has no record: once at once, then after the wait.
     assert_eq!(sent, vec![1, 0, 1, 0]);
     assert!(
-        store.load().expect("load").runs[0].send_again_due(NOW + 3 * RING_SEND_AGAIN_FIRST_SECS)
+        store.load().expect("load").runs[0]
+            .send_again_due(NOW + 3 * RING_SEND_AGAIN_FIRST_SECS, Repeats::Answered)
     );
 
     let client = connected(&relays).await.expect("connect");
@@ -2022,7 +2362,8 @@ async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
     let at = NOW + 40 + FIRST;
     let mut steps = Vec::new();
     for now in [at, at + 1, at + 2, at + 3] {
@@ -2034,8 +2375,8 @@ async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
     // The report went and the verification was refused; then the verification alone.
     assert_eq!(steps, vec![(1, 1), (1, 0), (0, 0), (0, 0)]);
     let stored = &store.load().expect("load").runs[0];
-    assert!(!stored.send_again_due(at + 2 * FIRST - 1));
-    assert!(stored.send_again_due(at + 2 * FIRST));
+    assert!(!stored.send_again_due(at + 2 * FIRST - 1, Repeats::Answered));
+    assert!(stored.send_again_due(at + 2 * FIRST, Repeats::Answered));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2247,9 +2588,10 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
             0,
         )
         .await
-        .expect("link");
+        .expect("link")
+        .with_repeats(Repeats::Answered);
         let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
-        let report = launch(&mut run, &first, &link, &store)
+        let report = launch(&mut run, &first, &link, &store, NOW)
             .await
             .expect("the first save held: the launch stands");
         assert_eq!(
@@ -2260,4 +2602,648 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
         );
         assert_eq!(run.unsent().len(), owed, "refused={refuse}");
     }
+}
+
+/// A ring offer or a slot take that reached a relay while the instance was down is never read,
+/// and nothing answers it (#108). The run ends `Canceled` an hour past the ring's expiry: ours
+/// when we created the ring, the order's when we joined. A run the instance answered is left
+/// to the instance.
+#[tokio::test]
+async fn an_unanswered_offer_or_take_ends_an_hour_past_the_rings_expiry() {
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    let expires_at = NOW + 86_400;
+    let given_up_at = expires_at + RING_ANSWER_GRACE_SECS;
+
+    let (mut creator, _) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
+    assert!(!creator.expire_unanswered(given_up_at - 1));
+    assert_eq!(creator.state(), RingState::Offering);
+    let mut creator = restarted(creator);
+    assert!(creator.expire_unanswered(given_up_at));
+    assert_eq!(creator.state(), RingState::Canceled);
+    assert!(creator.finished());
+    assert!(!creator.outcome_owed());
+    // Once over, it is not ended again.
+    assert!(!creator.expire_unanswered(given_up_at + 1));
+
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 5,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: table.members[1].seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (joiner, _) = RingRun::join(instance, request);
+    // The order's expiry is kept with the run.
+    let mut joiner = restarted(joiner);
+    assert!(!joiner.expire_unanswered(given_up_at - 1));
+    assert_eq!(joiner.state(), RingState::Joining);
+    assert!(joiner.expire_unanswered(given_up_at));
+    assert_eq!(joiner.state(), RingState::Canceled);
+    assert!(joiner.finished());
+
+    // A joiner stored before the expiry was kept still loads, and waits for the instance.
+    let (old, _) = RingRun::join(
+        instance,
+        JoinRequest {
+            order_id: table.order_id,
+            request_id: 6,
+            trade_index: 9,
+            terms: table.terms(),
+            slots: 2,
+            seat: table.members[1].seat(),
+            feerate_sat_vb: 2,
+            instance_node: None,
+            expires_at,
+        },
+    );
+    let mut record: serde_json::Value =
+        serde_json::from_str(&old.to_json().expect("json")).expect("record");
+    assert!(
+        record
+            .as_object_mut()
+            .expect("an object")
+            .remove("order_expires_at")
+            .is_some(),
+        "a joiner's record names the order's expiry"
+    );
+    let mut old = RingRun::from_json(&record.to_string()).expect("an older record loads");
+    assert!(!old.expire_unanswered(u64::MAX));
+    assert_eq!(old.state(), RingState::Joining);
+
+    // A creator's record keeps the expiry in its offer only: it is written as before.
+    let (fresh, _) = RingRun::create(instance, table.offer(2), 2, 10, 2, None);
+    let record: serde_json::Value =
+        serde_json::from_str(&fresh.to_json().expect("json")).expect("record");
+    assert!(record.get("order_expires_at").is_none(), "{record}");
+
+    // Runs the instance answered wait for it, whatever the time.
+    for mut run in table.seated().await {
+        assert!(!run.expire_unanswered(u64::MAX));
+        assert_eq!(run.state(), RingState::Seated);
+    }
+}
+
+/// The expiry of an unanswered offer is applied only on a step whose relay fetch worked, and
+/// after the messages it brought: an answer sent in time that reaches us late still counts, and
+/// a round that could not read the relays cannot tell an answer from none (#108, as #83).
+#[tokio::test]
+async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-unanswered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let given_up_at = offer.expires_at + RING_ANSWER_GRACE_SECS;
+    let link = || {
+        Link::shared(
+            Client::default(),
+            member.identity.clone(),
+            member.trade.clone(),
+            instance,
+            0,
+        )
+        .with_repeats(Repeats::Answered)
+    };
+
+    let (mut run, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    store.save(&run).expect("save");
+    // A round that could not read the relays ends nothing.
+    let mut failed = link();
+    failed.deliver_failed("the relays could not be read this round".into());
+    let report = step(&mut run, &mut failed, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    assert_eq!(run.state(), RingState::Offering);
+    // A round that read them, before the hour is over, ends nothing either.
+    let mut read = link();
+    read.deliver(Vec::new(), true);
+    step(&mut run, &mut read, &member.node, &store, given_up_at - 1)
+        .await
+        .expect("step");
+    assert_eq!(run.state(), RingState::Offering);
+    // After it, the run ends, and is stored ended.
+    step(&mut run, &mut read, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(run.state(), RingState::Canceled);
+    assert_eq!(
+        store.load().expect("load").runs[0].state(),
+        RingState::Canceled
+    );
+
+    // The instance's answer, sent in time, reaching us in the round that would end the run:
+    // the answer is applied first.
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let (mut run, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    store.save(&run).expect("save");
+    let echo = Message::new_order(
+        Some(table.order_id),
+        Some(1),
+        None,
+        Action::RingOffer,
+        Some(Payload::Ring(RingPayload::Offer(offer))),
+    );
+    let event =
+        lease_wire::seal_for_peer(&echo, &table.instance, member.trade.public_key()).expect("seal");
+    let mut late = link();
+    late.deliver(vec![event], true);
+    let report = step(&mut run, &mut late, &member.node, &store, given_up_at)
+        .await
+        .expect("step");
+    assert_eq!(report.handled, 1, "{:?}", report.problems);
+    assert_eq!(run.state(), RingState::Seated);
+    assert_eq!(run.order_id(), Some(table.order_id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An offer or a slot take the instance has not answered goes out again after a growing wait,
+/// as it was, under its first request id: one that reached a relay while the instance was down
+/// is never read (#108). Only while the ring can still be taken: the instance answers a repeat
+/// with what its first copy made, and refuses one once the ring ended. Once answered, it goes
+/// on until the roster is in: the instance sends the roster from memory once, and sends it
+/// again with its answer to a repeat. Not once the roster is in.
+#[tokio::test]
+async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+
+    // The creator's offer.
+    let identity = &table.members[0].identity;
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    run.note_sent(NOW, std::slice::from_ref(&first), false);
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
+    run.note_sent(NOW + FIRST, &again, true);
+    // The wait doubles, and the record survives a restart.
+    let mut run = restarted(run);
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    // Never from the ring's expiry on.
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
+    assert!(
+        run.repeats(identity, expires_at, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
+    // Answered: nothing more.
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer,
+    };
+    table.deliver(&mut run, 0, echo).await.expect("echo");
+    assert_eq!(run.state(), RingState::Seated);
+    // Seated, with no roster yet: the offer still goes out at its next wait, until the expiry.
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + 3 * FIRST, Repeats::Answered)
+        .expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
+    // The roster is in: the run signs, and its offer is owed no more.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 0, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW + 3 * FIRST, &commit, false);
+    assert!(!run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    assert!(
+        run.repeats(identity, NOW + 3 * FIRST, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
+
+    // A joiner's take.
+    let member = &table.members[1];
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: member.seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (mut run, take) = RingRun::join(instance, request.clone());
+    run.note_sent(NOW, std::slice::from_ref(&take), false);
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(&member.identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
+    run.note_sent(NOW + FIRST, &again, true);
+    let mut run = restarted(run);
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
+    assert!(
+        run.repeats(&member.identity, expires_at, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
+    // A seat is signed anew each time it is made: the instance echoes the one we sent.
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat.clone(),
+    };
+    table.deliver(&mut run, 1, ack).await.expect("ack");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    let again = run
+        .repeats(&member.identity, NOW + 3 * FIRST, Repeats::Answered)
+        .expect("repeats");
+    assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 1, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW + 3 * FIRST, &commit, false);
+    assert!(!run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    assert!(
+        run.repeats(&member.identity, NOW + 3 * FIRST, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
+
+    // A joiner stored before the order's expiry was kept knows no end to the ring: it waits for
+    // the instance, as before.
+    let (run, _) = RingRun::join(instance, request);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&run.to_json().expect("json")).expect("value");
+    json.as_object_mut()
+        .expect("object")
+        .remove("order_expires_at");
+    let run = RingRun::from_json(&json.to_string()).expect("an old joiner");
+    assert!(!run.send_again_due(NOW + FIRST, Repeats::Answered));
+}
+
+/// An offer or a slot take goes out again only to an instance that says it answers a repeat with
+/// what its first copy made (#115): to any other a second copy could make a second ring or take
+/// a second seat. Not before an answer, and not once seated with no roster in. The commit, which
+/// the instance refuses when it already has it, still goes out again.
+#[tokio::test]
+async fn an_offer_or_a_take_goes_once_to_an_instance_that_does_not_answer_repeats() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let never = |run: &RingRun, identity: &Keys| {
+        (NOW..expires_at).step_by(60).all(|at| {
+            !run.send_again_due(at, Repeats::Once)
+                && run
+                    .repeats(identity, at, Repeats::Once)
+                    .expect("repeats")
+                    .is_empty()
+        })
+    };
+
+    // The creator's offer, before and after the instance answers it.
+    let identity = &table.members[0].identity;
+    let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    // Not even a run with no record yet: it may have stopped while the offer was going out.
+    assert!(never(&run, identity));
+    run.note_sent(NOW, std::slice::from_ref(&first), false);
+    assert!(never(&run, identity));
+    assert!(
+        run.send_again_due(NOW + FIRST, Repeats::Answered),
+        "as before #115"
+    );
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer,
+    };
+    table.deliver(&mut run, 0, echo).await.expect("echo");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(never(&run, identity));
+
+    // A joiner's take, before and after its seat.
+    let member = &table.members[1];
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: member.seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (mut run, take) = RingRun::join(instance, request.clone());
+    run.note_sent(NOW, std::slice::from_ref(&take), false);
+    assert!(never(&run, &member.identity));
+    assert!(
+        run.send_again_due(NOW + FIRST, Repeats::Answered),
+        "as before #115"
+    );
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat,
+    };
+    table.deliver(&mut run, 1, ack).await.expect("ack");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(never(&run, &member.identity));
+
+    // Signed: the commit goes out again whatever the instance says of repeats.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 1, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW, &commit, false);
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Once));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Once));
+    let again = run
+        .repeats(&member.identity, NOW + FIRST, Repeats::Once)
+        .expect("repeats");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].get_inner_message_kind().action, Action::RingCommit);
+}
+
+/// The answer to a repeat of our offer or our take, once the first answer seated us, is the
+/// same answer again: it is handled, and changes nothing. So is the roster again, which the
+/// instance sends with that answer while we have not signed: a repeat and the first roster can
+/// cross. Held as out of order, either would be read again at every step for as long as the
+/// ring runs (#108).
+#[tokio::test]
+async fn the_answer_to_a_repeated_offer_or_take_is_handled_once_seated() {
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    // A seat is signed anew each time it is made: the instance echoes the one we sent.
+    let offer = table.offer(2);
+    let (mut creator, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer: offer.clone(),
+    };
+    for answer in ["the echo", "the echo again"] {
+        assert!(
+            table
+                .deliver(&mut creator, 0, echo.clone())
+                .await
+                .expect(answer)
+                .is_empty()
+        );
+        assert_eq!(creator.state(), RingState::Seated);
+        assert_eq!(creator.order_id(), Some(table.order_id));
+    }
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: table.members[1].seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at: NOW + 86_400,
+    };
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat.clone(),
+    };
+    let (mut joiner, _) = RingRun::join(instance, request);
+    for answer in ["the ack", "the ack again"] {
+        assert!(
+            table
+                .deliver(&mut joiner, 1, ack.clone())
+                .await
+                .expect(answer)
+                .is_empty()
+        );
+        assert_eq!(joiner.state(), RingState::Seated);
+    }
+
+    // Another order for our offer is not an answer to it, nor another seat's ack.
+    let other = RingIncoming::Offered {
+        order_id: Uuid::new_v4(),
+        request_id: Some(1),
+        offer,
+    };
+    assert!(table.deliver(&mut creator, 0, other).await.is_err());
+    assert_eq!(creator.order_id(), Some(table.order_id));
+    let someone_else = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: table.members[0].seat(),
+    };
+    assert!(table.deliver(&mut joiner, 1, someone_else).await.is_err());
+
+    // The roster: we sign once. The same roster again changes nothing; another is no answer.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table
+        .deliver(&mut joiner, 1, roster.clone())
+        .await
+        .expect("the roster");
+    assert_eq!(commit.len(), 1, "one commit");
+    assert_eq!(joiner.state(), RingState::Committed);
+    assert!(
+        table
+            .deliver(&mut joiner, 1, roster)
+            .await
+            .expect("the roster again")
+            .is_empty()
+    );
+    assert_eq!(joiner.state(), RingState::Committed);
+    let reordered = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[1, 0]),
+    };
+    assert!(table.deliver(&mut joiner, 1, reordered).await.is_err());
+}
+
+/// A step sends an unanswered offer again after the wait from when the launch sent it, and not
+/// before: the launch keeps the time (#108).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_an_unanswered_offer_again_after_the_wait_from_its_launch() {
+    use std::time::Duration;
+
+    use mostro_core::prelude::unwrap_message_nip44;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Filter, Kind};
+
+    use crate::lease::link::Link;
+    use crate::relay::connected;
+    use crate::ring::link::{launch, step};
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-offer-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        instance,
+        0,
+        0,
+    )
+    .await
+    .expect("link")
+    .with_repeats(Repeats::Answered);
+
+    let report = launch(&mut run, &first, &link, &store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(report.sent, 1);
+    let mut sent = Vec::new();
+    for now in [
+        NOW + 1,
+        NOW + RING_SEND_AGAIN_FIRST_SECS - 1,
+        NOW + RING_SEND_AGAIN_FIRST_SECS,
+        NOW + RING_SEND_AGAIN_FIRST_SECS + 1,
+    ] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 0, 1, 0]);
+    assert_eq!(run.state(), RingState::Offering);
+
+    // The instance finds the same offer twice, under one request id.
+    let client = connected(&relays).await.expect("connect");
+    let events = client
+        .fetch_events(
+            Filter::new()
+                .kind(Kind::PrivateDirectMessage)
+                .pubkey(instance),
+        )
+        .timeout(Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        let opened = unwrap_message_nip44(event, &table.instance)
+            .expect("unwrap")
+            .expect("for the instance");
+        let kind = opened.message.get_inner_message_kind();
+        assert_eq!(kind.action, Action::RingOffer);
+        assert_eq!(kind.request_id, Some(1));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step sends an offer once to an instance that does not say it answers a repeat with what its
+/// first copy made (#115), however long the run waits for an answer: the link a run is stepped
+/// with carries what the instance says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_an_offer_once_to_an_instance_that_does_not_answer_repeats() {
+    use std::time::Duration;
+
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Filter, Kind};
+
+    use crate::lease::link::Link;
+    use crate::relay::connected;
+    use crate::ring::link::{launch, step};
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-offer-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let (mut run, first) = RingRun::create(instance, offer, 1, 7, 2, None);
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    // A new link says nothing of repeats: each offer or take goes once.
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        instance,
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    assert_eq!(link.repeats(), Repeats::Once);
+
+    let report = launch(&mut run, &first, &link, &store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(report.sent, 1);
+    let mut sent = Vec::new();
+    for now in [
+        NOW + RING_SEND_AGAIN_FIRST_SECS,
+        NOW + 3 * RING_SEND_AGAIN_FIRST_SECS,
+        expires_at - 1,
+    ] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 0, 0]);
+    assert_eq!(run.state(), RingState::Offering);
+
+    let client = connected(&relays).await.expect("connect");
+    let events = client
+        .fetch_events(
+            Filter::new()
+                .kind(Kind::PrivateDirectMessage)
+                .pubkey(instance),
+        )
+        .timeout(Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    assert_eq!(events.len(), 1, "the instance finds the offer once");
+
+    // Once the instance says it answers repeats, the next step sends it again.
+    link.set_repeats(Repeats::Answered);
+    let report = step(&mut run, &mut link, &member.node, &store, expires_at - 1)
+        .await
+        .expect("step");
+    assert_eq!(report.sent, 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

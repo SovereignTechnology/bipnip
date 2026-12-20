@@ -94,5 +94,22 @@ the plan above, which had guessed two things wrong.
 - **`closed_channel` tells a closing or closed channel apart from one never seen**, with the closer when
   the node knows it and the close height where it gives one (LND gives both; Core Lightning gives the
   closer and no height). LDK Server keeps no record of closed channels and answers `Unsupported`.
-- The three are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
+- **`close_lag_blocks` says for how many blocks the node can go on listing a closed channel as open**
+  (#104): LND 2, since it notices a close by its peer only at the close's third confirmation; Core
+  Lightning and LDK 0. A lease counts a block as one its channel was open in only that far below the tip.
+  `closed_channel` marks a close the node has noticed but not made final (`settling`) when the node gives
+  its height once it is (LND), and a lease waits for that height whenever the answer turns on it.
+- **A channel's confirmations follow its funding transaction through a reorg.** LND keeps a channel's
+  short channel id when a reorg moves the funding transaction, so its backend counts a channel it funded
+  from the wallet's record of that transaction (read within a day either side of the block the id names;
+  the macaroon needs `onchain:read`). A channel it did not fund, or funded from another wallet, is
+  counted from the block LND's chain RPC (`chainrpc.ChainKit`, through a small client of our own, since
+  `fedimint-tonic-lnd` does not carry it) shows holding the funding transaction: first the block the id
+  names, then those around it, nearest first, within a day either side (#106). What it finds is kept with
+  the block's hash, so a later look costs one call while the chain keeps that block; a funding transaction
+  in none of those blocks counts 0. A look reads at most 12 blocks and the next goes on where it stopped
+  (0 until found); a search is tied to the hash of the last block in its range, read before it starts, so
+  a reorg during it makes the look fail and the search start again. The lease watch starts its count again whenever a look puts the funding
+  transaction in another block (#104).
+- These are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
   cannot silently miss one.

@@ -10,7 +10,9 @@
 //! - Errors carry LND's own status text only; no credential or invoice is ever put in one.
 //!
 //! A macaroon for this backend needs: `info:read`, `message:write` (signmessage), `invoices:read`,
-//! `invoices:write`, `offchain:read`, `offchain:write`, `peers:write`, `onchain:write` (opens).
+//! `invoices:write`, `offchain:read`, `offchain:write`, `peers:write`, `onchain:write` (opens),
+//! `onchain:read` (the wallet's record of the funding transactions of channels it funded, and the chain
+//! RPC's blocks for the others: [`chain`], #106).
 
 use std::future::Future;
 use std::os::fd::AsRawFd;
@@ -25,14 +27,16 @@ use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
     ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, DisconnectPeerRequest,
-    GetInfoRequest, Initiator, Invoice, InvoiceHtlcState, LightningAddress, ListChannelsRequest,
-    ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PayReqString, Payment, PaymentHash,
-    PendingChannelsRequest, SignMessageRequest,
+    GetInfoRequest, GetTransactionsRequest, Initiator, Invoice, InvoiceHtlcState, LightningAddress,
+    ListChannelsRequest, ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PayReqString,
+    Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest, Transaction,
 };
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::tonic::{Code, Status};
 
 use crate::hexutil::{self, hash32, node_key};
+
+mod chain;
 use crate::{
     BackendError, ChannelType, ChannelView, ClosedChannel, Closer, GraphChannel,
     HoldInvoiceRequest, HoldState, InvoiceStatus, LightningBackend, NodeInfo, OpenRequest,
@@ -50,6 +54,10 @@ const ROUTE_TIMEOUT_SECS: i32 = 60;
 #[derive(Clone)]
 pub struct LndBackend {
     client: Client,
+    /// LND's chain RPC, and where it last found the funding transactions of channels the wallet has
+    /// no record of (#106).
+    chain: chain::ChainKit,
+    funding: chain::Funding,
     gap: crate::ReconnectGap,
     redial: crate::Redial,
 }
@@ -89,14 +97,89 @@ pub fn network_name(lnd: &str) -> String {
 }
 
 /// Confirmations of an open channel from its short channel id (block height in the top 3 bytes).
-/// Alias ids of zero-conf channels carry heights above the chain tip and count as 0.
+/// Alias ids of zero-conf channels carry heights above the chain tip and count as 0. LND keeps a
+/// channel's id when a reorganisation moves its funding transaction to another block, so after
+/// one this count can run over: the backend counts from the funding transaction itself (#104, #106).
 pub fn confirmations_from_scid(chan_id: u64, tip: u32) -> u32 {
-    let height = (chan_id >> 40) as u32;
-    if chan_id == 0 || height == 0 || height > tip {
+    if chan_id == 0 {
+        return 0;
+    }
+    confirmations_at(scid_height(chan_id), tip)
+}
+
+/// The block height in a short channel id.
+fn scid_height(chan_id: u64) -> u32 {
+    (chan_id >> 40) as u32
+}
+
+/// Confirmations at `tip` of a transaction in block `height`; 0 for no block, or one above the tip.
+fn confirmations_at(height: u32, tip: u32) -> u32 {
+    if height == 0 || height > tip {
         0
     } else {
         tip - height + 1
     }
+}
+
+/// How far either side of the block a channel's id names the wallet is read for its funding
+/// transaction: a reorganisation deeper than this, or a funding transaction mined again more than
+/// this many blocks later, is not looked for, and the count falls back to the chain's blocks.
+const REORG_WINDOW_BLOCKS: u32 = 144;
+
+/// The block ranges (`GetTransactions`' start and end heights) to read the wallet in for the
+/// funding transactions of channels whose ids name blocks `heights`, at `tip`: a window of
+/// [`REORG_WINDOW_BLOCKS`] either side of each, merged where they meet. A window that reaches the
+/// tip runs on to the unconfirmed transactions (end -1), where a funding transaction a
+/// reorganisation took out of the chain waits. Ids that name no block, or one above the tip
+/// (aliases), are left out. Reading windows rather than everything from the oldest channel up
+/// keeps each answer small on a busy node.
+fn wallet_windows(heights: &[u32], tip: u32) -> Vec<(i32, i32)> {
+    let mut windows: Vec<(u32, u32)> = heights
+        .iter()
+        .filter(|&&height| height > 0 && height <= tip)
+        .map(|&height| {
+            (
+                height.saturating_sub(REORG_WINDOW_BLOCKS),
+                height.saturating_add(REORG_WINDOW_BLOCKS),
+            )
+        })
+        .collect();
+    windows.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in windows {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(start, end)| {
+            let start = i32::try_from(start).unwrap_or(i32::MAX);
+            let end = if end >= tip {
+                -1
+            } else {
+                i32::try_from(end).unwrap_or(-1)
+            };
+            (start, end)
+        })
+        .collect()
+}
+
+/// Confirmations at `tip` of the funding transaction of the channel funded at `channel_point`, by
+/// us when `initiator`, from the block the wallet puts it in: 0 while it is unconfirmed (out of the
+/// chain for now). The wallet follows a funding transaction of ours through a reorganisation, the
+/// short channel id does not (#104). `None` when the wallet has no record of it: a channel we did
+/// not fund, or funded from another wallet, is counted from the chain's blocks instead (#106).
+pub fn wallet_confirmations(
+    channel_point: &str,
+    initiator: bool,
+    wallet: &[Transaction],
+    tip: u32,
+) -> Option<u32> {
+    let txid = channel_point.split(':').next().unwrap_or_default();
+    let tx = wallet.iter().find(|tx| initiator && tx.tx_hash == txid)?;
+    Some(u32::try_from(tx.block_height).map_or(0, |height| confirmations_at(height, tip)))
 }
 
 /// `txid:vout` from LND's channel point (its txid bytes are in internal, reversed order).
@@ -149,11 +232,12 @@ impl LndBackend {
         let checked = crate::secret::open_node_credential(macaroon).map_err(|e| {
             BackendError::Unavailable(format!("LND macaroon {}: {e}", macaroon.display()))
         })?;
-        // The connector takes a path and reads it itself. Hand it the file already opened and
-        // checked, through its descriptor, so a file swapped in at the path after the check is
-        // never the one sent to LND.
+        // Both connectors take a path and read it themselves. Hand them the file already opened
+        // and checked, through its descriptor, so a file swapped in at the path after the check
+        // is never the one sent to LND.
         let checked_path =
             std::path::PathBuf::from(format!("/proc/self/fd/{}", checked.as_raw_fd()));
+        let chain = chain::ChainKit::connect(address, tls_cert, &checked_path, RPC_TIMEOUT).await?;
         // The TLS cert is public: only regular-file-ness is required, via the connector.
         let connected =
             fedimint_tonic_lnd::connect(address.to_string(), tls_cert.to_path_buf(), checked_path)
@@ -163,6 +247,8 @@ impl LndBackend {
             .map_err(|e| BackendError::Unavailable(format!("LND connection setup: {e}")))?;
         Ok(LndBackend {
             client,
+            chain,
+            funding: chain::Funding::default(),
             gap: crate::ReconnectGap::default(),
             redial: crate::Redial::default(),
         })
@@ -170,6 +256,32 @@ impl LndBackend {
 
     async fn tip(&self) -> Result<u32, BackendError> {
         Ok(self.node_info().await?.block_height)
+    }
+
+    /// Confirmations at `tip` of the funding transaction of the channel `chan_id` at `point`, which
+    /// the wallet has no record of, from the block the chain holds it in (#106): 0 while no block
+    /// near the one its id names holds it, and while a search over several looks has not found it.
+    async fn chain_confirmations(
+        &self,
+        chan_id: u64,
+        point: &str,
+        tip: u32,
+    ) -> Result<u32, BackendError> {
+        if chan_id == 0 {
+            return Ok(0);
+        }
+        let txid = point.split(':').next().unwrap_or_default();
+        let height = self
+            .funding
+            .height(&self.chain, point, txid, scid_height(chan_id), tip)
+            .await
+            .map_err(|e| match e {
+                BackendError::Rejected(m) => BackendError::Rejected(format!(
+                    "LND's chain RPC (chainrpc, macaroon onchain:read): {m}"
+                )),
+                other => other,
+            })?;
+        Ok(height.map_or(0, |h| confirmations_at(h, tip)))
     }
 
     /// The payment for `payment_hash`, or `None` when LND answers that it has none
@@ -543,20 +655,48 @@ impl LightningBackend for LndBackend {
             }),
         )
         .await?;
-        let mut out: Vec<ChannelView> = open
+        // The wallet's record of the funding transactions of the channels we funded, read in a
+        // window around the block each one's id names (#104).
+        let funded: Vec<u32> = open
             .channels
-            .into_iter()
-            .map(|ch| ChannelView {
+            .iter()
+            .filter(|ch| ch.initiator && ch.chan_id != 0)
+            .map(|ch| scid_height(ch.chan_id))
+            .collect();
+        let mut wallet = Vec::new();
+        for (start_height, end_height) in wallet_windows(&funded, tip) {
+            let request = GetTransactionsRequest {
+                start_height,
+                end_height,
+                ..Default::default()
+            };
+            wallet.extend(
+                call(RPC_TIMEOUT, c.lightning().get_transactions(request))
+                    .await?
+                    .transactions,
+            );
+        }
+        let mut out: Vec<ChannelView> = Vec::with_capacity(open.channels.len());
+        for ch in open.channels {
+            let confirmations =
+                match wallet_confirmations(&ch.channel_point, ch.initiator, &wallet, tip) {
+                    Some(n) => n,
+                    None => {
+                        self.chain_confirmations(ch.chan_id, &ch.channel_point, tip)
+                            .await?
+                    }
+                };
+            out.push(ChannelView {
+                confirmations,
                 remote_pubkey: ch.remote_pubkey,
                 funding_outpoint: ch.channel_point,
                 capacity_sat: u64::try_from(ch.capacity).unwrap_or(0),
                 local_initiator: ch.initiator,
                 announced: !ch.private,
-                confirmations: confirmations_from_scid(ch.chan_id, tip),
                 active: ch.active,
                 channel_type: channel_type(ch.commitment_type),
-            })
-            .collect();
+            });
+        }
         let pending = call(
             RPC_TIMEOUT,
             c.lightning()
@@ -606,10 +746,12 @@ impl LightningBackend for LndBackend {
             return Ok(Some(ClosedChannel {
                 closer,
                 close_height: (summary.close_height > 0).then_some(summary.close_height),
+                settling: false,
             }));
         }
         // Not closed yet, but closing: its close is waiting to confirm, or a force close is
-        // waiting for its outputs. LND does not say here who closed it.
+        // waiting for its outputs. LND does not say here who closed it, nor when; it lists the
+        // channel as closed, with the height, from the close's third confirmation.
         let pending = call(
             RPC_TIMEOUT,
             c.lightning()
@@ -630,7 +772,14 @@ impl LightningBackend for LndBackend {
         Ok(closing.then_some(ClosedChannel {
             closer: Closer::Unknown,
             close_height: None,
+            settling: true,
         }))
+    }
+
+    /// LND notices a close by its peer only at the close's third confirmation, and lists the
+    /// channel as open, active, until then (`itest/ln/lnd-reorg-watch.sh`, v0.21.5).
+    fn close_lag_blocks(&self) -> u32 {
+        2
     }
 
     async fn graph_node(&self, node_pubkey: &str) -> Result<Option<(u32, u64)>, BackendError> {
@@ -749,6 +898,50 @@ mod tests {
             "zero-conf alias"
         );
         assert_eq!(confirmations_from_scid(0, 105), 0);
+    }
+
+    #[test]
+    fn a_channel_we_funded_counts_from_where_the_wallet_has_its_funding_tx() {
+        // What lnd-reorg-watch.sh saw on v0.21.5: the channel's id still says block 108, the
+        // funding tx is in block 111 since a reorganisation, and the wallet says so (#104).
+        let scid = (108u64 << 40) | (1 << 16);
+        let point = format!("{}:0", "ab".repeat(32));
+        let at = |height: i32| Transaction {
+            tx_hash: "ab".repeat(32),
+            block_height: height,
+            ..Default::default()
+        };
+        assert_eq!(confirmations_from_scid(scid, 114), 7);
+        assert_eq!(wallet_confirmations(&point, true, &[at(111)], 114), Some(4));
+        // Out of the chain for now: unconfirmed.
+        assert_eq!(wallet_confirmations(&point, true, &[at(0)], 114), Some(0));
+        // A block above the tip (a wallet a block ahead of the tip read): not yet counted.
+        assert_eq!(wallet_confirmations(&point, true, &[at(115)], 114), Some(0));
+        // Not in the wallet (funded from elsewhere), or not ours to fund: the wallet cannot say,
+        // and the chain's blocks are read instead (chain.rs, #106).
+        let other = Transaction {
+            tx_hash: "cd".repeat(32),
+            block_height: 111,
+            ..Default::default()
+        };
+        assert_eq!(wallet_confirmations(&point, true, &[other], 114), None);
+        assert_eq!(wallet_confirmations(&point, false, &[at(111)], 114), None);
+    }
+
+    #[test]
+    fn the_wallet_is_read_in_windows_around_the_funded_channels() {
+        // A young channel: from a day below it on to the unconfirmed transactions.
+        assert_eq!(wallet_windows(&[1_000], 1_010), vec![(856, -1)]);
+        // An old one and a young one far apart: two windows, the old one closed at both ends.
+        assert_eq!(
+            wallet_windows(&[1_000, 50_000], 50_010),
+            vec![(856, 1_144), (49_856, -1)]
+        );
+        // Windows that meet are read as one.
+        assert_eq!(wallet_windows(&[1_000, 1_200], 1_210), vec![(856, -1)]);
+        // Near the chain's start, and ids that name no block or one above the tip (aliases).
+        assert_eq!(wallet_windows(&[100, 0, 16_000_001], 120), vec![(0, -1)]);
+        assert_eq!(wallet_windows(&[], 120), vec![]);
     }
 
     #[test]

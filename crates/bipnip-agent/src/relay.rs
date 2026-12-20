@@ -473,22 +473,111 @@ fn pow_of_info(event: &Event) -> Option<u8> {
     }
 }
 
-/// The proof of work `instance` asks for, read from the newest info event it signed. A relay
-/// can serve an older event or none; it cannot forge one. An instance that asks for more than
-/// [`MAX_POW_BITS`] is refused: a message would take hours to make.
-pub async fn fetch_instance_pow(instance: &PublicKey, relays: &[String]) -> Result<u8, String> {
-    let client = connected(relays).await?;
+/// The liquidity revision an instance's info event advertises in its `liquidity_revision` tag
+/// (#115). `None` when the event names none, or a value that is not a whole number.
+fn liquidity_revision_of_info(event: &Event) -> Option<u32> {
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .find(|tag| tag.first().map(String::as_str) == Some("liquidity_revision"))
+        .and_then(|tag| tag.get(1))
+        .and_then(|value| value.parse().ok())
+}
+
+/// What an instance's newest info event says, as far as the agent needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstanceInfo {
+    /// The proof of work it asks for ([`pow_of_info`]); `None` when it states none.
+    pub pow: Option<u8>,
+    /// The liquidity revision it advertises; `None` when it advertises none.
+    pub liquidity_revision: Option<u32>,
+    /// When the event was made (unix seconds).
+    pub created_at: u64,
+}
+
+/// What the newest of `events` that `instance` signed says. `None` when there is none. A relay
+/// can serve an older event or none; it cannot forge one. Of events made in the same second,
+/// the one with the lowest liquidity revision (none lowest), whatever order the relays gave.
+fn newest_instance_info(events: &[Event], instance: &PublicKey) -> Option<InstanceInfo> {
+    events
+        .iter()
+        .filter(|event| event.pubkey == *instance && event.verify().is_ok())
+        .max_by_key(|event| {
+            (
+                event.created_at,
+                std::cmp::Reverse(liquidity_revision_of_info(event)),
+            )
+        })
+        .map(|event| InstanceInfo {
+            pow: pow_of_info(event),
+            liquidity_revision: liquidity_revision_of_info(event),
+            created_at: event.created_at.as_secs(),
+        })
+}
+
+/// Reads the newest info event `instance` signed through `client`, a connection already made.
+/// `Ok(None)` when the relays hold none; an error when they could not be asked.
+pub async fn read_instance_info(
+    client: &Client,
+    instance: &PublicKey,
+) -> Result<Option<InstanceInfo>, String> {
     let filter = Filter::new()
         .kind(Kind::Custom(NOSTR_INFO_EVENT_KIND))
         .author(*instance);
-    let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
+    let events: Vec<Event> = client
+        .fetch_events(filter)
+        .timeout(RELAY_TIMEOUT)
+        .await
+        .map_err(|e| format!("fetch: {e}"))?
+        .into_iter()
+        .collect();
+    Ok(newest_instance_info(&events, instance))
+}
+
+/// The liquidity revision `instance` has after its info event was read again, with when the
+/// event it came from was made: what the event found says, tag or no tag, unless it is older
+/// than the one the instance's revision came from ([`InstanceConfig::info_at`]). A relay that
+/// missed the newest event can still serve an older one, and an instance that took its tag
+/// away must not get it back that way. An event made in the same second replaces the revision
+/// only with a lower one, so two such events never take turns. A read that failed, or found no
+/// event, keeps what the
+/// instance had: relays that do not answer in time end the read with no event and no error,
+/// and that says nothing about the instance (#115).
+pub fn revision_after_read(
+    instance: &InstanceConfig,
+    read: &Result<Option<InstanceInfo>, String>,
+) -> (Option<u32>, Option<u64>) {
+    match read {
+        Ok(Some(info))
+            if instance.info_at.is_none_or(|at| {
+                info.created_at > at
+                    || (info.created_at == at
+                        && info.liquidity_revision < instance.liquidity_revision)
+            }) =>
+        {
+            (info.liquidity_revision, Some(info.created_at))
+        }
+        _ => (instance.liquidity_revision, instance.info_at),
+    }
+}
+
+/// [`read_instance_info`] over a connection to `relays` of its own.
+pub async fn fetch_instance_info(
+    instance: &PublicKey,
+    relays: &[String],
+) -> Result<Option<InstanceInfo>, String> {
+    let client = connected(relays).await?;
+    let read = read_instance_info(&client, instance).await;
     client.shutdown().await;
-    let events = fetched.map_err(|e| format!("fetch: {e}"))?;
-    let newest = events
-        .iter()
-        .filter(|event| event.pubkey == *instance && event.verify().is_ok())
-        .max_by_key(|event| event.created_at);
-    let pow = newest.and_then(pow_of_info).ok_or(
+    read
+}
+
+/// The proof of work an info event asks for, checked: an instance whose newest info event names
+/// none cannot be talked to, and one that asks for more than [`MAX_POW_BITS`] is refused, since
+/// a message would take hours to make.
+fn checked_pow(info: Option<InstanceInfo>) -> Result<u8, String> {
+    let pow = info.and_then(|info| info.pow).ok_or(
         "the relays hold no info event from this instance that states its proof of work \
          (set pow in the config to fix it by hand)",
     )?;
@@ -501,20 +590,38 @@ pub async fn fetch_instance_pow(instance: &PublicKey, relays: &[String]) -> Resu
     Ok(pow)
 }
 
-/// Settles an instance's proof of work: what the configuration fixes, or else what the
-/// instance's info event asks for.
-pub async fn resolve_instance(
+/// Settles an instance from what its newest info event says (`fetched`, as
+/// [`fetch_instance_info`] returned it): its proof of work, unless the configuration fixes it,
+/// and its liquidity revision. Without a readable event the revision is `None`, so the agent
+/// sends no offer or take to it twice ([`crate::config::Repeats`]); only a proof of work that
+/// is neither fixed nor read is an error.
+pub fn instance_from_info(
     entry: &InstanceEntry,
-    config: &Config,
+    fetched: Result<Option<InstanceInfo>, String>,
 ) -> Result<InstanceConfig, String> {
-    let pow = match entry.pow {
-        Some(pow) => pow,
-        None => fetch_instance_pow(&entry.pubkey, &config.relays).await?,
+    let (pow, info) = match (entry.pow, fetched) {
+        (Some(pow), fetched) => (pow, fetched.ok().flatten()),
+        (None, fetched) => {
+            let info = fetched?;
+            (checked_pow(info)?, info)
+        }
     };
     Ok(InstanceConfig {
         pubkey: entry.pubkey,
         pow,
+        liquidity_revision: info.and_then(|info| info.liquidity_revision),
+        info_at: info.map(|info| info.created_at),
     })
+}
+
+/// Settles an instance: its proof of work (what the configuration fixes, or else what its info
+/// event asks for) and the liquidity revision its info event advertises.
+pub async fn resolve_instance(
+    entry: &InstanceEntry,
+    config: &Config,
+) -> Result<InstanceConfig, String> {
+    let fetched = fetch_instance_info(&entry.pubkey, &config.relays).await;
+    instance_from_info(entry, fetched)
 }
 
 /// An open order as an instance published it.
@@ -1220,5 +1327,157 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// An info event (kind 38385) signed by `keys` at `at`, with `tags` as `[name, value]`.
+    fn info(keys: &Keys, at: u64, tags: &[(&str, &str)]) -> Event {
+        EventBuilder::new(Kind::Custom(NOSTR_INFO_EVENT_KIND), "")
+            .tags(
+                tags.iter()
+                    .map(|(name, value)| Tag::custom(*name, vec![value.to_string()])),
+            )
+            .custom_created_at(nostr_sdk::prelude::Timestamp::from(at))
+            .finalize(keys)
+            .expect("sign")
+    }
+
+    /// The liquidity revision comes from the newest info event the instance signed, as its
+    /// proof of work does (#115). A tag that is missing or not a number is no revision, and
+    /// someone else's event says nothing.
+    #[test]
+    fn the_liquidity_revision_is_read_from_the_newest_info_event() {
+        let instance = Keys::generate();
+        let key = instance.public_key();
+        let old = info(&instance, 100, &[("pow", "2")]);
+        let new = info(&instance, 200, &[("pow", "3"), ("liquidity_revision", "1")]);
+        let read = |events: &[Event]| newest_instance_info(events, &key);
+        assert_eq!(read(&[]), None);
+        let both = InstanceInfo {
+            pow: Some(3),
+            liquidity_revision: Some(1),
+            created_at: 200,
+        };
+        assert_eq!(read(&[old.clone(), new.clone()]), Some(both));
+        assert_eq!(read(&[new.clone(), old.clone()]), Some(both));
+        assert_eq!(
+            read(std::slice::from_ref(&old)),
+            Some(InstanceInfo {
+                pow: Some(2),
+                liquidity_revision: None,
+                created_at: 100,
+            })
+        );
+        let garbled = info(
+            &instance,
+            300,
+            &[("pow", "3"), ("liquidity_revision", "one")],
+        );
+        assert_eq!(
+            read(&[new.clone(), garbled]).and_then(|info| info.liquidity_revision),
+            None
+        );
+        // Two events made in the same second: the lower revision, in either order.
+        let twin = info(&instance, 200, &[("pow", "3")]);
+        for events in [[new.clone(), twin.clone()], [twin.clone(), new.clone()]] {
+            assert_eq!(read(&events).and_then(|info| info.liquidity_revision), None);
+        }
+        let forged = info(&Keys::generate(), 900, &[("liquidity_revision", "1")]);
+        assert_eq!(
+            read(&[old, forged]).and_then(|info| info.liquidity_revision),
+            None
+        );
+    }
+
+    /// Read again, an instance's revision follows its info event, tag or no tag, but never back
+    /// to an event older than the one it came from: a relay that missed the newest event can
+    /// still serve an older one. A read that failed, or found no event (as when no relay
+    /// answered in time), keeps what the instance had (#115).
+    #[test]
+    fn a_read_again_keeps_the_revision_of_the_newest_event_seen() {
+        let instance = |liquidity_revision, info_at| InstanceConfig {
+            pubkey: Keys::generate().public_key(),
+            pow: 2,
+            liquidity_revision,
+            info_at,
+        };
+        let found = |liquidity_revision, created_at| {
+            Ok(Some(InstanceInfo {
+                pow: Some(2),
+                liquidity_revision,
+                created_at,
+            }))
+        };
+        let after = |had: InstanceConfig, read| revision_after_read(&had, &read);
+        // Nothing read yet: whatever is found.
+        assert_eq!(
+            after(instance(None, None), found(Some(1), 100)),
+            (Some(1), Some(100))
+        );
+        // A newer event, or the same one again.
+        let tagged = || instance(Some(1), Some(100));
+        assert_eq!(after(tagged(), found(Some(2), 200)), (Some(2), Some(200)));
+        assert_eq!(after(tagged(), found(Some(1), 100)), (Some(1), Some(100)));
+        // The tag taken away in a newer event, then an older event with it, from a relay that
+        // missed the newer one.
+        assert_eq!(after(tagged(), found(None, 200)), (None, Some(200)));
+        assert_eq!(
+            after(instance(None, Some(200)), found(Some(1), 100)),
+            (None, Some(200))
+        );
+        // Another event made in the same second: only a lower revision replaces it.
+        assert_eq!(after(tagged(), found(None, 100)), (None, Some(100)));
+        assert_eq!(
+            after(instance(None, Some(100)), found(Some(1), 100)),
+            (None, Some(100))
+        );
+        assert_eq!(after(tagged(), found(Some(2), 100)), (Some(1), Some(100)));
+        // No event, or a failed read.
+        assert_eq!(after(tagged(), Ok(None)), (Some(1), Some(100)));
+        assert_eq!(after(instance(None, None), Ok(None)), (None, None));
+        let failed = Err("fetch: closed".to_string());
+        assert_eq!(after(tagged(), failed), (Some(1), Some(100)));
+    }
+
+    /// An instance is usable with a proof of work fixed in the configuration, or read from its
+    /// info event. Its liquidity revision is only ever read: without a readable info event it has
+    /// none, and no offer or take goes to it twice (#115).
+    #[test]
+    fn an_instance_is_settled_from_its_info_event_and_the_config() {
+        let key = Keys::generate().public_key();
+        let entry = |pow| InstanceEntry { pubkey: key, pow };
+        let event = |pow, liquidity_revision| {
+            Ok(Some(InstanceInfo {
+                pow,
+                liquidity_revision,
+                created_at: 100,
+            }))
+        };
+
+        let settled = instance_from_info(&entry(None), event(Some(4), Some(1))).expect("settled");
+        assert_eq!(
+            (settled.pow, settled.liquidity_revision, settled.info_at),
+            (4, Some(1), Some(100))
+        );
+        assert_eq!(settled.repeats(), crate::config::Repeats::Answered);
+
+        let fixed = instance_from_info(&entry(Some(0)), event(Some(4), Some(1))).expect("fixed");
+        assert_eq!((fixed.pow, fixed.liquidity_revision), (0, Some(1)));
+
+        // No info event, or relays that could not be asked: a fixed proof of work still serves,
+        // with no revision; one left to the instance does not.
+        for fetched in [Ok(None), Err("down".to_string())] {
+            let fixed = instance_from_info(&entry(Some(0)), fetched.clone()).expect("fixed");
+            assert_eq!(
+                (fixed.pow, fixed.liquidity_revision, fixed.info_at),
+                (0, None, None)
+            );
+            assert_eq!(fixed.repeats(), crate::config::Repeats::Once);
+            assert!(instance_from_info(&entry(None), fetched).is_err());
+        }
+        // An info event with no revision, and one that asks too much work.
+        let older = instance_from_info(&entry(None), event(Some(1), None)).expect("older");
+        assert_eq!(older.repeats(), crate::config::Repeats::Once);
+        assert!(instance_from_info(&entry(None), event(Some(MAX_POW_BITS + 1), Some(1))).is_err());
+        assert!(instance_from_info(&entry(None), event(None, Some(1))).is_err());
     }
 }

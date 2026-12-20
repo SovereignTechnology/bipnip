@@ -77,6 +77,7 @@ use uuid::Uuid;
 use super::store::StoreError;
 use super::watch::{ClosedBy, Ending, Watch};
 use super::{BuyerLease, LeaseStepError, SellerLease};
+use crate::config::Repeats;
 use crate::lease_wire::{self, Incoming, WireError};
 use crate::ring::bond::{self, BondClaim, BondPayment};
 
@@ -96,9 +97,13 @@ const SEND_AGAIN_FIRST_SECS: u64 = 600;
 /// The longest wait between repeats: a day, for a lease that stays active for weeks.
 const SEND_AGAIN_MAX_SECS: u64 = 86_400;
 
-/// How long past its expiry an unanswered offer still waits for the instance's answer before its
-/// run ends: an answer sent in time can reach us late, after a relay outage or failed fetches.
+/// How long past its expiry an offer still waits for the instance's answer, or for a take, before
+/// its run ends: either can be sent in time and reach us late, after a relay outage or failed
+/// fetches. Never less than the age past which a take is stale to us.
 pub const OFFER_ANSWER_GRACE_SECS: u64 = 3_600;
+// An open offer given up at the end of the grace loses no take: one sent before the expiry is
+// stale to us by then (#98).
+const _: () = assert!(OFFER_ANSWER_GRACE_SECS >= lease_wire::MAX_CONTRACT_AGE_SECS);
 
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
@@ -297,7 +302,8 @@ pub enum SellerState {
     /// ([`SellerRun::send_again_due`]). From an hour past the offer's expiry the run may end
     /// `Canceled`, on the first step whose relay fetch works ([`SellerRun::expire_unanswered`]).
     Offering,
-    /// The offer is open.
+    /// The offer is open: the instance listed it, and no buyer took it yet. From an hour past
+    /// the offer's expiry the run ends `Canceled`, as in `Offering` (#98).
     Open,
     /// A buyer took it and has our hold invoice.
     Invoiced,
@@ -741,11 +747,15 @@ impl SellerRun {
     /// The instance refuses a message it already acted on, and a refusal leaves these states as
     /// they are. The offer goes out again only while it can be taken: the instance answers a
     /// repeat with the order its first copy made, and refuses it once that order ended, which
-    /// rightly ends the run. Never while the buyer's bond is owed or claimed (a refusal drops an
-    /// unpaid claim), or once the instance canceled the lease.
-    pub fn send_again_due(&self, now: u64) -> bool {
+    /// rightly ends the run. The offer only to an instance that says it answers a repeat that
+    /// way (`repeats`, #115): to any other it goes once, since a second copy could make a second
+    /// order. That holds for a run that stopped while its offer was going out, too: it cannot
+    /// tell whether a relay took the offer, and a lost one only ends the run unanswered
+    /// ([`OFFER_ANSWER_GRACE_SECS`]). Never while the buyer's bond is owed or claimed (a refusal
+    /// drops an unpaid claim), or once the instance canceled the lease.
+    pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         let waits_on_instance = match self.state {
-            SellerState::Offering => now < self.offer.expires_at,
+            SellerState::Offering => repeats == Repeats::Answered && now < self.offer.expires_at,
             SellerState::Invoiced
             | SellerState::Opened
             | SellerState::Active
@@ -775,17 +785,22 @@ impl SellerRun {
         self.ended() && !self.outcome_owed()
     }
 
-    /// Ends the run when the instance never answered its offer and the offer expired at least
-    /// [`OFFER_ANSWER_GRACE_SECS`] ago (#83): an offer that reached a relay while the instance
-    /// was down is never read. Nothing is locked while offering, so nothing is lost. The caller
-    /// asks only in a round whose relay fetch succeeded, after that round's messages: an answer
-    /// the instance sent in time is applied first. True when it ended the run.
+    /// Ends the run when its offer expired at least [`OFFER_ANSWER_GRACE_SECS`] ago and the
+    /// instance never answered it (#83), or listed it and nobody took it (#98). An offer that
+    /// reached a relay while the instance was down is never read; one nobody took is marked
+    /// expired by the instance, which tells the seller nothing and takes no take after the
+    /// expiry. No invoice exists before a take, so nothing is locked and nothing is lost. The
+    /// caller asks only in a round whose relay fetch succeeded, after that round's messages: an
+    /// answer or a take sent in time is applied first, and a take is stale to us
+    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. True when it
+    /// ended the run.
     pub fn expire_unanswered(&mut self, now: u64) -> bool {
         let given_up_at = self
             .offer
             .expires_at
             .saturating_add(OFFER_ANSWER_GRACE_SECS);
-        if self.state != SellerState::Offering || now < given_up_at {
+        let untaken = matches!(self.state, SellerState::Offering | SellerState::Open);
+        if !untaken || now < given_up_at {
             return false;
         }
         self.state = SellerState::Canceled;
@@ -2240,6 +2255,10 @@ impl BuyerRun {
         let ran = self.watch.ran(terms.duration_blocks);
         if ran || self.watch.gone.is_some() {
             self.ended_at.get_or_insert(now);
+        } else {
+            // A reorganisation took the lease back below its length (#104): it has not ended,
+            // and its outcome is dated from when it ends again, not from before.
+            self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
             return self.pay_completion(kept, backend, now).await;
@@ -2277,7 +2296,27 @@ impl BuyerRun {
             .payment_lookup(&kept.payment_hash)
             .await
             .map_err(LeaseStepError::from)?;
+        let ran = self.watch.ran(self.lease.contract().terms.duration_blocks);
         let state = match known {
+            // A reorganisation that moved the funding tx took the lease back below its length
+            // after the bill was kept (#104): nothing is paid until it has run again. If the
+            // channel is gone as well, the share is not owed, and the lease ends closed, as one
+            // never billed does. A payment our node already knows of is still followed below.
+            Some(PaymentState::Failed { .. }) | None if !ran => {
+                if self.watch.gone.is_some() {
+                    self.completion = None;
+                    self.waiting_on = None;
+                    self.state = BuyerState::Closed;
+                } else {
+                    self.completion = Some(kept);
+                    self.waiting_on = Some(
+                        "the lease to run its length again (a reorganisation moved its funding \
+                         transaction)"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
             Some(PaymentState::Failed { .. }) | None if now >= kept.expires_at => {
                 kept.sent = false;
                 self.completion = Some(kept);
@@ -2300,6 +2339,9 @@ impl BuyerRun {
                 kept.sent = true;
                 self.state = BuyerState::Complete;
                 self.waiting_on = None;
+                // A payment made before a reorganisation took the lease back below its length
+                // can succeed while the end time is cleared: the lease ends now.
+                self.ended_at.get_or_insert(now);
             }
             PaymentState::InFlight => {
                 kept.sent = true;

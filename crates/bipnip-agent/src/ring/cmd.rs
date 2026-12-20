@@ -121,7 +121,7 @@ pub async fn create(
 ) -> Result<(RingRun, Link), String> {
     let (mut ring, first, link) = prepare_create(session, params).await?;
     let store = store(session.config)?;
-    let report = launch(&mut ring, &first, &link, &store)
+    let report = launch(&mut ring, &first, &link, &store, unix_now())
         .await
         .map_err(|e| e.to_string())?;
     note_unsent(&report, "the ring");
@@ -174,7 +174,7 @@ pub async fn prepare_create(
 pub async fn join(session: &Session<'_>, params: JoinParams) -> Result<(RingRun, Link), String> {
     let (mut ring, first, link) = prepare_join(session, params).await?;
     let store = store(session.config)?;
-    let report = launch(&mut ring, &first, &link, &store)
+    let report = launch(&mut ring, &first, &link, &store, unix_now())
         .await
         .map_err(|e| e.to_string())?;
     note_unsent(&report, "the take");
@@ -219,6 +219,7 @@ pub async fn prepare_join(
         seat: own_seat(session, params.node_address, now).await?,
         feerate_sat_vb: params.feerate_sat_vb,
         instance_node,
+        expires_at: order.expires_at,
     };
     let (ring, first) = RingRun::join(instance.pubkey, request);
     let link = link_for(
@@ -266,6 +267,7 @@ pub async fn run(
 ) -> Result<(), String> {
     let store = store(session.config)?;
     let mut last = String::new();
+    ring.set_poll_secs(poll.as_secs());
     loop {
         let report = step(ring, link, session.backend, &store, unix_now())
             .await
@@ -313,10 +315,11 @@ pub async fn resume(
     }
     let since = unix_now().saturating_sub(RESUME_LOOKBACK_SECS);
     let mut rings = Vec::new();
-    for ring in loaded.runs {
+    for mut ring in loaded.runs {
         if !ring.finished() && ring.instance() == instance.pubkey {
             let link = link_for(session, instance, ring.trade_index(), since).await?;
             say(describe(&ring));
+            ring.set_poll_secs(poll.as_secs());
             rings.push((ring, link));
         }
     }

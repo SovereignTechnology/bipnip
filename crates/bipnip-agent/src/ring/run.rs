@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
+use crate::config::Repeats;
 use crate::lease::store::StoreError;
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -69,8 +70,16 @@ fn send_again_wait(again: u32) -> u64 {
     (RING_SEND_AGAIN_FIRST_SECS << again.min(4)).min(RING_SEND_AGAIN_MAX_SECS)
 }
 
+/// How long past the ring's expiry an offer or a slot take still waits for the instance's
+/// answer before its run ends: an answer sent in time can reach us late, after a relay outage or
+/// failed fetches. One that reached a relay while the instance was down is never read, and is
+/// never answered (#108).
+pub const RING_ANSWER_GRACE_SECS: u64 = 3_600;
+
 /// The messages a member sends again while the instance has not acted on them.
-const REPEATED: [Action; 3] = [
+const REPEATED: [Action; 5] = [
+    Action::RingOffer,
+    Action::TakeRingSlot,
     Action::RingCommit,
     Action::RingEdgeOpened,
     Action::RingEdgeVerified,
@@ -183,10 +192,24 @@ pub struct JoinRequest {
     pub seat: RingSeat,
     /// Fee rate of our funding transaction, in sat/vB.
     pub feerate_sat_vb: u64,
+    /// When the ring expires (unix seconds), as the order showed it.
+    pub expires_at: u64,
 }
 
 /// What the edge check says of a channel that is confirmed but not active.
 const NOT_ACTIVE: &str = "it is not active yet";
+/// Why the second member of a ring of two has not opened yet (#116).
+const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
+/// How long the second member of a ring of two waits for the first member's channel before it
+/// opens its own all the same (#116), and never more than a tenth of the window: a member whose
+/// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
+/// bond, to keep its bond). It ends at the first look after that long, so a run that looks seldom
+/// waits until its next look. It never waits when its next look (one poll away, or as far as its
+/// last two looks were apart, if more) would come in the second half of the window, so a run that
+/// comes back late (the wait is not stored), or looks seldom, opens with at least half the window
+/// left for its channel to confirm and be verified, and a round slower than its estimate has that
+/// much slack before it costs anything.
+pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
 /// One member's part in one ring.
 #[derive(Debug)]
@@ -199,6 +222,9 @@ pub struct RingRun {
     slots: u8,
     /// Our own offer, when we created the ring.
     offer: Option<RingOffer>,
+    /// When the ring expires, as the order showed it, when we joined it (our own offer holds it
+    /// when we created the ring). None for a joiner stored before it was kept.
+    order_expires_at: Option<u64>,
     seat: RingSeat,
     order_id: Option<Uuid>,
     state: RingState,
@@ -236,6 +262,15 @@ pub struct RingRun {
     stall: Stall,
     /// When we last dialed the next member's node over our channel not active (#92). Not stored.
     dial: Dial,
+    /// When this run first looked at the ring open: the second member of a ring of two waits
+    /// from then (#116). Not stored: a restart waits again.
+    open_seen_at: Option<u64>,
+    /// How often this run is looked at, in seconds (the agent's poll). Not stored.
+    poll_secs: u64,
+    /// When this run was last looked at, and how far apart its last two looks were: the caller's
+    /// round can take longer than its poll. Not stored.
+    last_look: Option<u64>,
+    look_gap: u64,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -253,6 +288,9 @@ struct RingRecord {
     open_window_secs: u64,
     slots: u8,
     offer: Option<RingOffer>,
+    /// A joiner's: when the ring expires, as the order showed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order_expires_at: Option<u64>,
     seat: RingSeat,
     order_id: Option<String>,
     state: RingState,
@@ -328,6 +366,7 @@ impl RingRun {
             terms,
             slots,
             offer: None,
+            order_expires_at: None,
             seat,
             order_id: None,
             state: RingState::Offering,
@@ -352,6 +391,10 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
+            poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         }
     }
 
@@ -394,6 +437,7 @@ impl RingRun {
             request.seat,
         );
         run.order_id = Some(request.order_id);
+        run.order_expires_at = Some(request.expires_at);
         run.state = RingState::Joining;
         run.instance_node = request.instance_node;
         (run, message)
@@ -411,9 +455,9 @@ impl RingRun {
     }
 
     /// Records that `messages` reached a relay at `now` (unix seconds): `again` when they were
-    /// repeats ([`Self::repeats`]), otherwise new messages. The commit, the channel report and
-    /// the verification each keep their own time; nothing else is sent again, so nothing else is
-    /// kept. Stored with the run.
+    /// repeats ([`Self::repeats`]), otherwise new messages. The offer, the take, the commit, the
+    /// channel report and the verification each keep their own time; nothing else is sent
+    /// again, so nothing else is kept. Stored with the run.
     pub fn note_sent(&mut self, now: u64, messages: &[Message], again: bool) {
         for message in messages {
             let action = message.get_inner_message_kind().action.clone();
@@ -433,17 +477,41 @@ impl RingRun {
         }
     }
 
-    /// What the instance must still act on at `now` of what this member sent: its commit while
-    /// no bond invoice shows the instance holds every commit, its channel report until the next
-    /// member's verification comes back, and its own verification while the ring is open. Edge
-    /// reports only before the window ends: the instance refuses them after it.
-    fn owed_to_instance(&self, now: u64) -> Vec<Action> {
+    /// What the instance must still act on at `now` of what this member sent: its offer or its
+    /// take until the instance answers it and the roster is in, its commit while no bond invoice
+    /// shows the instance holds every commit, its channel report until the next member's
+    /// verification comes back, and its own verification while the ring is open. The offer and
+    /// the take only before the ring's expiry: the instance answers a repeat with what its first
+    /// copy made, and refuses one once the ring ended (#108). The offer and the take only to an
+    /// instance that says it answers a repeat that way (`repeats`, #115): to any other each goes
+    /// once, since a second copy could make a second ring or take a second seat. That holds for a
+    /// run that stopped while its first message was going out, too: it cannot tell whether a
+    /// relay took it, and a lost one only ends the run unanswered ([`RING_ANSWER_GRACE_SECS`]).
+    /// A joiner stored before the order's expiry was kept knows none, and does not send its take
+    /// again. Edge reports only before the window ends: the instance refuses them after it.
+    fn owed_to_instance(&self, now: u64, repeats: Repeats) -> Vec<Action> {
         let window_open = self
             .roster
             .as_ref()
             .and_then(|roster| Ring::parse(&roster.ring).ok())
             .is_some_and(|ring| now < ring.window_ends_at());
+        let expires_at = self
+            .offer
+            .as_ref()
+            .map(|offer| offer.expires_at)
+            .or(self.order_expires_at);
+        // While the ring can be taken, and only to an instance that answers a repeat with what
+        // its first copy made (#115).
+        let offer_again = repeats == Repeats::Answered && expires_at.is_some_and(|at| now < at);
         match self.state {
+            RingState::Offering if offer_again && self.offer.is_some() => vec![Action::RingOffer],
+            RingState::Joining if offer_again => vec![Action::TakeRingSlot],
+            // Seated, and the roster not in: the instance sends it from memory once, and again
+            // with its answer to a repeat (bipnipd #21). The creator's repeat is its offer.
+            RingState::Seated if offer_again && self.roster.is_none() => match self.offer {
+                Some(_) => vec![Action::RingOffer],
+                None => vec![Action::TakeRingSlot],
+            },
             RingState::Committed if self.bond.is_none() => vec![Action::RingCommit],
             RingState::Open if window_open => {
                 let mut owed = Vec::new();
@@ -472,45 +540,74 @@ impl RingRun {
 
     /// True when a message the instance must still act on should go out again at `now` (unix
     /// seconds), although a relay took it: one that reached a relay while the instance was down
-    /// is never read (#74). Each message's wait grows with its repeats
+    /// is never read (#74, #108). Each message's wait grows with its repeats
     /// ([`RING_SEND_AGAIN_FIRST_SECS`], doubling up to an hour), and one that no relay took is
-    /// due at each step until one does. The instance refuses a commit, a channel report or a
-    /// verification it already has, and a refusal leaves `Committed` and `Open` as they are.
-    /// Never while an older message is still owed.
-    pub fn send_again_due(&self, now: u64) -> bool {
+    /// due at each step until one does. The instance answers a repeated offer or take with what
+    /// its first copy made. It refuses a commit, a channel report or a verification it already
+    /// has, and a refusal leaves `Committed` and `Open` as they are. The offer and the take go
+    /// again only when `repeats` says the instance answers a repeat with what its first copy
+    /// made (#115). Never while an older message is still owed.
+    pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         self.unsent.is_empty()
             && self
-                .owed_to_instance(now)
+                .owed_to_instance(now, repeats)
                 .iter()
                 .any(|action| self.due(action, now))
     }
 
-    /// The messages due again at `now` (unix seconds), made again: the commit, signed with
-    /// `identity`; our channel report; our verification. No edge report once the window ended.
-    pub fn repeats(&self, identity: &Keys, now: u64) -> Result<Vec<Message>, RingRunError> {
+    /// The messages due again at `now` (unix seconds), made again: our offer or our take, as
+    /// it first went, under its request id; the commit, signed with `identity`; our channel
+    /// report; our verification. No edge report once the window ended, and no offer or take
+    /// unless `repeats` allows it.
+    pub fn repeats(
+        &self,
+        identity: &Keys,
+        now: u64,
+        repeats: Repeats,
+    ) -> Result<Vec<Message>, RingRunError> {
         let due: Vec<Action> = self
-            .owed_to_instance(now)
+            .owed_to_instance(now, repeats)
             .into_iter()
             .filter(|action| self.due(action, now))
             .collect();
-        if due.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (Some(order_id), Some(roster)) = (self.order_id, self.roster.as_ref()) else {
-            return Ok(Vec::new());
-        };
-        let ring = roster.validate()?;
         let mut out = Vec::new();
+        let mut ring = None;
         for action in due {
-            match (action, &self.out_outpoint, &self.in_outpoint) {
-                (Action::RingCommit, _, _) => {
-                    out.push(ring_wire::commit(order_id, &ring, identity));
+            match (action, self.order_id) {
+                (Action::RingOffer, _) => {
+                    if let Some(offer) = &self.offer {
+                        out.push(ring_wire::offer(self.request_id, offer.clone()));
+                    }
                 }
-                (Action::RingEdgeOpened, Some(outpoint), _) => {
-                    out.push(ring_wire::edge_opened(order_id, &ring, outpoint)?);
+                (Action::TakeRingSlot, Some(order_id)) => {
+                    out.push(ring_wire::take(
+                        order_id,
+                        self.request_id,
+                        self.seat.clone(),
+                    ));
                 }
-                (Action::RingEdgeVerified, _, Some(outpoint)) => {
-                    out.push(ring_wire::edge_verified(order_id, &ring, outpoint)?);
+                (action, Some(order_id)) => {
+                    let Some(roster) = self.roster.as_ref() else {
+                        continue;
+                    };
+                    if ring.is_none() {
+                        ring = Some(roster.validate()?);
+                    }
+                    let Some(ring) = ring.as_ref() else {
+                        continue;
+                    };
+                    match (action, &self.out_outpoint, &self.in_outpoint) {
+                        (Action::RingCommit, _, _) => {
+                            out.push(ring_wire::commit(order_id, ring, identity));
+                        }
+                        (Action::RingEdgeOpened, Some(outpoint), _) => {
+                            out.push(ring_wire::edge_opened(order_id, ring, outpoint)?);
+                        }
+                        (Action::RingEdgeVerified, _, Some(outpoint)) => {
+                            out.push(ring_wire::edge_verified(order_id, ring, outpoint)?);
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -537,6 +634,32 @@ impl RingRun {
     /// us is not finished until our claim is paid, or the time to claim has passed.
     pub fn finished(&self) -> bool {
         self.ended() && !self.outcome_owed()
+    }
+
+    /// Ends the run when the instance never answered our offer or our slot take, an hour past
+    /// the ring's expiry ([`RING_ANSWER_GRACE_SECS`]). One that reached a relay while the
+    /// instance was down is never read, and nothing else ends `Offering` or `Joining` (#108).
+    /// Nothing is paid or locked before the roster is fixed, so nothing is lost, and by then the
+    /// instance takes neither the offer nor a take for that ring. What is still owed of the
+    /// offer or the take is dropped with it. The caller asks only in a round whose relay fetch
+    /// worked, after that round's messages: an answer sent in time is applied first. A joiner
+    /// stored before the order's expiry was kept has none, and waits for the instance as before.
+    /// True when it ended the run.
+    pub fn expire_unanswered(&mut self, now: u64) -> bool {
+        let expires_at = self
+            .offer
+            .as_ref()
+            .map(|offer| offer.expires_at)
+            .or(self.order_expires_at);
+        let unanswered = matches!(self.state, RingState::Offering | RingState::Joining);
+        match expires_at {
+            Some(at) if unanswered && now >= at.saturating_add(RING_ANSWER_GRACE_SECS) => {
+                self.state = RingState::Canceled;
+                self.unsent.clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// True once the ring is over for us (and any bond we are owed is paid), whether or not the
@@ -688,6 +811,12 @@ impl RingRun {
         self.waiting_on.as_deref()
     }
 
+    /// How often the caller looks at this run, in seconds: the second member of a ring of two
+    /// never waits past a look that would come too late (#116).
+    pub fn set_poll_secs(&mut self, secs: u64) {
+        self.poll_secs = secs;
+    }
+
     /// A stable name for this run's stored state: the instance, the request id and our node.
     pub fn store_key(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -716,6 +845,7 @@ impl RingRun {
             open_window_secs: self.terms.open_window_secs,
             slots: self.slots,
             offer: self.offer.clone(),
+            order_expires_at: self.order_expires_at,
             seat: self.seat.clone(),
             order_id: self.order_id.map(|id| id.to_string()),
             state: self.state,
@@ -797,6 +927,7 @@ impl RingRun {
             terms,
             slots: record.slots,
             offer: record.offer,
+            order_expires_at: record.order_expires_at,
             seat: record.seat,
             order_id,
             state,
@@ -827,6 +958,10 @@ impl RingRun {
             waiting_on: None,
             stall: Stall::default(),
             dial: Dial::default(),
+            open_seen_at: None,
+            poll_secs: 0,
+            last_look: None,
+            look_gap: 0,
         })
     }
 
@@ -862,6 +997,11 @@ impl RingRun {
                     return Err(RingRunError::OtherOrder);
                 }
                 if self.state != RingState::Offering {
+                    // The answer to a repeat of our offer, after the first one seated us: the
+                    // same answer, already applied (#108).
+                    if self.order_id == Some(*order_id) {
+                        return Ok(Vec::new());
+                    }
                     return Err(RingRunError::OutOfOrder("the offer was already answered"));
                 }
                 self.order_id = Some(*order_id);
@@ -915,6 +1055,14 @@ impl RingRun {
                     ));
                 }
                 self.state = RingState::Seated;
+                Ok(Vec::new())
+            }
+            // The answer to a repeat of our take, after the first one seated us: the same
+            // answer, already applied (#108).
+            (RingIncoming::SeatTaken { seat, .. }, _) if seat == self.seat => Ok(Vec::new()),
+            // The roster again, sent with the answer to a repeat; the first may have crossed the
+            // repeat. Already applied (#108).
+            (RingIncoming::Roster { roster, .. }, _) if self.roster.as_ref() == Some(&roster) => {
                 Ok(Vec::new())
             }
             (RingIncoming::Roster { roster, .. }, RingState::Seated) => {
@@ -1168,6 +1316,9 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        if let Some(last) = self.last_look.replace(now) {
+            self.look_gap = now.saturating_sub(last);
+        }
         match self.state {
             RingState::Committed => {
                 self.pay_bond(backend).await?;
@@ -1189,37 +1340,76 @@ impl RingRun {
 
         if self.out_outpoint.is_none() && now < ring.window_ends_at() {
             let capacity = ring.terms.capacity_sat;
+            // The wait (below) counts from the first look, even one whose node did not answer.
+            let seen_open = *self.open_seen_at.get_or_insert(now);
+            let channels = backend.channels_with(&next.to_string()).await?;
             // A run that stopped after opening and before it was saved finds its channel here.
-            let already = backend
-                .channels_with(&next.to_string())
-                .await?
-                .into_iter()
+            let already = channels
+                .iter()
                 .find(|channel| {
                     channel.local_initiator
                         && channel.capacity_sat == capacity
                         && !self.out_before.contains(&channel.funding_outpoint)
                 })
-                .map(|channel| channel.funding_outpoint);
+                .map(|channel| channel.funding_outpoint.clone());
+            // In a ring of two, the next member is also the previous one, and both opening at once
+            // can cross: Core Lightning refuses the other's open, drops the connection, and with it
+            // its own open that the other node had already signed and keeps pending (#116). The
+            // member whose node key sorts first opens at once; the other waits until its node
+            // shows that channel (pending counts), or for a short while at most.
+            // It waits only while its next look still comes in the first half of the window: one
+            // poll away, or as far as its last two looks were apart, if more.
+            let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
+            let cutoff = ring
+                .created_at
+                .saturating_add(ring.terms.open_window_secs / 2);
+            let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
+            let waits = next == previous
+                && own.serialize() > next.serialize()
+                && now < seen_open.saturating_add(wait)
+                && next_look < cutoff;
+            let first_shown = channels.iter().any(|channel| {
+                !channel.local_initiator
+                    && channel.capacity_sat == capacity
+                    && !self.in_before.contains(&channel.funding_outpoint)
+            });
+            let holds = already.is_none() && waits && !first_shown;
+            // Kept through a look that fails; once a look shows the wait is over, anything after
+            // it may say what else holds us.
+            if !holds && self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+                self.waiting_on = None;
+            }
             let outpoint = match already {
-                Some(outpoint) => outpoint,
+                Some(outpoint) => Some(outpoint),
+                None if holds => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
-                    backend
-                        .open_channel(&OpenRequest {
-                            remote_pubkey: next.to_string(),
-                            remote_addr: address,
-                            capacity_sat: capacity,
-                            announce: ring.terms.announce,
-                            feerate_sat_vb: self.feerate_sat_vb,
-                        })
-                        .await?
+                    Some(
+                        backend
+                            .open_channel(&OpenRequest {
+                                remote_pubkey: next.to_string(),
+                                remote_addr: address,
+                                capacity_sat: capacity,
+                                announce: ring.terms.announce,
+                                feerate_sat_vb: self.feerate_sat_vb,
+                            })
+                            .await?,
+                    )
                 }
             };
-            self.out_outpoint = Some(outpoint.clone());
-            out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+            match outpoint {
+                Some(outpoint) => {
+                    self.out_outpoint = Some(outpoint.clone());
+                    out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
+                }
+                None => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
+            }
+        } else if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
+            // The window is over, or the channel opened: the wait holds nothing any more.
+            self.waiting_on = None;
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the
@@ -1259,22 +1449,30 @@ impl RingRun {
                 None => {
                     self.stall.clear();
                     self.in_confirmed = true;
-                    self.waiting_on = None;
+                    self.hold(None);
                     out.push(ring_wire::edge_verified(order_id, &ring, &outpoint)?);
                 }
                 // Everything else holds: our node may need a new connection to the previous
                 // member's to set the channel up (#92).
                 Some(NOT_ACTIVE) => {
                     let why = self.stall.nudge(backend, &previous.to_string(), now).await;
-                    self.waiting_on = Some(why);
+                    self.hold(Some(why));
                 }
                 Some(why) => {
                     self.stall.clear();
-                    self.waiting_on = Some(why.to_string());
+                    self.hold(Some(why.to_string()));
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Says what holds the edge reported to us, unless we still wait to open our own channel:
+    /// that holds the ring first, and the edge is checked again at the next look (#116).
+    fn hold(&mut self, why: Option<String>) {
+        if self.waiting_on.as_deref() != Some(OTHER_OPENS_FIRST) {
+            self.waiting_on = why;
+        }
     }
 
     /// While the ring is still filling: withdraws it if we created it, or gives our slot back.
