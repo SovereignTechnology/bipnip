@@ -19,6 +19,7 @@ use nostr_sdk::prelude::{FinalizeEvent, Keys};
 use uuid::Uuid;
 
 use crate::config::Repeats;
+use crate::held::HeldChannels;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
@@ -3246,4 +3247,49 @@ async fn a_step_sends_an_offer_once_to_an_instance_that_does_not_answer_repeats(
         .expect("step");
     assert_eq!(report.sent, 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_member_never_takes_a_channel_another_run_holds_for_its_own() {
+    // #124: a channel from our node to the next member, opened after the ring began and of the
+    // ring's capacity, that another run of ours holds. The member opens its own.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let theirs = table.channel(1, 2, CAPACITY).await;
+    held.hold_opened(&theirs);
+    let out = runs[1]
+        .tick(&table.members[1].node, NOW + 10)
+        .await
+        .expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+    let ours = runs[1].opened_outpoint().expect("opened");
+    assert_ne!(ours, theirs);
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_channel_reported_to_it_that_another_run_holds() {
+    // #124: the previous member reports a channel to us that another run of ours holds.
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let theirs = table.channel(0, 1, CAPACITY).await;
+    held.hold_taken(&theirs);
+    let result = table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &theirs))
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(runs[1].taken_outpoint(), None);
+
+    // The channel of its own is taken, and a report of it again changes nothing.
+    let own = table.channel(0, 1, CAPACITY).await;
+    for _ in 0..2 {
+        table
+            .deliver(&mut runs[1], 1, table.edge_report(&ring, &own))
+            .await
+            .expect("report");
+    }
+    assert_eq!(runs[1].taken_outpoint(), Some(own.as_str()));
 }

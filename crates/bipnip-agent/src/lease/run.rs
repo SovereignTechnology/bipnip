@@ -78,6 +78,7 @@ use super::store::StoreError;
 use super::watch::{ClosedBy, Ending, Watch};
 use super::{BuyerLease, LeaseStepError, SellerLease};
 use crate::config::Repeats;
+use crate::held::HeldChannels;
 use crate::lease_wire::{self, Incoming, WireError};
 use crate::ring::bond::{self, BondClaim, BondPayment};
 
@@ -384,6 +385,9 @@ pub struct SellerRun {
     /// After a refused open: when to try again, unix seconds, and how many were refused. Not
     /// stored: a run taken up again tries at once.
     open_wait: Option<(u64, u32)>,
+    /// The channels the runs stepped beside this one hold (#124). Not stored: the store fills
+    /// it as it loads its runs.
+    held: HeldChannels,
 }
 
 /// A seller's run as stored. Nothing in it is secret.
@@ -487,6 +491,7 @@ impl SellerRun {
             unsent: false,
             sent_at: None,
             open_wait: None,
+            held: HeldChannels::default(),
         };
         (run, Outgoing::ToInstance(message))
     }
@@ -618,6 +623,7 @@ impl SellerRun {
             unsent: record.unsent,
             sent_at: record.sent_at,
             open_wait: None,
+            held: HeldChannels::default(),
         })
     }
 
@@ -696,6 +702,11 @@ impl SellerRun {
     /// The funding outpoint, once the channel is opening.
     pub fn funding_outpoint(&self) -> Option<&str> {
         self.outpoint.as_deref()
+    }
+
+    /// Shares what the runs stepped beside this one hold (#124).
+    pub fn set_held(&mut self, held: HeldChannels) {
+        self.held = held;
     }
 
     /// True when the instance said `canceled` after the channel was opened. The run keeps
@@ -1546,6 +1557,9 @@ pub struct BuyerRun {
     outcome_sent: bool,
     /// True when the answer the current state implies has not reached a relay.
     unsent: bool,
+    /// The channels the runs stepped beside this one hold (#124). Not stored: the store fills
+    /// it as it loads its runs.
+    held: HeldChannels,
 }
 
 /// A buyer's run as stored. The preimage is not in it: that lives in the lease's own file.
@@ -1673,6 +1687,7 @@ impl BuyerRun {
             completion: record.completion,
             outcome_sent: record.outcome_sent,
             unsent: record.unsent,
+            held: HeldChannels::default(),
         })
     }
 
@@ -1730,8 +1745,19 @@ impl BuyerRun {
             completion: None,
             outcome_sent: false,
             unsent: false,
+            held: HeldChannels::default(),
         };
         Ok((run, Outgoing::ToInstance(message)))
+    }
+
+    /// The channel the seller reported, once it did.
+    pub fn funding_outpoint(&self) -> Option<&str> {
+        self.outpoint.as_deref()
+    }
+
+    /// Shares what the runs stepped beside this one hold (#124).
+    pub fn set_held(&mut self, held: HeldChannels) {
+        self.held = held;
     }
 
     /// Where the run stands.

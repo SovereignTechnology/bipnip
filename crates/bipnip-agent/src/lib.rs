@@ -5,6 +5,7 @@ pub mod binding;
 pub mod book;
 pub mod config;
 pub mod daemon;
+pub mod held;
 pub mod keys;
 pub mod lease;
 pub mod lease_wire;

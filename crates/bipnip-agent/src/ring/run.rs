@@ -48,6 +48,7 @@ use uuid::Uuid;
 pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
 use crate::config::Repeats;
+use crate::held::HeldChannels;
 use crate::lease::store::StoreError;
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -271,6 +272,9 @@ pub struct RingRun {
     /// round can take longer than its poll. Not stored.
     last_look: Option<u64>,
     look_gap: u64,
+    /// The channels the runs stepped beside this one hold (#124). Not stored: the store fills
+    /// it as it loads its runs.
+    held: HeldChannels,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -395,6 +399,7 @@ impl RingRun {
             poll_secs: 0,
             last_look: None,
             look_gap: 0,
+            held: HeldChannels::default(),
         }
     }
 
@@ -791,6 +796,16 @@ impl RingRun {
         self.out_outpoint.as_deref()
     }
 
+    /// The channel the previous member reported opening to us, once it did.
+    pub fn taken_outpoint(&self) -> Option<&str> {
+        self.in_outpoint.as_deref()
+    }
+
+    /// Shares what the runs stepped beside this one hold (#124).
+    pub fn set_held(&mut self, held: HeldChannels) {
+        self.held = held;
+    }
+
     /// True once the next member confirmed the channel we opened.
     pub fn our_channel_confirmed(&self) -> bool {
         self.out_confirmed
@@ -962,6 +977,7 @@ impl RingRun {
             poll_secs: 0,
             last_look: None,
             look_gap: 0,
+            held: HeldChannels::default(),
         })
     }
 
