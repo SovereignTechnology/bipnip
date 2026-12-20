@@ -15,7 +15,7 @@ use mostro_core::node_binding::{
 use mostro_core::prelude::NOSTR_INFO_EVENT_KIND;
 use mostro_core::ring_order::RingOrder;
 use nostr_sdk::prelude::{
-    Client, Event, Filter, Kind, MachineReadablePrefix, PublicKey, Relay, RelayMessage,
+    Client, Event, EventId, Filter, Kind, MachineReadablePrefix, PublicKey, Relay, RelayMessage,
     RelayNotification, RelayStatus, ReqExitPolicy, StreamExt, SubscribeAutoCloseOptions,
     SubscriptionId, Timestamp,
 };
@@ -72,13 +72,44 @@ struct Page {
     end: PageEnd,
 }
 
+/// One page's events as they arrive: each kept once, and no more than the page asked for.
+struct PageBuf {
+    events: Vec<Event>,
+    ids: HashSet<EventId>,
+    max: usize,
+}
+
+impl PageBuf {
+    fn new(max: usize) -> Self {
+        Self {
+            events: Vec::new(),
+            ids: HashSet::new(),
+            max,
+        }
+    }
+
+    /// Keeps `event` unless it is a repeat. A relay that sends more distinct events than the
+    /// page asked for ends the page as cut: what was kept stays, bounded, but proves nothing.
+    fn add(&mut self, event: Event) -> Option<PageEnd> {
+        if self.ids.contains(&event.id) {
+            return None;
+        }
+        if self.events.len() >= self.max {
+            return Some(PageEnd::Cut("more events than the page asked for".into()));
+        }
+        self.ids.insert(event.id);
+        self.events.push(event);
+        None
+    }
+}
+
 /// Takes one relay notification for subscription `id`: keeps its event, or says how the
 /// request ended. The SDK's own `fetch_events` ends the same way on EOSE as on a disconnect
 /// or a timeout, so it cannot tell a finished read from a cut one: this reads the relay's
 /// messages itself. A CLOSED asking for authentication is waited past, as the SDK sends the
 /// request again once it has authenticated.
 fn page_step(
-    events: &mut Vec<Event>,
+    page: &mut PageBuf,
     id: &SubscriptionId,
     notification: RelayNotification,
 ) -> Option<PageEnd> {
@@ -87,10 +118,7 @@ fn page_step(
             RelayMessage::Event {
                 subscription_id,
                 event,
-            } if subscription_id.as_ref() == id => {
-                events.push(event.into_owned());
-                None
-            }
+            } if subscription_id.as_ref() == id => page.add(event.into_owned()),
             RelayMessage::EndOfStoredEvents(subscription_id) if subscription_id.as_ref() == id => {
                 Some(PageEnd::Stored)
             }
@@ -124,14 +152,19 @@ fn page_step(
 
 /// Collects the events of subscription `id` from `notifications` (see [`page_step`]) until
 /// the request ends, the stream ends, or `limit` passes.
-async fn collect_page<S>(mut notifications: S, id: &SubscriptionId, limit: Duration) -> Page
+async fn collect_page<S>(
+    mut notifications: S,
+    id: &SubscriptionId,
+    max_events: usize,
+    limit: Duration,
+) -> Page
 where
     S: StreamExt<Item = RelayNotification> + Unpin,
 {
-    let mut events = Vec::new();
+    let mut page = PageBuf::new(max_events);
     let collect = async {
         while let Some(notification) = notifications.next().await {
-            if let Some(end) = page_step(&mut events, id, notification) {
+            if let Some(end) = page_step(&mut page, id, notification) {
                 return end;
             }
         }
@@ -140,11 +173,14 @@ where
     let end = tokio::time::timeout(limit, collect)
         .await
         .unwrap_or_else(|_| PageEnd::Cut("timed out".into()));
-    Page { events, end }
+    Page {
+        events: page.events,
+        end,
+    }
 }
 
 /// Sends one request to `relay` and reads it to its end (see [`collect_page`]).
-async fn read_page(relay: &Relay, filter: Filter, limit: Duration) -> Page {
+async fn read_page(relay: &Relay, filter: Filter, max_events: usize, limit: Duration) -> Page {
     let id = SubscriptionId::generate();
     // Listening starts before the request goes out, so nothing it brings is missed.
     let notifications = relay.notifications();
@@ -168,7 +204,13 @@ async fn read_page(relay: &Relay, filter: Filter, limit: Duration) -> Page {
             };
         }
     }
-    collect_page(notifications, &id, limit.saturating_sub(started.elapsed())).await
+    collect_page(
+        notifications,
+        &id,
+        max_events,
+        limit.saturating_sub(started.elapsed()),
+    )
+    .await
 }
 
 /// What one relay gave in one paged read.
@@ -276,7 +318,7 @@ pub async fn fetch_paged(
         let filter = filter.clone();
         reads.spawn(async move {
             let read = read_relay(&filter, page, max_pages, |one| {
-                read_page(&relay, one, RELAY_TIMEOUT)
+                read_page(&relay, one, page, RELAY_TIMEOUT)
             })
             .await;
             (index, url, read)
@@ -856,15 +898,15 @@ mod tests {
         let keys = Keys::generate();
         let id = SubscriptionId::new("ours");
         let other = SubscriptionId::new("theirs");
-        let mut events = Vec::new();
-        let mut step = |n| page_step(&mut events, &id, n);
+        let mut page = PageBuf::new(10);
+        let mut step = |n| page_step(&mut page, &id, n);
+        let first = note_at(&keys, 1, 0);
         assert_eq!(
-            step(message(RelayMessage::event(
-                id.clone(),
-                note_at(&keys, 1, 0)
-            ))),
+            step(message(RelayMessage::event(id.clone(), first.clone()))),
             None
         );
+        // A repeat is not kept twice.
+        assert_eq!(step(message(RelayMessage::event(id.clone(), first))), None);
         // Another subscription's event and EOSE are not ours.
         assert_eq!(
             step(message(RelayMessage::event(
@@ -886,13 +928,30 @@ mod tests {
             step(message(RelayMessage::eose(id.clone()))),
             Some(PageEnd::Stored)
         );
-        assert_eq!(events.len(), 1);
+        assert_eq!(page.events.len(), 1);
+    }
+
+    #[test]
+    fn a_page_keeps_no_more_than_it_asked_for() {
+        let keys = Keys::generate();
+        let id = SubscriptionId::new("ours");
+        let mut page = PageBuf::new(3);
+        for n in 0..3 {
+            let event = message(RelayMessage::event(id.clone(), note_at(&keys, 1, n)));
+            assert_eq!(page_step(&mut page, &id, event), None);
+        }
+        let fourth = message(RelayMessage::event(id.clone(), note_at(&keys, 1, 3)));
+        assert!(matches!(
+            page_step(&mut page, &id, fourth),
+            Some(PageEnd::Cut(_))
+        ));
+        assert_eq!(page.events.len(), 3);
     }
 
     #[test]
     fn a_page_cut_short_is_not_taken_for_its_end() {
         let id = SubscriptionId::new("ours");
-        let mut events = Vec::new();
+        let mut events = PageBuf::new(10);
         let disconnected = RelayNotification::RelayStatus {
             status: RelayStatus::Disconnected,
         };
