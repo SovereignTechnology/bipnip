@@ -507,7 +507,8 @@ macaroon = "/tmp/a.macaroon"
 
     #[test]
     fn parses_the_instance() {
-        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        // The x of secp256k1's generator point: public, not a secret.
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"; // gitleaks:allow
         let text = format!("{GOOD}\n[instance]\npubkey = \"{key}\"\npow = 12\n");
         let c = Config::parse(&text).expect("parses");
         let [instance] = c.instances.as_slice() else {
