@@ -358,8 +358,8 @@ pub struct SellerRun {
     bond_owed: bool,
     /// Our invoice for that bond.
     bond_claim: Option<BondClaim>,
-    /// Earlier claims set aside on a refusal, still payable until they expire: a refusal does not
-    /// say which message it answers, so the instance may have taken and paid one of them (#75).
+    /// Earlier claims set aside on a refusal, still payable until they expire: the instance may
+    /// refuse a claim and pay it all the same, or a refusal may cross the payment (#75).
     set_aside_claims: Vec<BondClaim>,
     /// Looks at the node still to wait before claiming again.
     claim_wait_ticks: u32,
@@ -957,10 +957,16 @@ impl SellerRun {
                     self.state = SellerState::Canceled;
                 }
                 // A bond claim the instance refused (it may not have settled the bond yet) is set
-                // aside, and a new one goes out after a while. The refusal may answer another
-                // message, a step sent again say, and the instance may still pay this claim: its
-                // invoice stays watched until it is paid or expires (#75).
-                if let Some(claim) = self.bond_claim.take_if(|claim| !claim.paid) {
+                // aside, and a new one goes out after a while. Only a refusal that names the
+                // claim's request id: a refusal of anything else (a step sent again, or one read
+                // again once its event left the done set) leaves the claim alone. A claim stored
+                // before claims had a request id is set aside on any refusal, as before. A claim
+                // set aside may still be paid: its invoice stays watched until it is paid or
+                // expires (#75).
+                let refused = |claim: &BondClaim| {
+                    !claim.paid && (claim.request_id.is_none() || claim.request_id == *request_id)
+                };
+                if let Some(claim) = self.bond_claim.take_if(|claim| refused(claim)) {
                     self.set_aside_claims.push(claim);
                     self.claim_wait_ticks = CLAIM_RETRY_TICKS;
                 }
@@ -1278,17 +1284,21 @@ impl SellerRun {
             .await
             .map_err(LeaseStepError::from)?;
         let payment_hash = bond::payment_hash_of(&bolt11).map_err(bond_error)?;
+        // The claim goes under a request id of its own, which the instance names when it
+        // refuses it: a refusal of anything else leaves the claim alone.
+        let request_id = u64::from_str_radix(&payment_hash[..13], 16).ok();
         self.bond_claim = Some(BondClaim {
             invoice: bolt11.clone(),
             payment_hash,
             expires_at: 0,
             paid: false,
-            request_id: None,
+            request_id,
         });
         Ok(vec![Outgoing::ToInstance(lease_wire::bond_claim(
             order_id,
             lease.contract(),
             bolt11,
+            request_id,
         ))])
     }
 
