@@ -18,6 +18,7 @@ use mostro_core::ring_message::{
 use nostr_sdk::prelude::{FinalizeEvent, Keys};
 use uuid::Uuid;
 
+use crate::config::Repeats;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
@@ -1910,7 +1911,8 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         member.trade.clone(),
         instance,
         0,
-    );
+    )
+    .with_repeats(Repeats::Answered);
     let report = launch(&mut run, &first, &dead, &store, NOW)
         .await
         .expect("launch");
@@ -1937,7 +1939,8 @@ async fn a_message_no_relay_took_is_kept_and_sent_by_a_later_step() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
     let report = step(&mut run, &mut live, &member.node, &store, NOW)
         .await
         .expect("step");
@@ -1991,12 +1994,16 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let identity = &table.members[0].identity;
     let mut run = runs.remove(0);
     // A run stored before repeats has no record: once, at once.
-    assert!(run.send_again_due(NOW));
-    let first = run.repeats(identity, NOW).expect("repeats");
+    assert!(run.send_again_due(NOW, Repeats::Answered));
+    let first = run
+        .repeats(identity, NOW, Repeats::Answered)
+        .expect("repeats");
     run.note_sent(NOW, &first, false);
-    assert!(!run.send_again_due(NOW + FIRST - 1));
-    assert!(run.send_again_due(NOW + FIRST));
-    let again = run.repeats(identity, NOW + FIRST).expect("repeats");
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
     let [commit] = again.as_slice() else {
         panic!("expected the commit, got {again:?}");
     };
@@ -2010,25 +2017,29 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let run = restarted(run);
-    assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
-    assert!(run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
 
     // In a bonded ring, a bond invoice shows the instance holds every commit.
     let table = Table::bonded(3);
     let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
     let mut run = runs.remove(0);
     let identity = &table.members[0].identity;
-    let first = run.repeats(identity, NOW).expect("repeats");
+    let first = run
+        .repeats(identity, NOW, Repeats::Answered)
+        .expect("repeats");
     run.note_sent(NOW, &first, false);
     assert_eq!(
-        run.repeats(identity, NOW + FIRST).expect("repeats").len(),
+        run.repeats(identity, NOW + FIRST, Repeats::Answered)
+            .expect("repeats")
+            .len(),
         1
     );
     let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
     table.deliver(&mut run, 0, invoice).await.expect("invoice");
-    assert!(!run.send_again_due(NOW + FIRST));
+    assert!(!run.send_again_due(NOW + FIRST, Repeats::Answered));
     assert!(
-        run.repeats(identity, NOW + FIRST)
+        run.repeats(identity, NOW + FIRST, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2045,7 +2056,7 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     let (mut runs, ring) = table.opened(&order).await;
     let identity = &table.members[0].identity;
     // Nothing to send again before our channel is opened.
-    assert!(!runs[0].send_again_due(NOW + FIRST));
+    assert!(!runs[0].send_again_due(NOW + FIRST, Repeats::Answered));
 
     let mut reports = Vec::new();
     for (i, run) in runs.iter_mut().enumerate() {
@@ -2058,10 +2069,13 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     }
     let mut run = runs.remove(0);
     run.note_sent(NOW + 10, &reports[..1], false);
-    assert!(!run.send_again_due(NOW + 10 + FIRST - 1));
-    assert!(run.send_again_due(NOW + 10 + FIRST));
+    assert!(!run.send_again_due(NOW + 10 + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 10 + FIRST, Repeats::Answered));
     assert_eq!(
-        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, NOW + 10 + FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
 
@@ -2083,12 +2097,17 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     // the report, which the instance may still not have (CodeRabbit on #89).
     run.note_sent(NOW + 40, std::slice::from_ref(verification), false);
     assert_eq!(
-        as_json(&run.repeats(identity, NOW + 10 + FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, NOW + 10 + FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
     let at = NOW + 40 + FIRST;
-    assert!(run.send_again_due(at));
-    let both = run.repeats(identity, at).expect("repeats");
+    assert!(run.send_again_due(at, Repeats::Answered));
+    let both = run
+        .repeats(identity, at, Repeats::Answered)
+        .expect("repeats");
     assert_eq!(
         as_json(&both),
         as_json(&[reports[0].clone(), verification.clone()])
@@ -2100,25 +2119,37 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
     let mut run = restarted(run);
     for now in [at + 1, at + 2] {
         assert_eq!(
-            as_json(&run.repeats(identity, now).expect("repeats")),
+            as_json(
+                &run.repeats(identity, now, Repeats::Answered)
+                    .expect("repeats")
+            ),
             as_json(std::slice::from_ref(verification))
         );
     }
     assert_eq!(
-        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, at + 2 * FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&both),
         "the report again at its own time"
     );
     // The verification went at the third step: each waits its own time from then on.
     run.note_sent(at + 3, &both[1..], true);
-    assert!(!run.send_again_due(at + 4));
+    assert!(!run.send_again_due(at + 4, Repeats::Answered));
     assert_eq!(
-        as_json(&run.repeats(identity, at + 2 * FIRST).expect("repeats")),
+        as_json(
+            &run.repeats(identity, at + 2 * FIRST, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&reports[..1])
     );
     let later = at + 3 + 2 * FIRST;
     assert_eq!(
-        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(
+            &run.repeats(identity, later, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(&both)
     );
     let mut run = restarted(run);
@@ -2136,14 +2167,17 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         .await
         .expect("verified");
     assert_eq!(
-        as_json(&run.repeats(identity, later).expect("repeats")),
+        as_json(
+            &run.repeats(identity, later, Repeats::Answered)
+                .expect("repeats")
+        ),
         as_json(std::slice::from_ref(verification))
     );
     // Past the window the instance refuses edge reports: none goes out again, and a step has
     // nothing to do for them.
-    assert!(!run.send_again_due(ring.window_ends_at()));
+    assert!(!run.send_again_due(ring.window_ends_at(), Repeats::Answered));
     assert!(
-        run.repeats(identity, ring.window_ends_at())
+        run.repeats(identity, ring.window_ends_at(), Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2158,8 +2192,12 @@ async fn edge_reports_are_sent_again_until_answered_and_never_past_the_window() 
         },
     };
     table.deliver(&mut run, 0, closed).await.expect("closed");
-    assert!(!run.send_again_due(at + 10 * FIRST));
-    assert!(run.repeats(identity, at).expect("repeats").is_empty());
+    assert!(!run.send_again_due(at + 10 * FIRST, Repeats::Answered));
+    assert!(
+        run.repeats(identity, at, Repeats::Answered)
+            .expect("repeats")
+            .is_empty()
+    );
 }
 
 /// A step sends the state's message again after the wait although a relay took it the first
@@ -2197,7 +2235,8 @@ async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
 
     let mut sent = Vec::new();
     for now in [
@@ -2215,7 +2254,8 @@ async fn a_step_sends_a_commit_again_that_a_relay_took_after_the_wait() {
     // A run stored before repeats has no record: once at once, then after the wait.
     assert_eq!(sent, vec![1, 0, 1, 0]);
     assert!(
-        store.load().expect("load").runs[0].send_again_due(NOW + 3 * RING_SEND_AGAIN_FIRST_SECS)
+        store.load().expect("load").runs[0]
+            .send_again_due(NOW + 3 * RING_SEND_AGAIN_FIRST_SECS, Repeats::Answered)
     );
 
     let client = connected(&relays).await.expect("connect");
@@ -2322,7 +2362,8 @@ async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
     let at = NOW + 40 + FIRST;
     let mut steps = Vec::new();
     for now in [at, at + 1, at + 2, at + 3] {
@@ -2334,8 +2375,8 @@ async fn a_step_sends_again_only_what_a_relay_refused_of_a_repeat() {
     // The report went and the verification was refused; then the verification alone.
     assert_eq!(steps, vec![(1, 1), (1, 0), (0, 0), (0, 0)]);
     let stored = &store.load().expect("load").runs[0];
-    assert!(!stored.send_again_due(at + 2 * FIRST - 1));
-    assert!(stored.send_again_due(at + 2 * FIRST));
+    assert!(!stored.send_again_due(at + 2 * FIRST - 1, Repeats::Answered));
+    assert!(stored.send_again_due(at + 2 * FIRST, Repeats::Answered));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2547,7 +2588,8 @@ async fn a_ring_launch_stands_when_the_save_after_its_send_fails() {
             0,
         )
         .await
-        .expect("link");
+        .expect("link")
+        .with_repeats(Repeats::Answered);
         let (mut run, first) = RingRun::create(instance, table.offer(2), 1, 7, 2, None);
         let report = launch(&mut run, &first, &link, &store, NOW)
             .await
@@ -2673,6 +2715,7 @@ async fn a_step_ends_an_unanswered_offer_only_after_a_fetch_that_worked() {
             instance,
             0,
         )
+        .with_repeats(Repeats::Answered)
     };
 
     let (mut run, _) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
@@ -2746,19 +2789,21 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     let expires_at = offer.expires_at;
     let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
     run.note_sent(NOW, std::slice::from_ref(&first), false);
-    assert!(!run.send_again_due(NOW + FIRST - 1));
-    assert!(run.send_again_due(NOW + FIRST));
-    let again = run.repeats(identity, NOW + FIRST).expect("repeats");
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
     assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
     run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let mut run = restarted(run);
-    assert!(!run.send_again_due(NOW + 3 * FIRST - 1));
-    assert!(run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(NOW + 3 * FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
     // Never from the ring's expiry on.
-    assert!(!run.send_again_due(expires_at));
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
     assert!(
-        run.repeats(identity, expires_at)
+        run.repeats(identity, expires_at, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2771,10 +2816,12 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     table.deliver(&mut run, 0, echo).await.expect("echo");
     assert_eq!(run.state(), RingState::Seated);
     // Seated, with no roster yet: the offer still goes out at its next wait, until the expiry.
-    assert!(run.send_again_due(NOW + 3 * FIRST));
-    let again = run.repeats(identity, NOW + 3 * FIRST).expect("repeats");
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + 3 * FIRST, Repeats::Answered)
+        .expect("repeats");
     assert_eq!(as_json(&again), as_json(std::slice::from_ref(&first)));
-    assert!(!run.send_again_due(expires_at));
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
     // The roster is in: the run signs, and its offer is owed no more.
     let roster = RingIncoming::Roster {
         order_id: table.order_id,
@@ -2783,9 +2830,9 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     let commit = table.deliver(&mut run, 0, roster).await.expect("roster");
     assert_eq!(run.state(), RingState::Committed);
     run.note_sent(NOW + 3 * FIRST, &commit, false);
-    assert!(!run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
     assert!(
-        run.repeats(identity, NOW + 3 * FIRST)
+        run.repeats(identity, NOW + 3 * FIRST, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2805,16 +2852,18 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     };
     let (mut run, take) = RingRun::join(instance, request.clone());
     run.note_sent(NOW, std::slice::from_ref(&take), false);
-    assert!(!run.send_again_due(NOW + FIRST - 1));
-    assert!(run.send_again_due(NOW + FIRST));
-    let again = run.repeats(&member.identity, NOW + FIRST).expect("repeats");
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Answered));
+    let again = run
+        .repeats(&member.identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
     assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
     run.note_sent(NOW + FIRST, &again, true);
     let mut run = restarted(run);
-    assert!(run.send_again_due(NOW + 3 * FIRST));
-    assert!(!run.send_again_due(expires_at));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
+    assert!(!run.send_again_due(expires_at, Repeats::Answered));
     assert!(
-        run.repeats(&member.identity, expires_at)
+        run.repeats(&member.identity, expires_at, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2826,9 +2875,9 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     };
     table.deliver(&mut run, 1, ack).await.expect("ack");
     assert_eq!(run.state(), RingState::Seated);
-    assert!(run.send_again_due(NOW + 3 * FIRST));
+    assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
     let again = run
-        .repeats(&member.identity, NOW + 3 * FIRST)
+        .repeats(&member.identity, NOW + 3 * FIRST, Repeats::Answered)
         .expect("repeats");
     assert_eq!(as_json(&again), as_json(std::slice::from_ref(&take)));
     let roster = RingIncoming::Roster {
@@ -2838,9 +2887,9 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
     let commit = table.deliver(&mut run, 1, roster).await.expect("roster");
     assert_eq!(run.state(), RingState::Committed);
     run.note_sent(NOW + 3 * FIRST, &commit, false);
-    assert!(!run.send_again_due(NOW + 3 * FIRST));
+    assert!(!run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
     assert!(
-        run.repeats(&member.identity, NOW + 3 * FIRST)
+        run.repeats(&member.identity, NOW + 3 * FIRST, Repeats::Answered)
             .expect("repeats")
             .is_empty()
     );
@@ -2854,7 +2903,94 @@ async fn an_unanswered_offer_or_take_goes_out_again_while_the_ring_can_be_taken(
         .expect("object")
         .remove("order_expires_at");
     let run = RingRun::from_json(&json.to_string()).expect("an old joiner");
-    assert!(!run.send_again_due(NOW + FIRST));
+    assert!(!run.send_again_due(NOW + FIRST, Repeats::Answered));
+}
+
+/// An offer or a slot take goes out again only to an instance that says it answers a repeat with
+/// what its first copy made (#115): to any other a second copy could make a second ring or take
+/// a second seat. Not before an answer, and not once seated with no roster in. The commit, which
+/// the instance refuses when it already has it, still goes out again.
+#[tokio::test]
+async fn an_offer_or_a_take_goes_once_to_an_instance_that_does_not_answer_repeats() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(2);
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let never = |run: &RingRun, identity: &Keys| {
+        (NOW..expires_at).step_by(60).all(|at| {
+            !run.send_again_due(at, Repeats::Once)
+                && run
+                    .repeats(identity, at, Repeats::Once)
+                    .expect("repeats")
+                    .is_empty()
+        })
+    };
+
+    // The creator's offer, before and after the instance answers it.
+    let identity = &table.members[0].identity;
+    let (mut run, first) = RingRun::create(instance, offer.clone(), 1, 7, 2, None);
+    // Not even a run with no record yet: it may have stopped while the offer was going out.
+    assert!(never(&run, identity));
+    run.note_sent(NOW, std::slice::from_ref(&first), false);
+    assert!(never(&run, identity));
+    assert!(
+        run.send_again_due(NOW + FIRST, Repeats::Answered),
+        "as before #115"
+    );
+    let echo = RingIncoming::Offered {
+        order_id: table.order_id,
+        request_id: Some(1),
+        offer,
+    };
+    table.deliver(&mut run, 0, echo).await.expect("echo");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(never(&run, identity));
+
+    // A joiner's take, before and after its seat.
+    let member = &table.members[1];
+    let request = JoinRequest {
+        order_id: table.order_id,
+        request_id: 11,
+        trade_index: 8,
+        terms: table.terms(),
+        slots: 2,
+        seat: member.seat(),
+        feerate_sat_vb: 2,
+        instance_node: None,
+        expires_at,
+    };
+    let (mut run, take) = RingRun::join(instance, request.clone());
+    run.note_sent(NOW, std::slice::from_ref(&take), false);
+    assert!(never(&run, &member.identity));
+    assert!(
+        run.send_again_due(NOW + FIRST, Repeats::Answered),
+        "as before #115"
+    );
+    let ack = RingIncoming::SeatTaken {
+        order_id: table.order_id,
+        request_id: Some(11),
+        seat: request.seat,
+    };
+    table.deliver(&mut run, 1, ack).await.expect("ack");
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(never(&run, &member.identity));
+
+    // Signed: the commit goes out again whatever the instance says of repeats.
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: table.roster(&[0, 1]),
+    };
+    let commit = table.deliver(&mut run, 1, roster).await.expect("roster");
+    assert_eq!(run.state(), RingState::Committed);
+    run.note_sent(NOW, &commit, false);
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Once));
+    assert!(run.send_again_due(NOW + FIRST, Repeats::Once));
+    let again = run
+        .repeats(&member.identity, NOW + FIRST, Repeats::Once)
+        .expect("repeats");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].get_inner_message_kind().action, Action::RingCommit);
 }
 
 /// The answer to a repeat of our offer or our take, once the first answer seated us, is the
@@ -2987,7 +3123,8 @@ async fn a_step_sends_an_unanswered_offer_again_after_the_wait_from_its_launch()
         0,
     )
     .await
-    .expect("link");
+    .expect("link")
+    .with_repeats(Repeats::Answered);
 
     let report = launch(&mut run, &first, &link, &store, NOW)
         .await
@@ -3029,5 +3166,84 @@ async fn a_step_sends_an_unanswered_offer_again_after_the_wait_from_its_launch()
         assert_eq!(kind.action, Action::RingOffer);
         assert_eq!(kind.request_id, Some(1));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step sends an offer once to an instance that does not say it answers a repeat with what its
+/// first copy made (#115), however long the run waits for an answer: the link a run is stepped
+/// with carries what the instance says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_sends_an_offer_once_to_an_instance_that_does_not_answer_repeats() {
+    use std::time::Duration;
+
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Filter, Kind};
+
+    use crate::lease::link::Link;
+    use crate::relay::connected;
+    use crate::ring::link::{launch, step};
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-offer-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(2);
+    let member = &table.members[0];
+    let instance = table.instance.public_key();
+    let offer = table.offer(2);
+    let expires_at = offer.expires_at;
+    let (mut run, first) = RingRun::create(instance, offer, 1, 7, 2, None);
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    // A new link says nothing of repeats: each offer or take goes once.
+    let mut link = Link::connect(
+        &relays,
+        member.identity.clone(),
+        member.trade.clone(),
+        instance,
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    assert_eq!(link.repeats(), Repeats::Once);
+
+    let report = launch(&mut run, &first, &link, &store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(report.sent, 1);
+    let mut sent = Vec::new();
+    for now in [
+        NOW + RING_SEND_AGAIN_FIRST_SECS,
+        NOW + 3 * RING_SEND_AGAIN_FIRST_SECS,
+        expires_at - 1,
+    ] {
+        let report = step(&mut run, &mut link, &member.node, &store, now)
+            .await
+            .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 0, 0]);
+    assert_eq!(run.state(), RingState::Offering);
+
+    let client = connected(&relays).await.expect("connect");
+    let events = client
+        .fetch_events(
+            Filter::new()
+                .kind(Kind::PrivateDirectMessage)
+                .pubkey(instance),
+        )
+        .timeout(Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    assert_eq!(events.len(), 1, "the instance finds the offer once");
+
+    // Once the instance says it answers repeats, the next step sends it again.
+    link.set_repeats(Repeats::Answered);
+    let report = step(&mut run, &mut link, &member.node, &store, expires_at - 1)
+        .await
+        .expect("step");
+    assert_eq!(report.sent, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

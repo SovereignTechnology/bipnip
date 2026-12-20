@@ -110,6 +110,26 @@ first copy reached the relays never reads it. The instance answers a repeat with
 copy made, so a repeat never makes a second order, and refuses it (`not_allowed_by_status`) once that
 order has ended, or was never taken and has expired.
 
+An instance says it does this with its liquidity revision (below), 1 or higher. A seller sends its offer
+again only to such an instance. To any other it sends the offer once, since a second copy could make a
+second order; an offer such an instance missed while it was down goes unanswered and ends.
+
+## Liquidity revision
+
+An instance advertises the revision of these drafts it speaks in its info event (kind 38385), in the tag
+`["liquidity_revision", "<n>"]`, beside `protocol_version`. Upstream Mostro clients ignore the tag. An
+agent reads it from the newest info event the instance signed, as it reads `pow`, and reads it again from
+time to time: an instance can be upgraded while the agent runs.
+
+| revision | what it adds |
+|---|---|
+| none | the tag is absent, has no value, or the value is not a whole number: a daemon that predates it |
+| `1` | a repeated `lease-offer`, `ring-offer` or `take-ring-slot` is answered with what its first copy made (the same order or seat); [Messages](#messages) here and in the rings draft |
+
+An agent sends a `lease-offer`, `ring-offer` or `take-ring-slot` again only to an instance at revision 1 or
+higher, and to any other instance only once. An instance that refuses lease and ring actions altogether
+(one that escrows with Cashu, say) advertises no revision.
+
 ## Flow
 
 All messages are Mostro protocol v2 messages (kind 14, NIP-44) unless marked *peer*, which go directly

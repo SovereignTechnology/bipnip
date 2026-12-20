@@ -77,6 +77,7 @@ use uuid::Uuid;
 use super::store::StoreError;
 use super::watch::{ClosedBy, Ending, Watch};
 use super::{BuyerLease, LeaseStepError, SellerLease};
+use crate::config::Repeats;
 use crate::lease_wire::{self, Incoming, WireError};
 use crate::ring::bond::{self, BondClaim, BondPayment};
 
@@ -746,11 +747,15 @@ impl SellerRun {
     /// The instance refuses a message it already acted on, and a refusal leaves these states as
     /// they are. The offer goes out again only while it can be taken: the instance answers a
     /// repeat with the order its first copy made, and refuses it once that order ended, which
-    /// rightly ends the run. Never while the buyer's bond is owed or claimed (a refusal drops an
-    /// unpaid claim), or once the instance canceled the lease.
-    pub fn send_again_due(&self, now: u64) -> bool {
+    /// rightly ends the run. The offer only to an instance that says it answers a repeat that
+    /// way (`repeats`, #115): to any other it goes once, since a second copy could make a second
+    /// order. That holds for a run that stopped while its offer was going out, too: it cannot
+    /// tell whether a relay took the offer, and a lost one only ends the run unanswered
+    /// ([`OFFER_ANSWER_GRACE_SECS`]). Never while the buyer's bond is owed or claimed (a refusal
+    /// drops an unpaid claim), or once the instance canceled the lease.
+    pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         let waits_on_instance = match self.state {
-            SellerState::Offering => now < self.offer.expires_at,
+            SellerState::Offering => repeats == Repeats::Answered && now < self.offer.expires_at,
             SellerState::Invoiced
             | SellerState::Opened
             | SellerState::Active

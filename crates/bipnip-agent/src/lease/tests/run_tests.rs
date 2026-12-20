@@ -17,6 +17,7 @@ use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret};
+use crate::config::Repeats;
 use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
     SellerConfig, SellerRun, SellerState, TakeRequest,
@@ -938,7 +939,7 @@ async fn a_refused_open_is_tried_again_after_a_growing_wait() {
 
 /// The first moment at or after `from` when the run sends again, looked for up to two days on.
 fn next_send(seller: &SellerRun, from: u64) -> Option<u64> {
-    (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at))
+    (from..=from + 2 * 86_400).find(|&at| seller.send_again_due(at, Repeats::Answered))
 }
 
 #[tokio::test]
@@ -983,7 +984,38 @@ async fn a_seller_sends_what_the_instance_has_not_acted_on_again_less_and_less_o
         serde_json::from_str(&seller.to_json().expect("json")).expect("json");
     old.as_object_mut().expect("object").remove("sent_at");
     let old = SellerRun::from_json(&old.to_string()).expect("an older seller record");
-    assert!(old.send_again_due(at));
+    assert!(old.send_again_due(at, Repeats::Answered));
+}
+
+/// The offer goes out again only to an instance that says it answers a repeat with the order its
+/// first copy made (#115): to any other a second copy could make a second order, so it goes once.
+/// What the seller owes once its offer is taken still goes out again: the instance refuses a
+/// step it already acted on.
+#[tokio::test]
+async fn a_seller_sends_its_offer_once_to_an_instance_that_does_not_answer_repeats() {
+    let stage = Stage::new();
+    let (mut seller, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
+    // Not even a run with no record yet.
+    assert!(!seller.send_again_due(NOW, Repeats::Once));
+    seller.note_sent(NOW);
+    assert!(
+        (NOW..stage.offer.expires_at)
+            .step_by(60)
+            .all(|at| !seller.send_again_due(at, Repeats::Once)),
+        "never while the offer can be taken"
+    );
+    assert!(
+        seller.send_again_due(NOW + 600, Repeats::Answered),
+        "as before #115"
+    );
+
+    let (mut seller, _buyer, _invoice) = stage.taken().await;
+    seller.note_sent(NOW);
+    assert!(!seller.send_again_due(NOW + 599, Repeats::Once));
+    assert!(
+        seller.send_again_due(NOW + 600, Repeats::Once),
+        "the upfront invoice"
+    );
 }
 
 /// An offer the instance never answered goes out again after the wait while it can still be
@@ -1006,8 +1038,8 @@ async fn a_seller_sends_an_unanswered_offer_again_while_it_can_be_taken() {
     );
     // Not once the offer can no longer be taken; a run with no record yet sends before that.
     let (unrecorded, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
-    assert!(unrecorded.send_again_due(stage.offer.expires_at - 1));
-    assert!(!unrecorded.send_again_due(stage.offer.expires_at));
+    assert!(unrecorded.send_again_due(stage.offer.expires_at - 1, Repeats::Answered));
+    assert!(!unrecorded.send_again_due(stage.offer.expires_at, Repeats::Answered));
 
     let answer = |order_id| {
         Message::new_order(
@@ -1056,10 +1088,10 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
     let (mut seller, _offer) =
         SellerRun::offer(stage.instance_key(), stage.offer.clone(), 1, 7, SELLER);
     seller.note_sent(NOW);
-    assert!(!seller.send_again_due(late), "offering");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "offering");
     let mut seller = stage.offered().await;
     assert_eq!(seller.state(), SellerState::Open);
-    assert!(!seller.send_again_due(late), "open");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "open");
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
     stage
@@ -1079,18 +1111,18 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
             .is_empty()
     );
     assert_eq!(seller.state(), SellerState::Opening);
-    assert!(!seller.send_again_due(late), "opening");
+    assert!(!seller.send_again_due(late, Repeats::Answered), "opening");
     let report = seller.tick(&stage.seller_node, NOW).await.expect("tick");
     assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
     seller.note_sent(NOW);
-    assert!(seller.send_again_due(late), "opened");
+    assert!(seller.send_again_due(late, Repeats::Answered), "opened");
 
     // A bond owed: a refusal would drop an unpaid claim.
     let mut owed: serde_json::Value =
         serde_json::from_str(&seller.to_json().expect("json")).expect("json");
     owed["bond_owed"] = serde_json::Value::Bool(true);
     let owed = SellerRun::from_json(&owed.to_string()).expect("a run owed a bond");
-    assert!(!owed.send_again_due(late), "bond owed");
+    assert!(!owed.send_again_due(late, Repeats::Answered), "bond owed");
 
     // Canceled by the instance: it acts on nothing more for this lease.
     stage
@@ -1098,7 +1130,10 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
         .await
         .expect("canceled");
     assert!(seller.canceled_by_instance());
-    assert!(!seller.send_again_due(late), "canceled by the instance");
+    assert!(
+        !seller.send_again_due(late, Repeats::Answered),
+        "canceled by the instance"
+    );
 }
 
 #[tokio::test]

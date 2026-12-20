@@ -48,7 +48,9 @@ Two things a long-running agent adds that a one-shot command did not need:
    is asked for and again at the node: a run the daemon starts reaches the node only through a guard
    that holds its payments and its channel to what the run was granted.
 6. **Several instances.** `[[instance]]` may appear more than once; orders are read from all of them.
-   Each instance's proof-of-work requirement is read from its info event, not from the config.
+   Each instance's proof-of-work requirement is read from its info event, not from the config. So is
+   its liquidity revision, read again every ten minutes: only an instance at revision 1 or higher gets
+   an offer or a take sent twice (#115).
 7. **`bipnip` is a thin client.** The CLI crate speaks to the socket and holds nothing.
 8. **The one-shot commands stay** for scripts and for the test harness, on the same code.
 

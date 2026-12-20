@@ -159,7 +159,8 @@ pub(crate) async fn link_for(
     if let Some(hub) = session.hub {
         return Ok(
             Link::shared(hub.clone(), identity, trade, instance.pubkey, instance.pow)
-                .with_outcomes(outcomes),
+                .with_outcomes(outcomes)
+                .with_repeats(instance.repeats()),
         );
     }
     Link::connect(
@@ -171,7 +172,10 @@ pub(crate) async fn link_for(
         since,
     )
     .await
-    .map(|link| link.with_outcomes(outcomes))
+    .map(|link| {
+        link.with_outcomes(outcomes)
+            .with_repeats(instance.repeats())
+    })
 }
 
 /// Says so when a first message reached no relay (the run is stored as owing it, and the loop

@@ -11,6 +11,7 @@ use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
 
 use super::super::NOW;
 use super::{BUYER, SELLER, Stage};
+use crate::config::Repeats;
 use crate::lease::link::{Link, launch_buyer, launch_seller, step_buyer, step_seller};
 use crate::lease::run::{
     BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, SellerRun, SellerState,
@@ -190,6 +191,7 @@ impl Wired {
         )
         .await
         .expect("link")
+        .with_repeats(Repeats::Answered)
     }
 
     async fn buyer_link(&self) -> Link {
@@ -203,6 +205,7 @@ impl Wired {
         )
         .await
         .expect("link")
+        .with_repeats(Repeats::Answered)
     }
 
     /// Confirms whatever channel the seller has opened.
@@ -490,7 +493,8 @@ async fn an_untaken_offer_does_not_end_on_a_round_whose_relay_fetch_failed() {
         wired.stage.seller.trade.clone(),
         wired.stage.instance_key(),
         0,
-    );
+    )
+    .with_repeats(Repeats::Answered);
     let late = wired.stage.offer.expires_at + OFFER_ANSWER_GRACE_SECS;
     shared.deliver_failed("the relays could not be read this round".into());
     let report = step_seller(
@@ -618,6 +622,45 @@ async fn an_offer_the_instance_missed_while_down_goes_out_again_and_is_answered(
         (seller.state(), seller.order_id()),
         (SellerState::Open, Some(wired.stage.order_id))
     );
+}
+
+/// To an instance that does not say it answers a repeat with the order its first copy made, the
+/// offer goes once (#115): a second copy could make a second order. One the instance missed
+/// while it was down is not sent again, as before #76; the run ends unanswered an hour past the
+/// offer's expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_goes_once_to_an_instance_that_does_not_answer_repeats() {
+    let mut wired = Wired::new("offer-once").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await.with_repeats(Repeats::Once);
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    assert_eq!(wired.instance.miss().await, 1, "the instance was down");
+    let mut sent = Vec::new();
+    for now in [NOW + 600, NOW + 1_800, wired.stage.offer.expires_at - 1] {
+        let report = step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            now,
+        )
+        .await
+        .expect("step");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        sent.push(report.sent);
+    }
+    assert_eq!(sent, vec![0, 0, 0]);
+    wired.instance.step().await;
+    assert!(wired.instance.saw.is_empty(), "{:?}", wired.instance.saw);
+    assert_eq!(seller.state(), SellerState::Offering);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -956,7 +999,7 @@ async fn a_launch_stands_when_the_save_after_its_send_fails() {
         report.problems
     );
     assert!(!seller.unsent());
-    assert!(!seller.send_again_due(NOW + 1));
+    assert!(!seller.send_again_due(NOW + 1, Repeats::Answered));
 
     // No relay took the take, and the run could not be saved as owing it: it still owes it.
     let store_dir = dir("launch-unsaved-buyer");
