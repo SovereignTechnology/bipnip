@@ -15,10 +15,10 @@ use super::store::RingStore;
 use crate::config::Config;
 use crate::lease::cmd::{
     NEW_RUN_LOOKBACK_SECS, RESUME_LOOKBACK_SECS, Session, link_for, next_trade_index, own_binding,
-    unix_now,
+    problem_lines, unix_now,
 };
 use crate::lease::link::{Link, StepReport};
-use crate::relay;
+use crate::{relay, round};
 
 /// A ring to create.
 #[derive(Debug, Clone)]
@@ -323,23 +323,32 @@ pub async fn resume(
             rings.push((ring, link));
         }
     }
+    let store = &store;
     loop {
-        let mut busy = false;
-        for (ring, link) in &mut rings {
+        // Every run at once: one run's node or relay calls hold back no other run's look
+        // (#118). Each reads the clock when its step starts. What the steps have to say is
+        // said after the round; a run that cannot be saved ends the resume.
+        let said = round::step_each(rings.iter_mut(), |(ring, link)| async move {
             if ring.finished() {
-                continue;
+                return Ok(None);
             }
-            busy = true;
             let before = describe(ring);
-            let report = step(ring, link, session.backend, &store, unix_now())
+            let report = step(ring, link, session.backend, store, unix_now())
                 .await
                 .map_err(|e| e.to_string())?;
-            for problem in report.problems {
-                say(format!("problem: {problem}"));
-            }
+            let mut lines = problem_lines(report);
             let after = describe(ring);
             if after != before {
-                say(after);
+                lines.push(after);
+            }
+            Ok::<_, String>(Some(lines))
+        })
+        .await;
+        let mut busy = false;
+        for said in said {
+            if let Some(lines) = said? {
+                busy = true;
+                lines.into_iter().for_each(&mut *say);
             }
         }
         if !busy {

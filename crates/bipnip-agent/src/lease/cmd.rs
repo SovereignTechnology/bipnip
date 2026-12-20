@@ -19,7 +19,7 @@ use super::store::LeaseStore;
 use crate::binding::make_binding_event;
 use crate::config::{Config, InstanceConfig};
 use crate::keys::Wallet;
-use crate::{relay, secretfile};
+use crate::{relay, round, secretfile};
 
 /// Name of the file, in the leases directory, that holds the next unused lease trade index.
 const NEXT_TRADE_INDEX_FILE: &str = "next-trade-index";
@@ -445,9 +445,16 @@ fn buyer_done(run: &BuyerRun) -> bool {
 }
 
 fn tell(report: StepReport, say: &mut dyn FnMut(String)) {
-    for problem in report.problems {
-        say(format!("problem: {problem}"));
-    }
+    problem_lines(report).into_iter().for_each(say);
+}
+
+/// A step's problems, as [`tell`] says them.
+pub(crate) fn problem_lines(report: StepReport) -> Vec<String> {
+    report
+        .problems
+        .into_iter()
+        .map(|problem| format!("problem: {problem}"))
+        .collect()
 }
 
 /// Drives a seller's run until it is finished, looking every `poll`: until the lease is active
@@ -549,34 +556,45 @@ pub async fn resume(
             buyers.push((run, link));
         }
     }
+    let store = &store;
     loop {
-        let mut busy = false;
-        for (run, link) in &mut sellers {
+        // Every run at once: one run's node or relay calls hold back no other run's look
+        // (#118). Each reads the clock when its step starts. What the steps have to say is
+        // said after the round, sellers first; a run that cannot be saved ends the resume.
+        let seller_steps = round::step_each(sellers.iter_mut(), |(run, link)| async move {
             if seller_done(run) {
-                continue;
+                return Ok(None);
             }
-            busy = true;
             let before = run.state();
-            let report = step_seller(run, link, session.backend, &store, unix_now())
+            let report = step_seller(run, link, session.backend, store, unix_now())
                 .await
                 .map_err(|e| e.to_string())?;
-            tell(report, say);
+            let mut lines = problem_lines(report);
             if run.state() != before {
-                say(describe_seller(run));
+                lines.push(describe_seller(run));
             }
-        }
-        for (run, link) in &mut buyers {
+            Ok::<_, String>(Some(lines))
+        });
+        let buyer_steps = round::step_each(buyers.iter_mut(), |(run, link)| async move {
             if buyer_done(run) {
-                continue;
+                return Ok(None);
             }
-            busy = true;
             let before = run.state();
-            let report = step_buyer(run, link, session.backend, &store, unix_now())
+            let report = step_buyer(run, link, session.backend, store, unix_now())
                 .await
                 .map_err(|e| e.to_string())?;
-            tell(report, say);
+            let mut lines = problem_lines(report);
             if run.state() != before {
-                say(describe_buyer(run));
+                lines.push(describe_buyer(run));
+            }
+            Ok::<_, String>(Some(lines))
+        });
+        let (seller_said, buyer_said) = tokio::join!(seller_steps, buyer_steps);
+        let mut busy = false;
+        for said in seller_said.into_iter().chain(buyer_said) {
+            if let Some(lines) = said? {
+                busy = true;
+                lines.into_iter().for_each(&mut *say);
             }
         }
         if !busy {

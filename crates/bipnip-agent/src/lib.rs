@@ -13,5 +13,6 @@ pub mod record;
 pub mod relay;
 pub mod ring;
 pub mod ring_wire;
+pub mod round;
 pub mod secretfile;
 pub mod stall;

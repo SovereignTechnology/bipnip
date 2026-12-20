@@ -49,6 +49,7 @@ use crate::ring::cmd::{self as ring_cmd, CreateParams, JoinParams};
 use crate::ring::link as ring_link;
 use crate::ring::run::RingRun;
 use crate::ring::store::RingStore;
+use crate::round;
 
 /// The most a buyer's node may pay in routing fees for one lease payment, in millisatoshi: the
 /// default of `lease take --max-fee-msat`.
@@ -311,6 +312,113 @@ struct Entry {
     halted: Option<String>,
     /// For a run that is only watched: not stepped again before this time (unix seconds).
     next_look: u64,
+}
+
+/// What every run's step in a round reads from the engine.
+struct Shared<'a> {
+    poll_secs: u64,
+    instances: &'a [InstanceConfig],
+    backend: &'a dyn LightningBackend,
+    policy: &'a PolicyStore,
+    config: &'a Config,
+    leases: &'a LeaseStore,
+    rings: &'a RingStore,
+}
+
+/// What one run's step has to tell: the log lines, then the statuses for watchers. The engine
+/// passes them on once the round is over, in the order of the runs.
+struct Said {
+    name: String,
+    lines: Vec<String>,
+    statuses: Vec<(&'static str, Value)>,
+}
+
+/// Whether runs on `instance` may send it an offer or a take twice, from what its info event
+/// last said. An instance that is not usable gets [`Repeats::Once`].
+fn repeats_of(instances: &[InstanceConfig], instance: &PublicKey) -> Repeats {
+    instances
+        .iter()
+        .find(|known| known.pubkey == *instance)
+        .map(InstanceConfig::repeats)
+        .unwrap_or_default()
+}
+
+/// One step of the run `entry`. It reads the clock when it starts, and a run times its waits by
+/// it. What it has to tell comes back with it ([`Said`]).
+async fn step(entry: &mut Entry, shared: &Shared<'_>) -> Said {
+    let now = unix_now();
+    let mut said = Said {
+        name: entry.name.clone(),
+        lines: Vec::new(),
+        statuses: Vec::new(),
+    };
+    if let Run::Ring(run) = &mut entry.run {
+        run.set_poll_secs(shared.poll_secs);
+    }
+    entry
+        .link
+        .set_repeats(repeats_of(shared.instances, &entry.link.instance()));
+    if entry.halted.is_some() || entry.run.finished() {
+        return said;
+    }
+    if entry.run.watching() {
+        if now < entry.next_look {
+            return said;
+        }
+        entry.next_look = now.saturating_add(WATCH_EVERY_SECS);
+    }
+    let stepped = match entry.grant.take() {
+        Some(grant) => {
+            let guard = Guard::new(shared.backend, shared.policy, &shared.config.policy, grant);
+            let stepped = step_run(
+                &mut entry.run,
+                &mut entry.link,
+                &guard,
+                shared.leases,
+                shared.rings,
+                now,
+            )
+            .await;
+            entry.grant = Some(guard.into_grant());
+            stepped
+        }
+        None => {
+            step_run(
+                &mut entry.run,
+                &mut entry.link,
+                shared.backend,
+                shared.leases,
+                shared.rings,
+                now,
+            )
+            .await
+        }
+    };
+    let name = entry.name.clone();
+    match stepped {
+        Ok(report) => {
+            for problem in report.problems {
+                said.statuses
+                    .push(("problem", json!({"run": name, "problem": problem})));
+                said.lines.push(format!("problem: {name}: {problem}"));
+            }
+        }
+        Err(e) => {
+            // A run that cannot be saved must not go on: it could repeat what it did.
+            let why = format!("cannot be saved, so it is stopped: {e}");
+            entry.halted = Some(why.clone());
+            said.statuses
+                .push(("problem", json!({"run": name, "problem": why})));
+            said.lines.push(format!("problem: {name}: {why}"));
+        }
+    }
+    let line = entry.run.line();
+    if line != entry.line {
+        entry.line = line.clone();
+        said.statuses.push(("run", entry.run.json()));
+        said.lines.push(line);
+    }
+    said
 }
 
 struct Watcher {
@@ -703,10 +811,24 @@ impl Engine {
                 }
             }
         }
-        for index in 0..self.entries.len() {
-            // Each run reads the clock when its turn comes: the runs before it may have taken a
-            // while, and a run times its waits by it.
-            self.step(index, unix_now()).await;
+        // Every run at once: one run's node or relay calls hold back no other run's look (#118).
+        let shared = Shared {
+            poll_secs: self.poll_secs,
+            instances: &self.instances,
+            backend: self.backend.as_ref(),
+            policy: &self.policy,
+            config: &self.config,
+            leases: &self.leases,
+            rings: &self.rings,
+        };
+        let said = round::step_each(self.entries.iter_mut(), |entry| step(entry, &shared)).await;
+        for said in said {
+            for line in said.lines {
+                (self.log)(line);
+            }
+            for (status, fields) in said.statuses {
+                self.tell(&said.name, status, fields);
+            }
         }
         // Finished runs stay on disk; the engine lets go of them.
         self.entries
@@ -751,98 +873,6 @@ impl Engine {
                     revision_text(revision)
                 ));
             }
-        }
-    }
-
-    /// Whether runs on `instance` may send it an offer or a take twice, from what its info event
-    /// last said. An instance that is not usable gets [`Repeats::Once`].
-    fn repeats_of(&self, instance: &PublicKey) -> Repeats {
-        self.instances
-            .iter()
-            .find(|known| known.pubkey == *instance)
-            .map(InstanceConfig::repeats)
-            .unwrap_or_default()
-    }
-
-    async fn step(&mut self, index: usize, now: u64) {
-        let poll_secs = self.poll_secs;
-        let Some(instance) = self.entries.get(index).map(|entry| entry.link.instance()) else {
-            return;
-        };
-        let repeats = self.repeats_of(&instance);
-        let Some(entry) = self.entries.get_mut(index) else {
-            return;
-        };
-        if let Run::Ring(run) = &mut entry.run {
-            run.set_poll_secs(poll_secs);
-        }
-        entry.link.set_repeats(repeats);
-        if entry.halted.is_some() || entry.run.finished() {
-            return;
-        }
-        if entry.run.watching() {
-            if now < entry.next_look {
-                return;
-            }
-            entry.next_look = now.saturating_add(WATCH_EVERY_SECS);
-        }
-        let stepped = match entry.grant.take() {
-            Some(grant) => {
-                let guard = Guard::new(
-                    self.backend.as_ref(),
-                    &self.policy,
-                    &self.config.policy,
-                    grant,
-                );
-                let stepped = step_run(
-                    &mut entry.run,
-                    &mut entry.link,
-                    &guard,
-                    &self.leases,
-                    &self.rings,
-                    now,
-                )
-                .await;
-                entry.grant = Some(guard.into_grant());
-                stepped
-            }
-            None => {
-                step_run(
-                    &mut entry.run,
-                    &mut entry.link,
-                    self.backend.as_ref(),
-                    &self.leases,
-                    &self.rings,
-                    now,
-                )
-                .await
-            }
-        };
-        let name = entry.name.clone();
-        let mut said = Vec::new();
-        match stepped {
-            Ok(report) => {
-                for problem in report.problems {
-                    said.push(("problem", json!({"run": name, "problem": problem})));
-                    (self.log)(format!("problem: {name}: {problem}"));
-                }
-            }
-            Err(e) => {
-                // A run that cannot be saved must not go on: it could repeat what it did.
-                let why = format!("cannot be saved, so it is stopped: {e}");
-                entry.halted = Some(why.clone());
-                said.push(("problem", json!({"run": name, "problem": why})));
-                (self.log)(format!("problem: {name}: {why}"));
-            }
-        }
-        let line = entry.run.line();
-        if line != entry.line {
-            entry.line = line.clone();
-            said.push(("run", entry.run.json()));
-            (self.log)(line);
-        }
-        for (status, fields) in said {
-            self.tell(&name, status, fields);
         }
     }
 
