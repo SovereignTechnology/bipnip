@@ -917,6 +917,42 @@ async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock
 }
 
 #[tokio::test]
+async fn a_seller_gives_the_payment_back_before_its_lock_runs_out_while_another_open_is_under_way()
+{
+    // #124 (CodeRabbit on #123): while another run's open to the same buyer is under way, the
+    // seller cannot tell whether a channel there is its own. Its deadline does not wait for that:
+    // the payment goes back, and the look once the other open is over ends the run.
+    let stage = Stage::new();
+    let held = HeldChannels::default();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    seller.set_held(held.clone());
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opening);
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+
+    let other = held.opening(&stage.buyer_node.id());
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(
+        stage.hold_state(&buyer).await,
+        HoldState::Canceled,
+        "given back"
+    );
+    assert_eq!(
+        seller.state(),
+        SellerState::Opening,
+        "until a look can tell"
+    );
+    drop(other);
+    assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert_eq!(stage.channels(), 0);
+}
+
+#[tokio::test]
 async fn a_channel_funded_by_an_open_that_came_back_as_an_error_is_found_during_the_wait() {
     // The node funded the channel but its answer was lost: the seller must not hide that channel
     // behind the wait for its next try, which can outlast the buyer's lock.

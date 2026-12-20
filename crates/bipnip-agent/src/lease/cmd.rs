@@ -656,7 +656,16 @@ mod tests {
         let mut said = Vec::new();
         let ended = say_round(round, &mut |line| said.push(line));
         assert_eq!(ended, Err("second cannot be saved".to_string()));
-        assert_eq!(said, ["first", "problem: third", "third moved on"]);
+        // Every other run that could not be saved is said too: each needs looking after.
+        assert_eq!(
+            said,
+            [
+                "first",
+                "problem: third",
+                "third moved on",
+                "problem: fourth cannot be saved"
+            ]
+        );
         let mut said = Vec::new();
         assert_eq!(
             say_round(vec![Ok(None), Ok(None)], &mut |line| said.push(line)),
