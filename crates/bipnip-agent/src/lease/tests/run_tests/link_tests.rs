@@ -385,6 +385,47 @@ async fn an_unanswered_offer_ends_on_a_step_an_hour_past_its_expiry() {
     }
 }
 
+/// An unanswered offer does not end on a round whose read was cut short (a failed read, or a flood
+/// that left older events unread): its answer may be among what was not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_offer_does_not_end_on_an_incomplete_read() {
+    let wired = Wired::new("unanswered-incomplete").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = Link::shared(
+        connected(&wired.relays).await.expect("connect"),
+        wired.stage.seller.identity.clone(),
+        wired.stage.seller.trade.clone(),
+        wired.stage.instance_key(),
+        0,
+    );
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    let late = wired.stage.offer.expires_at + OFFER_ANSWER_GRACE_SECS;
+    for (complete, state) in [
+        (false, SellerState::Offering),
+        (true, SellerState::Canceled),
+    ] {
+        seller_link.deliver(Vec::new(), complete);
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            late,
+        )
+        .await
+        .expect("step");
+        assert_eq!(seller.state(), state, "read complete: {complete}");
+    }
+}
+
 /// An answer the instance sent in time is applied before the run gives the offer up, even when it
 /// is first read after the offer's expiry and grace: the run records its order. Nobody took that
 /// order, and the instance takes none past the expiry, so the same step ends the run (#98).
@@ -519,7 +560,7 @@ async fn an_untaken_offer_does_not_end_on_a_round_whose_relay_fetch_failed() {
         "{:?}",
         report.problems
     );
-    shared.deliver(Vec::new());
+    shared.deliver(Vec::new(), true);
     step_seller(
         &mut seller,
         &mut shared,

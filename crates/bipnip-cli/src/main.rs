@@ -467,50 +467,79 @@ fn fetch(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
     Err("the agent closed the connection without an answer".into())
 }
 
+/// Strips everything a terminal can be fooled by, leaving only printable text:
+/// C0/C1 control characters (ANSI escapes, newlines), bidi embeddings/overrides
+/// and isolates, zero-width characters, line/paragraph separators and other
+/// format characters. Anything stripped simply does not render, so a hostile
+/// page cannot rewrite the approval screen's layout with invisible glyphs.
+fn strip_terminal_deceptors(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c,
+                    '\u{00Ad}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+                    | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                    | '\u{180B}'..='\u{180F}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{202F}' | '\u{205F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206F}'
+                    | '\u{3000}' | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{13438}')
+        })
+        .collect()
+}
+
 /// What a parked request would do, as the agent stored it, in words a person checks before
 /// letting it go ahead. What a web page showed when it asked is a claim; this is what is true.
 fn describe_parked(parked: &Value) -> String {
     let ask = &parked["ask"];
-    let mut text = format!(
-        "approval {}\n  asked for: {}\n",
-        parked["approval"].as_str().unwrap_or("?"),
-        parked["method"].as_str().unwrap_or("?")
-    );
+    // Each line is cleaned on its own and only this function puts newlines between them, so
+    // a field can neither forge a line of its own nor collapse the screen into one line.
+    let mut lines = vec![
+        format!("approval {}", parked["approval"].as_str().unwrap_or("?")),
+        format!("  asked for: {}", parked["method"].as_str().unwrap_or("?")),
+    ];
     if let Some(params) = parked["params"].as_object() {
         for (key, value) in params {
-            text.push_str(&format!("    {key}: {value}\n"));
+            lines.push(format!("    {key}: {value}"));
         }
     }
-    text.push_str(&format!(
+    let mut would = format!(
         "  it would: pay up to {} sat in fees, open up to {} sat of channels, lock {} sat of bond",
         ask["fee_sat"], ask["capacity_sat"], ask["bond_sat"]
-    ));
+    );
     if let Some(peer) = ask["peer"].as_str() {
-        text.push_str(&format!(", with node {peer}"));
+        would.push_str(&format!(", with node {peer}"));
     }
     // A fee rate of 0 opens nothing; one of u64::MAX was stored before fee rates were weighed.
     match ask["feerate_sat_vb"].as_u64() {
         Some(0) | None => {}
-        Some(u64::MAX) => text.push_str(", funding fee rate not recorded"),
-        Some(rate) => text.push_str(&format!(", fund its channel at up to {rate} sat/vB")),
+        Some(u64::MAX) => would.push_str(", funding fee rate not recorded"),
+        Some(rate) => would.push_str(&format!(", fund its channel at up to {rate} sat/vB")),
     }
     if let Some(price) = ask["sale_ppb_per_block"].as_u64() {
-        text.push_str(&format!(", sell at no less than {price} ppb per block"));
+        would.push_str(&format!(", sell at no less than {price} ppb per block"));
     }
-    text.push('\n');
+    lines.push(would);
     for reason in parked["over"].as_array().into_iter().flatten() {
-        text.push_str(&format!(
-            "  parked: {}\n",
-            reason.as_str().unwrap_or_default()
-        ));
+        lines.push(format!("  parked: {}", reason.as_str().unwrap_or_default()));
     }
     match &parked["asked_by"] {
-        Value::Null => text.push_str("  asked by: this machine (the agent's own socket)\n"),
-        by => text.push_str(&format!(
-            "  asked by: the paired page {} (session {})\n",
+        Value::Null => lines.push("  asked by: this machine (the agent's own socket)".to_string()),
+        by => lines.push(format!(
+            "  asked by: the paired page {} (session {})",
             by["label"],
             by["session"].as_str().unwrap_or("?")
         )),
+    }
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&strip_terminal_deceptors(&line));
+        text.push('\n');
     }
     text
 }
@@ -705,6 +734,57 @@ mod tests {
         }
         // A take opens nothing, and says nothing of fee rates.
         assert!(!describe_parked(&parked).contains("sat/vB"));
+    }
+
+    #[test]
+    fn a_parked_request_strips_bidi_and_control_characters() {
+        // A hostile page can put bidi overrides and ANSI escapes in any of
+        // these fields; the approval screen must not render them.
+        let parked = json!({
+            "approval": "3f2a", "at": 5,
+            "method": "lease.take\u{1b}[31m",
+            "params": {"node_address": "1.2.3.4:9735\u{202E}txet desu"},
+            "ask": {"fee_sat": 2_500, "capacity_sat": 0, "bond_sat": 0,
+                    "peer": "02\u{202E}ab"},
+            "over": ["asked from a paired web page\u{202E}"],
+            "asked_by": {"session": "5c0a", "label": "de\u{202E}sk"},
+        });
+        let text = describe_parked(&parked);
+        for bad in [
+            '\u{202E}', '\u{202D}', '\u{2066}', '\u{2069}', '\u{1b}', '\u{200B}', '\u{FEFF}',
+        ] {
+            assert!(!text.contains(bad), "{bad:?} survived: {text:?}");
+        }
+        assert!(text.contains("1.2.3.4:9735"));
+    }
+
+    #[test]
+    fn a_parked_request_keeps_its_lines_and_a_field_cannot_add_one() {
+        let parked = json!({
+            "approval": "3f2a", "at": 5, "method": "lease.take", "params": {},
+            "ask": {"fee_sat": 1, "capacity_sat": 0, "bond_sat": 0},
+            "over": ["x\n  asked by: this machine (the agent's own socket)"],
+            "asked_by": {"session": "5c0a", "label": "desk"},
+        });
+        let text = describe_parked(&parked);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "one line each: approval, asked for, it would, parked, asked by: {text:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("  asked by:"))
+                .count(),
+            1,
+            "{text:?}"
+        );
+        assert!(
+            lines[4].starts_with("  asked by: the paired page"),
+            "{text:?}"
+        );
     }
 
     #[test]

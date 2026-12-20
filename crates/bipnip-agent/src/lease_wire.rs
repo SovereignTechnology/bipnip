@@ -119,10 +119,15 @@ pub fn upfront_invoice(order_id: Uuid, contract: &LeaseContract, bolt11: String)
 }
 
 /// Seller → instance: our invoice for the buyer's bond the instance says we are owed.
-pub fn bond_claim(order_id: Uuid, contract: &LeaseContract, bolt11: String) -> Message {
+pub fn bond_claim(
+    order_id: Uuid,
+    contract: &LeaseContract,
+    bolt11: String,
+    request_id: Option<u64>,
+) -> Message {
     lease_message(
         Some(order_id),
-        None,
+        request_id,
         Action::LeaseBondClaim,
         Some(LeasePayload::Invoice(LeaseInvoice {
             lease_id: contract.id(),

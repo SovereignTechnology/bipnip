@@ -125,9 +125,10 @@ pub async fn step(
                     }
                 }
             }
-            // Only after a fetch that worked, and after what it brought: an offer or a take must
-            // not end on a round that could not read its answer (#108, as #83 for leases).
-            if run.expire_unanswered(now) {
+            // Only after a fetch that worked and read its whole window, and after what it
+            // brought: an offer or a take must not end on a round that could not read its answer
+            // (#108, as #83 for leases), nor on one where a flood left older events unread.
+            if link.read_complete() && run.expire_unanswered(now) {
                 store.save(run)?;
             }
         }
