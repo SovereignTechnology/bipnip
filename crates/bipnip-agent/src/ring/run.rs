@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
+use crate::config::Repeats;
 use crate::lease::store::StoreError;
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -481,10 +482,12 @@ impl RingRun {
     /// shows the instance holds every commit, its channel report until the next member's
     /// verification comes back, and its own verification while the ring is open. The offer and
     /// the take only before the ring's expiry: the instance answers a repeat with what its first
-    /// copy made, and refuses one once the ring ended (#108). A joiner stored before the order's
-    /// expiry was kept knows none, and does not send its take again. Edge reports only before
-    /// the window ends: the instance refuses them after it.
-    fn owed_to_instance(&self, now: u64) -> Vec<Action> {
+    /// copy made, and refuses one once the ring ended (#108). The offer and the take only to an
+    /// instance that says it answers a repeat that way (`repeats`, #115): to any other each goes
+    /// once, since a second copy could make a second ring or take a second seat. A joiner stored
+    /// before the order's expiry was kept knows none, and does not send its take again. Edge
+    /// reports only before the window ends: the instance refuses them after it.
+    fn owed_to_instance(&self, now: u64, repeats: Repeats) -> Vec<Action> {
         let window_open = self
             .roster
             .as_ref()
@@ -495,13 +498,16 @@ impl RingRun {
             .as_ref()
             .map(|offer| offer.expires_at)
             .or(self.order_expires_at);
-        let takeable = expires_at.is_some_and(|at| now < at);
+        // While the ring can be taken, and only to an instance that answers a repeat with what
+        // its first copy made (#115).
+        let _ = repeats; // fail-first: the gate comes in the next commit
+        let offer_again = expires_at.is_some_and(|at| now < at);
         match self.state {
-            RingState::Offering if takeable && self.offer.is_some() => vec![Action::RingOffer],
-            RingState::Joining if takeable => vec![Action::TakeRingSlot],
+            RingState::Offering if offer_again && self.offer.is_some() => vec![Action::RingOffer],
+            RingState::Joining if offer_again => vec![Action::TakeRingSlot],
             // Seated, and the roster not in: the instance sends it from memory once, and again
             // with its answer to a repeat (bipnipd #21). The creator's repeat is its offer.
-            RingState::Seated if takeable && self.roster.is_none() => match self.offer {
+            RingState::Seated if offer_again && self.roster.is_none() => match self.offer {
                 Some(_) => vec![Action::RingOffer],
                 None => vec![Action::TakeRingSlot],
             },
@@ -537,22 +543,29 @@ impl RingRun {
     /// ([`RING_SEND_AGAIN_FIRST_SECS`], doubling up to an hour), and one that no relay took is
     /// due at each step until one does. The instance answers a repeated offer or take with what
     /// its first copy made. It refuses a commit, a channel report or a verification it already
-    /// has, and a refusal leaves `Committed` and `Open` as they are. Never while an older
-    /// message is still owed.
-    pub fn send_again_due(&self, now: u64) -> bool {
+    /// has, and a refusal leaves `Committed` and `Open` as they are. The offer and the take go
+    /// again only when `repeats` says the instance answers a repeat with what its first copy
+    /// made (#115). Never while an older message is still owed.
+    pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         self.unsent.is_empty()
             && self
-                .owed_to_instance(now)
+                .owed_to_instance(now, repeats)
                 .iter()
                 .any(|action| self.due(action, now))
     }
 
     /// The messages due again at `now` (unix seconds), made again: our offer or our take, as
     /// it first went, under its request id; the commit, signed with `identity`; our channel
-    /// report; our verification. No edge report once the window ended.
-    pub fn repeats(&self, identity: &Keys, now: u64) -> Result<Vec<Message>, RingRunError> {
+    /// report; our verification. No edge report once the window ended, and no offer or take
+    /// unless `repeats` allows it.
+    pub fn repeats(
+        &self,
+        identity: &Keys,
+        now: u64,
+        repeats: Repeats,
+    ) -> Result<Vec<Message>, RingRunError> {
         let due: Vec<Action> = self
-            .owed_to_instance(now)
+            .owed_to_instance(now, repeats)
             .into_iter()
             .filter(|action| self.due(action, now))
             .collect();

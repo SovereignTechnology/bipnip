@@ -81,7 +81,10 @@ while the ring can be taken: unchanged, from the same identity and trade key, un
 instance that was down when the first copy reached the relays never reads it. The instance answers a repeat
 with what its first copy made, the same order or the same seat, so a repeat never makes a second ring or
 takes a second seat. It refuses one (`not_allowed_by_status`) once the ring has ended, or was never filled
-and has expired. One that never gets an answer gives up an hour after the ring's expiry.
+and has expired. One that never gets an answer gives up an hour after the ring's expiry. An instance says
+it answers repeats this way with its liquidity revision, 1 or higher (see the leases draft,
+[Liquidity revision](liquidity-leases.md#liquidity-revision)). A creator or member sends its offer or take
+again only to such an instance, and to any other only once.
 
 A creator or member that is seated but has no `ring-roster` yet keeps sending its offer or take the same way
 while the ring can be taken. The instance sends each roster once, when the ring fills. A roster sent while

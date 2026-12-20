@@ -133,11 +133,12 @@ pub async fn step(
         }
     }
     // What the instance must still act on goes out again after a wait, although a relay took
-    // it: an instance that was down when it came never reads it (#74). After the messages, so
-    // that what they answered is not sent again. Each message waits its own time: one no relay
-    // took goes at the next step, and holds back no other.
-    if run.send_again_due(now) {
-        match run.repeats(link.identity(), now) {
+    // it: an instance that was down when it came never reads it (#74). The offer and the take
+    // only to an instance that answers a repeat with what its first copy made (#115). After
+    // the messages, so that what they answered is not sent again. Each message waits its own
+    // time: one no relay took goes at the next step, and holds back no other.
+    if run.send_again_due(now, link.repeats()) {
+        match run.repeats(link.identity(), now, link.repeats()) {
             Ok(again) => {
                 for message in &again {
                     match link.send_to_instance(message).await {

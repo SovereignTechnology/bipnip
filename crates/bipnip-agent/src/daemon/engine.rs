@@ -34,7 +34,7 @@ use super::policy::{Ask, Grant, Guard, Parked, PolicyStore, Usage, over, seller_
 use super::reads::Reader;
 use super::session::{self, SessionStore, Signed};
 use crate::binding::make_binding_event;
-use crate::config::{Config, InstanceConfig, InstanceEntry};
+use crate::config::{Config, InstanceConfig, InstanceEntry, Repeats};
 use crate::keys::Wallet;
 use crate::lease::cmd::{
     self as lease_cmd, OfferParams, RESUME_LOOKBACK_SECS, Session, TakeParams, unix_now,
@@ -61,6 +61,10 @@ const TIDY_EVERY_TICKS: u32 = 720;
 const KEEP_FINISHED_SECS: u64 = 30 * 24 * 3600;
 /// How often a lease that is only watched is looked at, in seconds.
 const WATCH_EVERY_SECS: u64 = 60;
+/// How often the info event of each usable instance is read again, in seconds: the liquidity
+/// revision it advertises says whether a run may send it an offer or a take twice (#115), and
+/// an instance can be upgraded, or start to publish its info event, after the agent started.
+const INFO_EVERY_SECS: u64 = 600;
 
 /// Where a request's lines go: the client's connection. Lines that do not fit are dropped; the
 /// engine never waits for a client.
@@ -383,6 +387,8 @@ pub struct Engine {
     ticks: u32,
     /// How often the engine is ticked, in seconds; ring runs time a wait by it (#116).
     poll_secs: u64,
+    /// When the instances' info events are next read again ([`INFO_EVERY_SECS`]), unix seconds.
+    next_info_at: u64,
     /// When this engine started, unix seconds: a page's request dated before it is refused.
     started: u64,
     /// Until when pages may ask to be paired, unix seconds.
@@ -419,6 +425,11 @@ fn page_view(fields: &Value) -> Value {
         }
     }
     fields
+}
+
+/// A liquidity revision for the log: the number, or "none".
+fn revision_text(revision: Option<u32>) -> String {
+    revision.map_or_else(|| "none".to_string(), |revision| revision.to_string())
 }
 
 fn send_line(lines: &Lines, line: String) {
@@ -487,6 +498,7 @@ impl Engine {
             watchers: Vec::new(),
             ticks: 0,
             poll_secs: 0,
+            next_info_at: unix_now().saturating_add(INFO_EVERY_SECS),
             started: unix_now(),
             pairing_until: 0,
             pending: Vec::new(),
@@ -507,9 +519,10 @@ impl Engine {
             match relay::resolve_instance(&entry, &self.config).await {
                 Ok(instance) => {
                     (self.log)(format!(
-                        "instance {} (proof of work: {} bits)",
+                        "instance {} (proof of work: {} bits, liquidity revision: {})",
                         instance.pubkey.to_hex(),
-                        instance.pow
+                        instance.pow,
+                        revision_text(instance.liquidity_revision)
                     ));
                     self.instances.push(instance);
                 }
@@ -612,7 +625,8 @@ impl Engine {
             instance.pubkey,
             instance.pow,
         )
-        .with_outcomes(self.config.policy.publish_outcomes))
+        .with_outcomes(self.config.policy.publish_outcomes)
+        .with_repeats(instance.repeats()))
     }
 
     fn tell(&mut self, run: &str, status: &str, fields: Value) {
@@ -695,16 +709,66 @@ impl Engine {
         // Finished runs stay on disk; the engine lets go of them.
         self.entries
             .retain(|entry| entry.halted.is_some() || !entry.run.finished());
+        // After the runs, so that their looks this round wait on no extra relay query.
+        let now = unix_now();
+        if now >= self.next_info_at {
+            self.next_info_at = now.saturating_add(INFO_EVERY_SECS);
+            self.read_info_again().await;
+        }
+    }
+
+    /// Reads each usable instance's newest info event again and keeps the liquidity revision it
+    /// advertises now. The proof of work stays as it was settled. An instance whose info event
+    /// could not be read keeps what it had: a relay that fails says nothing about the instance.
+    /// One whose relays hold no info event, or an event with no revision, gets none, and its runs
+    /// send no offer or take twice from their next step (#115).
+    async fn read_info_again(&mut self) {
+        for index in 0..self.instances.len() {
+            let pubkey = self.instances[index].pubkey;
+            match relay::read_instance_info(&self.client, &pubkey).await {
+                Ok(info) => {
+                    let revision = info.and_then(|info| info.liquidity_revision);
+                    let instance = &mut self.instances[index];
+                    if instance.liquidity_revision != revision {
+                        instance.liquidity_revision = revision;
+                        (self.log)(format!(
+                            "instance {} (liquidity revision: {})",
+                            pubkey.to_hex(),
+                            revision_text(revision)
+                        ));
+                    }
+                }
+                Err(e) => (self.log)(format!(
+                    "problem: the info event of instance {} could not be read again: {e}",
+                    pubkey.to_hex()
+                )),
+            }
+        }
+    }
+
+    /// Whether runs on `instance` may send it an offer or a take twice, from what its info event
+    /// last said. An instance that is not usable gets [`Repeats::Once`].
+    fn repeats_of(&self, instance: &PublicKey) -> Repeats {
+        self.instances
+            .iter()
+            .find(|known| known.pubkey == *instance)
+            .map(InstanceConfig::repeats)
+            .unwrap_or_default()
     }
 
     async fn step(&mut self, index: usize, now: u64) {
         let poll_secs = self.poll_secs;
+        let Some(instance) = self.entries.get(index).map(|entry| entry.link.instance()) else {
+            return;
+        };
+        let repeats = self.repeats_of(&instance);
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
         if let Run::Ring(run) = &mut entry.run {
             run.set_poll_secs(poll_secs);
         }
+        entry.link.set_repeats(repeats);
         if entry.halted.is_some() || entry.run.finished() {
             return;
         }
@@ -1340,6 +1404,8 @@ impl Engine {
             "instances": self.instances.iter().map(|instance| json!({
                 "pubkey": instance.pubkey.to_hex(),
                 "pow": instance.pow,
+                "liquidity_revision": instance.liquidity_revision,
+                "repeats": instance.repeats() == Repeats::Answered,
             })).collect::<Vec<_>>(),
             "instances_not_ready": self.unresolved.iter()
                 .map(|entry| entry.pubkey.to_hex()).collect::<Vec<_>>(),

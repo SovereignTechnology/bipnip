@@ -34,7 +34,7 @@ use nostr_sdk::prelude::{
 
 use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
-use crate::config::PublishOutcomes;
+use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
 use crate::relay::{RELAY_TIMEOUT, connected};
 use crate::ring_wire::{self, RingIncoming};
@@ -71,6 +71,9 @@ pub struct Link {
     done: HashSet<EventId>,
     /// Which finished leases and ring edges this link writes up as outcomes.
     outcomes: PublishOutcomes,
+    /// Whether the instance answers an offer or a take sent again with what its first copy
+    /// made, so a run may send one again (#115).
+    repeats: Repeats,
 }
 
 impl std::fmt::Debug for Link {
@@ -101,6 +104,7 @@ impl Link {
             since: Timestamp::from(since),
             done: HashSet::new(),
             outcomes: PublishOutcomes::default(),
+            repeats: Repeats::default(),
         })
     }
 
@@ -123,6 +127,7 @@ impl Link {
             since: Timestamp::from(0),
             done: HashSet::new(),
             outcomes: PublishOutcomes::default(),
+            repeats: Repeats::default(),
         }
     }
 
@@ -131,6 +136,20 @@ impl Link {
     pub fn with_outcomes(mut self, outcomes: PublishOutcomes) -> Self {
         self.outcomes = outcomes;
         self
+    }
+
+    /// Sets whether the instance answers an offer or a take sent again with what its first copy
+    /// made ([`crate::config::InstanceConfig::repeats`]). A link starts with
+    /// [`Repeats::Once`]: each offer or take goes once.
+    pub fn with_repeats(mut self, repeats: Repeats) -> Self {
+        self.repeats = repeats;
+        self
+    }
+
+    /// As [`Link::with_repeats`], for a link already made: the daemon sets it before each step
+    /// from what the instance's info event last said.
+    pub fn set_repeats(&mut self, repeats: Repeats) {
+        self.repeats = repeats;
     }
 
     /// Signs `builder` with our liquidity identity and publishes it. For outcomes.
@@ -399,7 +418,7 @@ pub async fn step_seller(
     // What the state owes goes out again when no relay took it, and also when a relay did but
     // the lease has not moved on for a while: the instance may have been down when it came, and
     // then never reads it (#72).
-    if run.unsent() || run.send_again_due(now) {
+    if run.unsent() || run.send_again_due(now, link.repeats()) {
         match run.pending() {
             Ok(owed) => {
                 if send_all(link, &owed, &mut report).await {
@@ -586,5 +605,15 @@ impl Link {
     /// Which finished leases and ring edges this link writes up as outcomes.
     pub fn outcomes(&self) -> PublishOutcomes {
         self.outcomes
+    }
+
+    /// Whether a run may send its offer or its take to the instance again ([`Repeats`]).
+    pub fn repeats(&self) -> Repeats {
+        self.repeats
+    }
+
+    /// The instance this link talks to.
+    pub fn instance(&self) -> PublicKey {
+        self.instance
     }
 }

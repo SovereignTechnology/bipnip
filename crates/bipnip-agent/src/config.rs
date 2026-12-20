@@ -21,7 +21,8 @@
 //! [[instance]]                        # a bipnip instance to trade on; may appear more than once
 //! pubkey = "npub1…"                   # its Nostr key, npub or hex
 //! pow = 0                             # optional: proof of work, in bits. Left out, it is read
-//!                                     # from the instance's own info event.
+//!                                     # from the instance's own info event. That event also
+//!                                     # says whether an offer or a take may go to it twice.
 //!
 //! [policy]                            # what the daemon may do unasked; every limit defaults to 0
 //! max_fee_per_lease_sat = 0
@@ -86,6 +87,48 @@ pub struct InstanceConfig {
     pub pubkey: PublicKey,
     /// Proof of work the instance asks for on messages, in bits.
     pub pow: u8,
+    /// The liquidity revision the instance's newest info event advertises; `None` when the
+    /// event has none or could not be read.
+    pub liquidity_revision: Option<u32>,
+}
+
+impl InstanceConfig {
+    /// Whether a run may send its offer or its take to this instance again ([`Repeats`]).
+    pub fn repeats(&self) -> Repeats {
+        Repeats::from_revision(self.liquidity_revision)
+    }
+}
+
+/// The first liquidity revision (the `liquidity_revision` tag of an instance's info event,
+/// kind 38385) whose instance answers a `lease-offer`, `ring-offer` or `take-ring-slot` sent
+/// again with what its first copy made: the same order or the same seat.
+pub const REPEATS_ANSWERED_FROM_REVISION: u32 = 1;
+
+/// Whether an instance answers an offer or a take sent again with what its first copy made
+/// (#115). Only then does a run send its `lease-offer`, `ring-offer` or `take-ring-slot` again
+/// after a wait with no answer. An instance that reads each copy as a new request would make a
+/// second order or take a second seat, so to any other instance each goes once: one that
+/// reached a relay while the instance was down is then lost, as before #76, and the run ends
+/// unanswered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Repeats {
+    /// The instance does not say it answers a repeat, or its info event could not be read:
+    /// an offer or a take goes once.
+    #[default]
+    Once,
+    /// The instance advertises a revision that answers a repeat with what its first copy made.
+    Answered,
+}
+
+impl Repeats {
+    /// [`Repeats::Answered`] for [`REPEATS_ANSWERED_FROM_REVISION`] or later, otherwise
+    /// [`Repeats::Once`].
+    pub fn from_revision(revision: Option<u32>) -> Self {
+        match revision {
+            Some(revision) if revision >= REPEATS_ANSWERED_FROM_REVISION => Repeats::Answered,
+            _ => Repeats::Once,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -481,6 +524,24 @@ macaroon = "/tmp/a.macaroon"
         ] {
             assert!(Config::parse(&bad).is_err(), "{why}");
         }
+    }
+
+    /// Only an instance that advertises revision 1 or later answers an offer or a take sent
+    /// again with what its first copy made (#115); no revision means each goes once.
+    #[test]
+    fn repeats_only_from_the_revision_that_answers_them() {
+        assert_eq!(Repeats::from_revision(None), Repeats::Once);
+        assert_eq!(Repeats::from_revision(Some(0)), Repeats::Once);
+        assert_eq!(Repeats::from_revision(Some(1)), Repeats::Answered);
+        assert_eq!(Repeats::from_revision(Some(7)), Repeats::Answered);
+        assert_eq!(Repeats::default(), Repeats::Once);
+        let instance = |liquidity_revision| InstanceConfig {
+            pubkey: nostr_sdk::prelude::Keys::generate().public_key(),
+            pow: 0,
+            liquidity_revision,
+        };
+        assert_eq!(instance(None).repeats(), Repeats::Once);
+        assert_eq!(instance(Some(1)).repeats(), Repeats::Answered);
     }
 
     #[test]
