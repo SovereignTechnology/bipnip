@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::BuyerLease;
 use super::run::{BuyerRun, SellerRun};
+use crate::held::HeldChannels;
 use crate::secretfile::{self, SecretFileError};
 
 /// Why lease state was not stored or loaded. Never carries a preimage.
@@ -76,6 +77,8 @@ pub struct Loaded {
 #[derive(Debug, Clone)]
 pub struct LeaseStore {
     dir: PathBuf,
+    /// The channels the runs hold: each load adds those of the runs it loads (#124).
+    held: HeldChannels,
 }
 
 impl LeaseStore {
@@ -84,7 +87,20 @@ impl LeaseStore {
         secretfile::create_private_dir(dir).map_err(StoreError::File)?;
         Ok(LeaseStore {
             dir: dir.to_path_buf(),
+            held: HeldChannels::default(),
         })
+    }
+
+    /// The store, keeping what its runs hold in `held`: one set for every run stepped beside
+    /// another, rings too (#124).
+    pub fn with_held(mut self, held: HeldChannels) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// What the runs hold: a run is given it before each step.
+    pub fn held(&self) -> &HeldChannels {
+        &self.held
     }
 
     /// Stores a seller's run, replacing its earlier state.
@@ -179,7 +195,12 @@ impl LeaseStore {
             };
             if let Some(key) = stem.strip_prefix("seller-") {
                 match SellerRun::from_json(&json) {
-                    Ok(run) if run.store_key() == key => loaded.sellers.push(run),
+                    Ok(run) if run.store_key() == key => {
+                        if let Some(outpoint) = run.funding_outpoint() {
+                            self.held.hold_opened(outpoint);
+                        }
+                        loaded.sellers.push(run);
+                    }
                     Ok(_) => loaded.problems.push((name, misnamed())),
                     Err(e) => loaded.problems.push((name, e)),
                 }
@@ -187,7 +208,12 @@ impl LeaseStore {
                 let run = BuyerLease::load(&self.dir.join(format!("buyer-{key}.lease")))
                     .and_then(|lease| BuyerRun::from_json(&json, lease));
                 match run {
-                    Ok(run) if run.store_key() == key => loaded.buyers.push(run),
+                    Ok(run) if run.store_key() == key => {
+                        if let Some(outpoint) = run.funding_outpoint() {
+                            self.held.hold_taken(outpoint);
+                        }
+                        loaded.buyers.push(run);
+                    }
                     Ok(_) => loaded.problems.push((name, misnamed())),
                     Err(e) => loaded.problems.push((name, e)),
                 }

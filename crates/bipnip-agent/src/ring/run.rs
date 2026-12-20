@@ -1194,7 +1194,17 @@ impl RingRun {
                             "another channel was already reported to us",
                         ));
                     }
-                    _ => self.in_outpoint = Some(outpoint),
+                    Some(_) => {}
+                    // Nor is one another run of ours holds: one channel is paid for once (#124).
+                    None if self.held.taken_held(&outpoint) => {
+                        return Err(RingRunError::NotOurRing(
+                            "another run of ours holds that channel",
+                        ));
+                    }
+                    None => {
+                        self.held.hold_taken(&outpoint);
+                        self.in_outpoint = Some(outpoint);
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -1358,14 +1368,23 @@ impl RingRun {
             let capacity = ring.terms.capacity_sat;
             // The wait (below) counts from the first look, even one whose node did not answer.
             let seen_open = *self.open_seen_at.get_or_insert(now);
-            let channels = backend.channels_with(&next.to_string()).await?;
-            // A run that stopped after opening and before it was saved finds its channel here.
+            let next_node = next.to_string();
+            let channels = backend.channels_with(&next_node).await?;
+            // While another run's open to the same node is under way, a channel of ours to it that
+            // no run holds yet may be that open's, and the node may refuse an open beside it:
+            // this run neither takes a channel nor opens one until it is over (#124). Read once
+            // the node has answered: an open that ended meanwhile holds its channel.
+            let other_opening = self.held.opening_to(&next_node);
+            // A run that stopped after opening and before it was saved finds its channel here; a
+            // channel another run holds is never its own (#124).
             let already = channels
                 .iter()
                 .find(|channel| {
-                    channel.local_initiator
+                    !other_opening
+                        && channel.local_initiator
                         && channel.capacity_sat == capacity
                         && !self.out_before.contains(&channel.funding_outpoint)
+                        && !self.held.opened_held(&channel.funding_outpoint)
                 })
                 .map(|channel| channel.funding_outpoint.clone());
             // In a ring of two, the next member is also the previous one, and both opening at once
@@ -1397,31 +1416,36 @@ impl RingRun {
             }
             let outpoint = match already {
                 Some(outpoint) => Some(outpoint),
-                None if holds => None,
+                None if holds || other_opening => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
-                    Some(
-                        backend
-                            .open_channel(&OpenRequest {
-                                remote_pubkey: next.to_string(),
-                                remote_addr: address,
-                                capacity_sat: capacity,
-                                announce: ring.terms.announce,
-                                feerate_sat_vb: self.feerate_sat_vb,
-                            })
-                            .await?,
-                    )
+                    let under_way = self.held.opening(&next_node);
+                    let opened = backend
+                        .open_channel(&OpenRequest {
+                            remote_pubkey: next_node.clone(),
+                            remote_addr: address,
+                            capacity_sat: capacity,
+                            announce: ring.terms.announce,
+                            feerate_sat_vb: self.feerate_sat_vb,
+                        })
+                        .await?;
+                    // Held before the open counts as over, with nothing between.
+                    self.held.hold_opened(&opened);
+                    drop(under_way);
+                    Some(opened)
                 }
             };
             match outpoint {
                 Some(outpoint) => {
+                    self.held.hold_opened(&outpoint);
                     self.out_outpoint = Some(outpoint.clone());
                     out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
                 }
-                None => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
+                None if holds => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
+                None => {}
             }
         } else if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
             // The window is over, or the channel opened: the wait holds nothing any more.

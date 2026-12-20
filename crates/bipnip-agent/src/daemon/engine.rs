@@ -35,6 +35,7 @@ use super::reads::Reader;
 use super::session::{self, SessionStore, Signed};
 use crate::binding::make_binding_event;
 use crate::config::{Config, InstanceConfig, InstanceEntry, Repeats};
+use crate::held::HeldChannels;
 use crate::keys::Wallet;
 use crate::lease::cmd::{
     self as lease_cmd, OfferParams, RESUME_LOOKBACK_SECS, Session, TakeParams, unix_now,
@@ -584,8 +585,10 @@ impl Engine {
         backend: Box<dyn LightningBackend>,
         log: Box<dyn FnMut(String)>,
     ) -> Result<Self, String> {
-        let leases = lease_cmd::store(&config)?;
-        let rings = ring_cmd::store(&config)?;
+        // Lease and ring runs are stepped side by side: one set of the channels they hold (#124).
+        let held = HeldChannels::default();
+        let leases = lease_cmd::store(&config)?.with_held(held.clone());
+        let rings = ring_cmd::store(&config)?.with_held(held);
         let policy = PolicyStore::open(&config.policy_dir()).map_err(|e| e.to_string())?;
         let sessions = SessionStore::open(&config.sessions_dir()).map_err(|e| e.to_string())?;
         let identity = wallet.liquidity().map_err(|e| e.to_string())?.public_key();

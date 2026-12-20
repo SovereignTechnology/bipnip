@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use bipnip_ln::{LightningBackend, OpenRequest, PaymentState};
 
 use super::{NOW, SELLER, Stage, to_instance};
+use crate::held::HeldChannels;
 use crate::lease::BuyerLease;
 use crate::lease::run::{BuyerRun, BuyerState, SellerRun, SellerState};
 use crate::lease::store::{LeaseStore, StoreError};
@@ -403,4 +404,30 @@ async fn finished_runs_are_put_away_once_they_are_old_and_nothing_is_deleted() {
             .expect("pass")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_store_holds_the_channels_of_the_runs_it_loads() {
+    // #124: a run taken up again, or stepped beside others, must not take a channel a stored run
+    // holds. Loading the runs holds their channels: the seller's as opened by our node, the
+    // buyer's as opened to it.
+    let stage = Stage::new();
+    let path = dir("held");
+    let store = LeaseStore::open(&path).expect("store");
+    let (seller, buyer) = stage.opened().await;
+    let outpoint = seller.funding_outpoint().expect("opened").to_string();
+    assert_eq!(buyer.funding_outpoint(), Some(outpoint.as_str()));
+    store.save_seller(&seller).expect("save");
+    store.save_buyer(&buyer).expect("save");
+
+    let held = HeldChannels::default();
+    let loaded = LeaseStore::open(&path)
+        .expect("store")
+        .with_held(held.clone())
+        .load()
+        .expect("load");
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    assert!(held.opened_held(&outpoint), "the seller's");
+    assert!(held.taken_held(&outpoint), "the buyer's");
+    assert!(!HeldChannels::default().opened_held(&outpoint));
 }

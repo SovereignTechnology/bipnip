@@ -565,6 +565,11 @@ pub async fn resume(
     let instance = &session.instance().await?;
     let store = store(config)?;
     let loaded = store.load().map_err(|e| e.to_string())?;
+    // Ring runs are not stepped here, but the channels they hold are still theirs (#124).
+    crate::ring::cmd::store(config)?
+        .with_held(store.held().clone())
+        .load()
+        .map_err(|e| format!("ring runs: {e}"))?;
     for (file, why) in &loaded.problems {
         say(format!("refused {file}: {why}"));
     }

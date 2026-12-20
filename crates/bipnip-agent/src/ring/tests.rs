@@ -3293,3 +3293,36 @@ async fn a_member_refuses_a_channel_reported_to_it_that_another_run_holds() {
     }
     assert_eq!(runs[1].taken_outpoint(), Some(own.as_str()));
 }
+
+#[tokio::test]
+async fn a_ring_store_holds_the_channels_of_the_runs_it_loads() {
+    // #124: the channel a member opened to the next is held as ours, the one reported to it as
+    // opened to us.
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-rings-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    runs[1]
+        .tick(&table.members[1].node, NOW + 10)
+        .await
+        .expect("tick");
+    let ours = runs[1].opened_outpoint().expect("opened").to_string();
+    let theirs = table.channel(0, 1, CAPACITY).await;
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &theirs))
+        .await
+        .expect("report");
+    store.save(&runs[1]).expect("save");
+
+    let held = HeldChannels::default();
+    RingStore::open(&dir)
+        .expect("store")
+        .with_held(held.clone())
+        .load()
+        .expect("load");
+    assert!(held.opened_held(&ours) && held.taken_held(&theirs));
+    assert!(!held.opened_held(&theirs) && !held.taken_held(&ours));
+}

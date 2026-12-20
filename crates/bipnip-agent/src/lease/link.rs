@@ -414,6 +414,7 @@ pub async fn step_seller(
     store: &LeaseStore,
     now: u64,
 ) -> Result<StepReport, StoreError> {
+    run.set_held(store.held().clone());
     let mut report = StepReport::default();
     // What the state owes goes out again when no relay took it, and also when a relay did but
     // the lease has not moved on for a while: the instance may have been down when it came, and
@@ -512,6 +513,7 @@ pub async fn step_buyer(
     store: &LeaseStore,
     now: u64,
 ) -> Result<StepReport, StoreError> {
+    run.set_held(store.held().clone());
     let mut report = StepReport::default();
     if run.unsent() {
         match run.pending(backend).await {

@@ -89,6 +89,7 @@ pub async fn step(
     store: &RingStore,
     now: u64,
 ) -> Result<StepReport, StoreError> {
+    run.set_held(store.held().clone());
     let mut report = StepReport::default();
     if !run.unsent().is_empty() {
         let owed = run.unsent().to_vec();

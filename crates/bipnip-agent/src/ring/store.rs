@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::run::RingRun;
+use crate::held::HeldChannels;
 use crate::lease::store::{StoreError, old_enough, put_away};
 use crate::secretfile::{self, SecretFileError};
 
@@ -21,6 +22,8 @@ pub struct Loaded {
 #[derive(Debug, Clone)]
 pub struct RingStore {
     dir: PathBuf,
+    /// The channels the runs hold: each load adds those of the runs it loads (#124).
+    held: HeldChannels,
 }
 
 impl RingStore {
@@ -29,7 +32,20 @@ impl RingStore {
         secretfile::create_private_dir(dir).map_err(StoreError::File)?;
         Ok(RingStore {
             dir: dir.to_path_buf(),
+            held: HeldChannels::default(),
         })
+    }
+
+    /// The store, keeping what its runs hold in `held`: one set for every run stepped beside
+    /// another, leases too (#124).
+    pub fn with_held(mut self, held: HeldChannels) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// What the runs hold: a run is given it before each step.
+    pub fn held(&self) -> &HeldChannels {
+        &self.held
     }
 
     /// Stores a run, replacing its earlier state.
@@ -81,7 +97,15 @@ impl RingStore {
                 .map_err(StoreError::File)
                 .and_then(|json| RingRun::from_json(&json));
             match run {
-                Ok(run) if run.store_key() == key => loaded.runs.push(run),
+                Ok(run) if run.store_key() == key => {
+                    if let Some(outpoint) = run.opened_outpoint() {
+                        self.held.hold_opened(outpoint);
+                    }
+                    if let Some(outpoint) = run.taken_outpoint() {
+                        self.held.hold_taken(outpoint);
+                    }
+                    loaded.runs.push(run);
+                }
                 Ok(_) => loaded.problems.push((
                     name,
                     StoreError::Corrupt("the file name is not this run's key".into()),

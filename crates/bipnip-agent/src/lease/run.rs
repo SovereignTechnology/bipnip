@@ -451,6 +451,16 @@ fn parsed_json<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, StoreError> {
     serde_json::from_str(json).map_err(|e| StoreError::Corrupt(e.to_string()))
 }
 
+/// What a seller's run finds of the channel it opened ([`SellerRun::already_opened`]).
+enum OwnChannel {
+    /// This channel.
+    Found(String),
+    /// No such channel.
+    Nothing,
+    /// It cannot tell: another run's open to the same node is under way.
+    Unknown,
+}
+
 impl SellerRun {
     /// Starts by offering `offer` on `instance`. Returns the run and the offer message to send.
     /// `trade_index` says which of the wallet's lease trade keys this run talks under; it is
@@ -628,25 +638,35 @@ impl SellerRun {
     }
 
     /// The channel this lease already opened, if our node has one: to the buyer, funded by us,
-    /// of the contract's capacity, and not among the channels noted before opening.
+    /// of the contract's capacity, not among the channels noted before opening, and held by no
+    /// other run (#124). While another run's open to the buyer is under way, a channel no run
+    /// holds yet may be that open's: the answer is then [`OwnChannel::Unknown`].
     async fn already_opened(
         &self,
         lease: &SellerLease,
         backend: &dyn LightningBackend,
-    ) -> Result<Option<String>, RunError> {
+    ) -> Result<OwnChannel, RunError> {
         let contract = lease.contract();
+        let buyer = contract.buyer_node.to_string();
         let channels = backend
-            .channels_with(&contract.buyer_node.to_string())
+            .channels_with(&buyer)
             .await
             .map_err(LeaseStepError::from)?;
+        // Read once the node has answered: an open that ended meanwhile holds its channel.
+        if self.held.opening_to(&buyer) {
+            return Ok(OwnChannel::Unknown);
+        }
         Ok(channels
             .into_iter()
             .find(|channel| {
                 channel.local_initiator
                     && channel.capacity_sat == contract.terms.capacity_sat
                     && !self.channels_before.contains(&channel.funding_outpoint)
+                    && !self.held.opened_held(&channel.funding_outpoint)
             })
-            .map(|channel| channel.funding_outpoint))
+            .map_or(OwnChannel::Nothing, |channel| {
+                OwnChannel::Found(channel.funding_outpoint)
+            }))
     }
 
     /// True when our node knows this run's channel as closing or closed (#85). A node that cannot
@@ -1084,14 +1104,22 @@ impl SellerRun {
                 // buyer gets its payment back.
                 let lease = self.lease.clone().ok_or(RunError::OutOfOrder("no lease"))?;
                 match self.already_opened(&lease, backend).await? {
-                    Some(outpoint) => {
+                    OwnChannel::Found(outpoint) => {
+                        self.held.hold_opened(&outpoint);
                         self.outpoint = Some(outpoint);
                         self.state = SellerState::Opened;
                         self.canceled_by_instance = true;
                     }
-                    None => {
+                    OwnChannel::Nothing => {
                         lease.cancel(backend).await?;
                         self.state = SellerState::Canceled;
+                    }
+                    // The cancel is read again at a later step, once the other open is over
+                    // (#124): until then nothing tells whether our open went through.
+                    OwnChannel::Unknown => {
+                        return Err(RunError::OutOfOrder(
+                            "another open to the buyer is under way",
+                        ));
                     }
                 }
                 Ok(Vec::new())
@@ -1149,7 +1177,12 @@ impl SellerRun {
                 // A channel our node has for this lease is found at every look, during a wait too:
                 // an open can fund the channel and still come back as an error (an answer lost).
                 // One look decides both, so they cannot disagree.
-                let existing = self.already_opened(&lease, backend).await?;
+                let existing = match self.already_opened(&lease, backend).await? {
+                    OwnChannel::Found(outpoint) => Some(outpoint),
+                    OwnChannel::Nothing => None,
+                    // Looked at again once the other open is over (#124).
+                    OwnChannel::Unknown => return Ok(Vec::new()),
+                };
                 if existing.is_none()
                     && (lease.given_back(backend).await? || lease.lock_running_out(backend).await?)
                 {
@@ -1165,12 +1198,24 @@ impl SellerRun {
                         if self.open_wait.is_some_and(|(until, _)| now < until) {
                             return Ok(Vec::new());
                         }
+                        // One open to a node at a time: what another run's open gives is its
+                        // own, and a node may refuse an open beside one under way (#124).
+                        let buyer = lease.contract().buyer_node.to_string();
+                        if self.held.opening_to(&buyer) {
+                            return Ok(Vec::new());
+                        }
+                        let under_way = self.held.opening(&buyer);
                         let attempt = std::time::Instant::now();
                         match lease
                             .open(backend, self.buyer_addr.clone(), self.config.feerate_sat_vb)
                             .await
                         {
-                            Ok(outpoint) => outpoint,
+                            Ok(outpoint) => {
+                                // Held before the open counts as over, with nothing between.
+                                self.held.hold_opened(&outpoint);
+                                drop(under_way);
+                                outpoint
+                            }
                             Err(e) => {
                                 // The wait counts from the refusal: the open itself can take a
                                 // while after `now` was read.
@@ -1185,6 +1230,7 @@ impl SellerRun {
                         }
                     }
                 };
+                self.held.hold_opened(&outpoint);
                 self.open_wait = None;
                 self.state = SellerState::Opened;
                 self.outpoint = Some(outpoint.clone());
@@ -1978,6 +2024,13 @@ impl BuyerRun {
                         "the channel existed before this lease".into(),
                     )));
                 }
+                // Nor is one another run of ours holds: one channel is paid for once (#124).
+                if self.held.taken_held(&outpoint) {
+                    return Err(RunError::Step(LeaseStepError::Channel(
+                        "another run of ours holds that channel".into(),
+                    )));
+                }
+                self.held.hold_taken(&outpoint);
                 self.outpoint = Some(outpoint);
                 self.state = BuyerState::Verifying;
                 Ok(Vec::new())
