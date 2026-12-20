@@ -507,8 +507,9 @@ macaroon = "/tmp/a.macaroon"
 
     #[test]
     fn parses_the_instance() {
-        // The x of secp256k1's generator point: public, not a secret.
-        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"; // gitleaks:allow
+        // A fresh key's x-only hex: a literal one reads as an API key to the secret scanner.
+        let key = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+        let key = key.as_str();
         let text = format!("{GOOD}\n[instance]\npubkey = \"{key}\"\npow = 12\n");
         let c = Config::parse(&text).expect("parses");
         let [instance] = c.instances.as_slice() else {
