@@ -331,8 +331,17 @@ async fn close_steps(
             println!("  not supported by {side}'s backend ({why}); skipped");
             continue;
         }
-        until(&format!("{side} knows the channel closed"), 120, || async {
-            matches!(node.closed_channel(peer, &second).await, Ok(Some(_)))
+        // A mutual close not done within the close command's 60 s becomes a unilateral one,
+        // which can reach the mempool after the blocks above: keep mining while waiting, one
+        // block every 10 s (#121).
+        let mut polls = 0u32;
+        until(&format!("{side} knows the channel closed"), 120, || {
+            polls += 1;
+            if polls.is_multiple_of(10) {
+                mine(1);
+            }
+            let second = second.clone();
+            async move { matches!(node.closed_channel(peer, &second).await, Ok(Some(_))) }
         })
         .await;
         let seen = node
