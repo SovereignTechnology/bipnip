@@ -199,6 +199,7 @@ dependencies = [
  "async-trait",
  "bip39",
  "bipnip-ln",
+ "futures-util",
  "getrandom 0.3.4",
  "libc",
  "lightning-invoice",
