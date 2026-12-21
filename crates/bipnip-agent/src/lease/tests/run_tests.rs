@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret};
 use crate::config::Repeats;
+use crate::held::HeldChannels;
 use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
     SellerConfig, SellerRun, SellerState, TakeRequest,
@@ -132,6 +133,32 @@ impl Stage {
         }
     }
 
+    /// Another lease beside this one: the same seller and buyer nodes and the same offer, under
+    /// an order of its own.
+    fn beside(&self) -> Self {
+        let node = |of: &Node| Node {
+            world: self.world.clone(),
+            secret: of.secret,
+            network: of.network,
+        };
+        Stage {
+            seller_node: node(&self.seller_node),
+            buyer_node: node(&self.buyer_node),
+            world: self.world.clone(),
+            instance: self.instance.clone(),
+            seller: Agent {
+                identity: self.seller.identity.clone(),
+                trade: Keys::generate(),
+            },
+            buyer: Agent {
+                identity: self.buyer.identity.clone(),
+                trade: Keys::generate(),
+            },
+            offer: self.offer.clone(),
+            order_id: Uuid::new_v4(),
+        }
+    }
+
     fn instance_key(&self) -> PublicKey {
         self.instance.public_key()
     }
@@ -236,8 +263,13 @@ impl Stage {
     /// Both runs with the take accepted and the trade keys exchanged; the seller's invoice
     /// message is not delivered yet.
     async fn taken(&self) -> (SellerRun, BuyerRun, Message) {
+        self.taken_with(self.take_request()).await
+    }
+
+    /// As [`Stage::taken`], for this take.
+    async fn taken_with(&self, request: TakeRequest) -> (SellerRun, BuyerRun, Message) {
         let mut seller = self.offered().await;
-        let (mut buyer, take) = self.take(self.take_request()).await;
+        let (mut buyer, take) = self.take(request).await;
         let invoice = to_instance(self.to_seller(&mut seller, &take).await.expect("take"));
         assert_eq!(seller.state(), SellerState::Invoiced);
         // Sent twice: a repeated key is fine, a changed one is not.
@@ -882,6 +914,42 @@ async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock
             .is_empty()
     );
     assert_eq!(buyer.state(), BuyerState::Canceled);
+}
+
+#[tokio::test]
+async fn a_seller_gives_the_payment_back_before_its_lock_runs_out_while_another_open_is_under_way()
+{
+    // #124 (CodeRabbit on #123): while another run's open to the same buyer is under way, the
+    // seller cannot tell whether a channel there is its own. Its deadline does not wait for that:
+    // the payment goes back, and the look once the other open is over ends the run.
+    let stage = Stage::new();
+    let held = HeldChannels::default();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    seller.set_held(held.clone());
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opening);
+    let expiry = 400;
+    stage.lock_expires_at(&buyer, expiry);
+    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+
+    let other = held.opening(&stage.buyer_node.id());
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(
+        stage.hold_state(&buyer).await,
+        HoldState::Canceled,
+        "given back"
+    );
+    assert_eq!(
+        seller.state(),
+        SellerState::Opening,
+        "until a look can tell"
+    );
+    drop(other);
+    assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert_eq!(stage.channels(), 0);
 }
 
 #[tokio::test]
@@ -2870,4 +2938,269 @@ async fn a_seller_takes_no_word_that_it_is_owed_a_bond_it_never_asked_for() {
         .await;
     assert!(matches!(forged, Err(RunError::Sender)), "{forged:?}");
     assert_eq!(seller.bond_status(), "-");
+}
+
+#[tokio::test]
+async fn a_seller_never_takes_another_runs_channel_to_the_same_buyer_for_its_own() {
+    // #124: two leases of one capacity, from one seller to one buyer, whose payments lock in one
+    // round. Both runs note their channels with the buyer before either is open. Then the first
+    // opens, and the second looks after it: the first one's channel is new to it, ours, and of
+    // its capacity, but it is not its own.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+    let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+    one.set_held(held.clone());
+    two.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    let node = &first.seller_node;
+    assert!(one.tick(node, NOW).await.expect("tick").is_empty());
+    assert!(two.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(
+        (one.state(), two.state()),
+        (SellerState::Opening, SellerState::Opening)
+    );
+
+    assert_eq!(one.tick(node, NOW).await.expect("tick").len(), 1);
+    assert_eq!(two.tick(node, NOW).await.expect("tick").len(), 1);
+    assert_eq!(
+        (one.state(), two.state()),
+        (SellerState::Opened, SellerState::Opened)
+    );
+    assert_eq!(first.channels(), 2, "each run opened a channel of its own");
+    assert_ne!(one.funding_outpoint(), two.funding_outpoint());
+}
+
+#[tokio::test]
+async fn a_seller_looks_for_its_channel_only_once_no_other_open_to_the_buyer_is_under_way() {
+    // #124: while another run's open to the same buyer is under way, a channel of ours to it
+    // that no run holds yet may be that open's. The run looks again later, and opens nothing
+    // beside it.
+    let stage = Stage::new();
+    let held = HeldChannels::default();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    seller.set_held(held.clone());
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    let theirs = stage
+        .seller_node
+        .open_channel(&OpenRequest {
+            remote_pubkey: stage.buyer_node.id(),
+            remote_addr: None,
+            capacity_sat: 2_000_000,
+            announce: true,
+            feerate_sat_vb: 2,
+        })
+        .await
+        .expect("another run's channel");
+    let under_way = held.opening(&stage.buyer_node.id());
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opening);
+    assert_eq!(stage.channels(), 1, "nothing opened beside the other open");
+
+    // The other open ends and its run holds the channel: this run opens its own.
+    held.hold_opened(&theirs);
+    drop(under_way);
+    assert_eq!(seller.tick(node, NOW).await.expect("tick").len(), 1);
+    assert_eq!(stage.channels(), 2);
+    assert_ne!(seller.funding_outpoint(), Some(theirs.as_str()));
+}
+
+#[tokio::test]
+async fn a_buyer_never_pays_for_a_channel_another_of_its_leases_holds() {
+    // #124: a seller reports one channel for two leases from the same buyer. The buyer pays for
+    // it once: the lease that verifies it first holds it, and the other waits for a channel of
+    // its own.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+    let (two, mut two_buyer, two_invoice) = second.taken().await;
+    one_buyer.set_held(held.clone());
+    two_buyer.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    let report = first.open(&mut one).await;
+    first
+        .to_buyer(&mut one_buyer, &report)
+        .await
+        .expect("report");
+    let outpoint = one.funding_outpoint().expect("opened").to_string();
+    let contract = two.contract().expect("taken");
+    let again = lease_wire::channel_opened(second.order_id, contract, &outpoint).expect("report");
+    second
+        .to_buyer(&mut two_buyer, &again)
+        .await
+        .expect("a report alone holds nothing");
+    assert_eq!(two_buyer.state(), BuyerState::Verifying);
+
+    first.confirm(&one);
+    let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    assert_eq!(one_buyer.state(), BuyerState::Released);
+    let out = two_buyer.tick(&second.buyer_node, NOW).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(two_buyer.state(), BuyerState::Verifying);
+    assert_eq!(
+        two_buyer.waiting_on(),
+        Some("another run of ours holds that channel")
+    );
+}
+
+#[tokio::test]
+async fn a_report_that_fails_the_buyers_check_holds_no_channel() {
+    // #124 (CodeRabbit on #123): for one lease, an instance reports the channel of another lease
+    // of ours that does not fit it. The buyer's check refuses it, and the report leaves nothing
+    // held: the lease the channel is for still verifies it and pays for it.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    // The first lease is for more capacity than the second's channel has.
+    let mut request = first.take_request();
+    request.terms = first.offer.terms_for(3_000_000).expect("terms");
+    let (one, mut one_buyer, one_invoice) = first.taken_with(request).await;
+    let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+    one_buyer.set_held(held.clone());
+    two_buyer.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    let report = second.open(&mut two).await;
+    let outpoint = two.funding_outpoint().expect("opened").to_string();
+    second.confirm(&two);
+
+    let wrong =
+        lease_wire::channel_opened(first.order_id, one.contract().expect("taken"), &outpoint)
+            .expect("report");
+    first
+        .to_buyer(&mut one_buyer, &wrong)
+        .await
+        .expect("report");
+    let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(one_buyer.state(), BuyerState::Verifying);
+    assert!(
+        one_buyer
+            .waiting_on()
+            .is_some_and(|why| why.contains("below the agreed")),
+        "{:?}",
+        one_buyer.waiting_on()
+    );
+    assert!(!held.taken_held(&outpoint));
+
+    second
+        .to_buyer(&mut two_buyer, &report)
+        .await
+        .expect("the channel's own report");
+    let out = two_buyer.tick(&second.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    assert_eq!(two_buyer.state(), BuyerState::Released);
+    assert!(held.taken_held(&outpoint));
+}
+
+#[tokio::test]
+async fn a_halted_seller_settles_its_lost_open_by_a_look_alone() {
+    // #124 (CodeRabbit on #123): a run the engine halted (it could not be saved) moves nothing
+    // more, but an open of its own that lost its answer must not keep other runs off the buyer's
+    // node until a restart. A look at our node alone settles it: the channel is held as that
+    // run's, and nothing is recorded, sent or opened.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+    let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+    one.set_held(held.clone());
+    two.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    for (seller, stage) in [(&mut one, &first), (&mut two, &second)] {
+        let out = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+        assert!(out.is_empty());
+    }
+    first.world.lock().expect("world").lose_open_answers = 1;
+    assert!(one.tick(&first.seller_node, NOW).await.is_err(), "lost");
+    let lost = first.world.lock().expect("world").channels[0]
+        .outpoint
+        .clone();
+    let buyer = first.buyer_node.id();
+    assert!(held.opening_to(&buyer));
+
+    one.settle_open(&first.seller_node).await;
+    assert!(!held.opening_to(&buyer), "settled");
+    assert!(held.opened_held(&lost), "and its channel held");
+    assert_eq!(one.state(), SellerState::Opening);
+    assert_eq!(one.funding_outpoint(), None);
+    assert_eq!(first.channels(), 1);
+
+    to_instance(two.tick(&second.seller_node, NOW).await.expect("tick"));
+    assert_eq!(first.channels(), 2);
+    assert_ne!(two.funding_outpoint(), Some(lost.as_str()));
+}
+
+#[tokio::test]
+async fn a_seller_whose_open_lost_its_answer_keeps_its_channel_from_other_runs() {
+    // #124 (CodeRabbit on #123): an open funds the channel and comes back as an error. Until that
+    // run looks again, the channel stays its own: another run to the same buyer neither takes it
+    // nor opens beside it.
+    let first = Stage::new();
+    let second = first.beside();
+    let held = HeldChannels::default();
+    let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+    let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+    one.set_held(held.clone());
+    two.set_held(held.clone());
+    first
+        .to_buyer(&mut one_buyer, &one_invoice)
+        .await
+        .expect("invoice");
+    second
+        .to_buyer(&mut two_buyer, &two_invoice)
+        .await
+        .expect("invoice");
+    for (seller, stage) in [(&mut one, &first), (&mut two, &second)] {
+        let out = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+        assert!(out.is_empty());
+        assert_eq!(seller.state(), SellerState::Opening);
+    }
+    first.world.lock().expect("world").lose_open_answers = 1;
+    assert!(one.tick(&first.seller_node, NOW).await.is_err(), "lost");
+    assert_eq!(first.channels(), 1, "the open funded the channel");
+
+    let out = two.tick(&second.seller_node, NOW).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(two.state(), SellerState::Opening);
+    assert_eq!(first.channels(), 1);
+
+    to_instance(one.tick(&first.seller_node, NOW).await.expect("tick"));
+    assert_eq!(one.state(), SellerState::Opened);
+    to_instance(two.tick(&second.seller_node, NOW).await.expect("tick"));
+    assert_eq!(two.state(), SellerState::Opened);
+    assert_eq!(first.channels(), 2);
+    assert_ne!(one.funding_outpoint(), two.funding_outpoint());
 }

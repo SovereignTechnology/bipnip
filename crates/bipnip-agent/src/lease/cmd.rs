@@ -19,7 +19,7 @@ use super::store::LeaseStore;
 use crate::binding::make_binding_event;
 use crate::config::{Config, InstanceConfig};
 use crate::keys::Wallet;
-use crate::{relay, secretfile};
+use crate::{relay, round, secretfile};
 
 /// Name of the file, in the leases directory, that holds the next unused lease trade index.
 const NEXT_TRADE_INDEX_FILE: &str = "next-trade-index";
@@ -445,9 +445,46 @@ fn buyer_done(run: &BuyerRun) -> bool {
 }
 
 fn tell(report: StepReport, say: &mut dyn FnMut(String)) {
-    for problem in report.problems {
-        say(format!("problem: {problem}"));
+    problem_lines(report).into_iter().for_each(say);
+}
+
+/// Says what a resume round's steps had to say, in the order of the runs: each step gives its
+/// lines, `None` for a run already finished, or why its run could not be saved. Gives back
+/// whether any run was stepped, or why the first run that could not be saved could not, once
+/// every other run's lines are said: those steps were taken (CodeRabbit on #123).
+pub(crate) fn say_round(
+    said: impl IntoIterator<Item = Result<Option<Vec<String>>, String>>,
+    say: &mut dyn FnMut(String),
+) -> Result<bool, String> {
+    let mut busy = false;
+    let mut unsaved = None;
+    for said in said {
+        match said {
+            Ok(Some(lines)) => {
+                busy = true;
+                lines.into_iter().for_each(&mut *say);
+            }
+            Ok(None) => {}
+            // The first ends the round; every other one is said, for each needs looking after.
+            Err(e) => match unsaved {
+                None => unsaved = Some(e),
+                Some(_) => say(format!("problem: {e}")),
+            },
+        }
     }
+    match unsaved {
+        Some(e) => Err(e),
+        None => Ok(busy),
+    }
+}
+
+/// A step's problems, as [`tell`] says them.
+pub(crate) fn problem_lines(report: StepReport) -> Vec<String> {
+    report
+        .problems
+        .into_iter()
+        .map(|problem| format!("problem: {problem}"))
+        .collect()
 }
 
 /// Drives a seller's run until it is finished, looking every `poll`: until the lease is active
@@ -528,6 +565,11 @@ pub async fn resume(
     let instance = &session.instance().await?;
     let store = store(config)?;
     let loaded = store.load().map_err(|e| e.to_string())?;
+    // Ring runs are not stepped here, but the channels they hold are still theirs (#124).
+    crate::ring::cmd::store(config)?
+        .with_held(store.held().clone())
+        .hold_channels()
+        .map_err(|e| format!("ring runs: {e}"))?;
     for (file, why) in &loaded.problems {
         say(format!("refused {file}: {why}"));
     }
@@ -549,36 +591,41 @@ pub async fn resume(
             buyers.push((run, link));
         }
     }
+    let store = &store;
     loop {
-        let mut busy = false;
-        for (run, link) in &mut sellers {
+        // Every run at once: one run's node or relay calls hold back no other run's look
+        // (#118). Each reads the clock when its step starts. What the steps have to say is
+        // said after the round, sellers first; a run that cannot be saved then ends the resume.
+        let seller_steps = round::step_each(sellers.iter_mut(), |(run, link)| async move {
             if seller_done(run) {
-                continue;
+                return Ok(None);
             }
-            busy = true;
             let before = run.state();
-            let report = step_seller(run, link, session.backend, &store, unix_now())
+            let report = step_seller(run, link, session.backend, store, unix_now())
                 .await
                 .map_err(|e| e.to_string())?;
-            tell(report, say);
+            let mut lines = problem_lines(report);
             if run.state() != before {
-                say(describe_seller(run));
+                lines.push(describe_seller(run));
             }
-        }
-        for (run, link) in &mut buyers {
+            Ok::<_, String>(Some(lines))
+        });
+        let buyer_steps = round::step_each(buyers.iter_mut(), |(run, link)| async move {
             if buyer_done(run) {
-                continue;
+                return Ok(None);
             }
-            busy = true;
             let before = run.state();
-            let report = step_buyer(run, link, session.backend, &store, unix_now())
+            let report = step_buyer(run, link, session.backend, store, unix_now())
                 .await
                 .map_err(|e| e.to_string())?;
-            tell(report, say);
+            let mut lines = problem_lines(report);
             if run.state() != before {
-                say(describe_buyer(run));
+                lines.push(describe_buyer(run));
             }
-        }
+            Ok::<_, String>(Some(lines))
+        });
+        let (seller_said, buyer_said) = tokio::join!(seller_steps, buyer_steps);
+        let busy = say_round(seller_said.into_iter().chain(buyer_said), say)?;
         if !busy {
             return Ok(());
         }
@@ -590,6 +637,42 @@ pub async fn resume(
 mod tests {
     use super::*;
     use crate::lease::run::{BuyerState, SellerState};
+
+    /// A run that could not be saved ends the resume, but only once every other run of the
+    /// round has said what it had to: those steps were taken, and what they did is on disk
+    /// (CodeRabbit on #123).
+    #[test]
+    fn a_round_says_everything_before_a_save_error_ends_it() {
+        let round = vec![
+            Ok(Some(vec!["first".to_string()])),
+            Ok(None),
+            Err("second cannot be saved".to_string()),
+            Ok(Some(vec![
+                "problem: third".to_string(),
+                "third moved on".to_string(),
+            ])),
+            Err("fourth cannot be saved".to_string()),
+        ];
+        let mut said = Vec::new();
+        let ended = say_round(round, &mut |line| said.push(line));
+        assert_eq!(ended, Err("second cannot be saved".to_string()));
+        // Every other run that could not be saved is said too: each needs looking after.
+        assert_eq!(
+            said,
+            [
+                "first",
+                "problem: third",
+                "third moved on",
+                "problem: fourth cannot be saved"
+            ]
+        );
+        let mut said = Vec::new();
+        assert_eq!(
+            say_round(vec![Ok(None), Ok(None)], &mut |line| said.push(line)),
+            Ok(false)
+        );
+        assert!(said.is_empty());
+    }
 
     #[test]
     fn trade_indexes_are_handed_out_once_each() {
