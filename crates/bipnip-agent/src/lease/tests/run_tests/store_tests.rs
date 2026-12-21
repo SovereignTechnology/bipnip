@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use bipnip_ln::{LightningBackend, OpenRequest, PaymentState};
 
 use super::{NOW, SELLER, Stage, to_instance};
+use crate::held::HeldChannels;
 use crate::lease::BuyerLease;
 use crate::lease::run::{BuyerRun, BuyerState, SellerRun, SellerState};
 use crate::lease::store::{LeaseStore, StoreError};
@@ -403,4 +404,102 @@ async fn finished_runs_are_put_away_once_they_are_old_and_nothing_is_deleted() {
             .expect("pass")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_store_holds_the_channels_of_the_runs_it_loads() {
+    // #124: a run taken up again, or stepped beside others, must not take a channel a stored run
+    // holds. Loading the runs holds their channels: the seller's as opened by our node, the
+    // buyer's as opened to it once it verified it (a report alone holds nothing). A seller that
+    // stopped mid-open may have funded its channel: its open counts as under way until it looks.
+    let stage = Stage::new();
+    let path = dir("held");
+    let store = LeaseStore::open(&path).expect("store");
+    let load = |held: &HeldChannels| {
+        let loaded = LeaseStore::open(&path)
+            .expect("store")
+            .with_held(held.clone())
+            .load()
+            .expect("load");
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        loaded
+    };
+    let buyer_node = stage.buyer_node.id();
+
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opening);
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    let loaded = load(&held);
+    assert!(held.opening_to(&buyer_node), "it may have opened");
+    drop(loaded);
+    assert!(!held.opening_to(&buyer_node), "only while the run is kept");
+
+    let report = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    assert_eq!(buyer.state(), BuyerState::Verifying);
+    let outpoint = seller.funding_outpoint().expect("opened").to_string();
+    store.save_seller(&seller).expect("save");
+    store.save_buyer(&buyer).expect("save");
+    let held = HeldChannels::default();
+    let _loaded = load(&held);
+    assert!(held.opened_held(&outpoint), "the seller's");
+    assert!(!held.taken_held(&outpoint), "not verified yet");
+    assert!(!held.opening_to(&buyer_node));
+
+    stage.confirm(&seller);
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(out.len(), 1, "the preimage");
+    store.save_buyer(&buyer).expect("save");
+    let held = HeldChannels::default();
+    let _loaded = load(&held);
+    assert!(held.opened_held(&outpoint) && held.taken_held(&outpoint));
+    assert!(!HeldChannels::default().opened_held(&outpoint));
+}
+
+#[tokio::test]
+async fn a_store_lends_runs_of_another_kind_its_channels_only() {
+    // #124: `lease resume` and `ring resume` step one kind of run, and the other kind's store
+    // only lends its channels. An open a stored run may have made before it stopped is that
+    // run's to settle, at a look of its own.
+    let stage = Stage::new();
+    let path = dir("lends");
+    let store = LeaseStore::open(&path).expect("store");
+    let lend = |held: &HeldChannels| {
+        LeaseStore::open(&path)
+            .expect("store")
+            .with_held(held.clone())
+            .hold_channels()
+            .expect("holds");
+    };
+    let buyer_node = stage.buyer_node.id();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(
+        seller
+            .tick(&stage.seller_node, NOW)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(seller.state(), SellerState::Opening);
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    lend(&held);
+    assert!(!held.opening_to(&buyer_node), "no open lent");
+
+    to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let outpoint = seller.funding_outpoint().expect("opened").to_string();
+    store.save_seller(&seller).expect("save");
+    let held = HeldChannels::default();
+    lend(&held);
+    assert!(held.opened_held(&outpoint));
 }
