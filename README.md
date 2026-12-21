@@ -220,7 +220,7 @@ Upstream Mostro apps keep working against a `bipnipd` instance for fiat trades.
   `docs/nips/liquidity-rings.md`
 - `docs/executor-api.md`: how channel opens are handed to an executor (the node itself, or
   [vortex-ng](https://github.com/SovereignTechnology/vortex-ng) coinjoins)
-- `docs/security/inherited-issues.md`, `docs/upstream-pins.md`
+- `docs/upstream-watch.md` (+ `scripts/upstream-watch.sh`), `docs/upstream-pins.md`
 
 ## Roadmap
 
