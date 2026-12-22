@@ -75,8 +75,9 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
   stops replacing expired ones a week after the lease ended, so a seller that revoked its binding should bind
   its node again within that week.
 - **What it does not cover:** a node taken over whose owner has not revoked it; a relay that withholds a
-  revocation; and one that is down while another answers, if only it holds the revocation. A relay that is
-  down is left out of the read, or one dead relay would hold every payment. A revocation should go to
+  revocation; and one that is down, or refuses to be asked, while another answers, if only it holds the
+  revocation. Such a relay is left out of the read, or it alone would hold every payment: one that wants a
+  login or a fee refuses every time. One that refuses part-way does hold the payment. A revocation should go to
   every relay the binding went to. Nor does it see past a flood dated to the revocation's own second on a
   relay that gives fewer than 100 events a page, if that relay holds nothing older that names the node: a
   short page of repeats with nothing behind it is taken for all there is.

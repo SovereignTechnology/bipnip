@@ -68,6 +68,8 @@ pub(crate) struct World {
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
+    /// How many payment lookups to fail next, as a node that does not answer.
+    pub(crate) fail_payment_lookups: u32,
 }
 
 pub(crate) struct Node {
@@ -326,7 +328,11 @@ impl LightningBackend for Node {
             .ok_or(BackendError::Rejected("no such payment".into()))
     }
     async fn payment_lookup(&self, hash: &str) -> Result<Option<PaymentState>, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_payment_lookups > 0 {
+            w.fail_payment_lookups -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         Ok(w.payments.get(hash).cloned())
     }
     async fn invoice_state(&self, bolt11: &str) -> Result<bipnip_ln::InvoiceStatus, BackendError> {

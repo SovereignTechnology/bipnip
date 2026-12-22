@@ -13,9 +13,9 @@
 //! A payment held back is reported as one that failed ([`PaymentState::Failed`]), which is what
 //! it is: nothing left the wallet, and the run tries again at a later look. Nothing is ended or
 //! refused here. When no relay answers, or one that does cannot be read to the end, the payment
-//! waits too. A relay that is down is left out while another answers, or one dead relay would
-//! hold every payment ([`relay::Paged::complete`]); so a revocation that only that relay holds is
-//! missed, as is one that a relay withholds.
+//! waits too. A relay that is down or refuses to be asked is left out while another answers, or
+//! that one relay would hold every payment ([`relay::Paged::complete`]); so a revocation that only
+//! it holds is missed, as is one that a relay withholds.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -192,34 +192,44 @@ impl LightningBackend for PayeeCheck<'_> {
         max_fee_msat: u64,
         wait_secs: u32,
     ) -> Result<PaymentState, BackendError> {
-        let node = Bolt11Invoice::from_str(bolt11)
-            .map_err(|_| BackendError::Rejected("that is not an invoice".into()))?
-            .get_payee_pub_key()
-            .to_string();
+        let invoice = Bolt11Invoice::from_str(bolt11)
+            .map_err(|_| BackendError::Rejected("that is not an invoice".into()))?;
+        let node = invoice.get_payee_pub_key().to_string();
+        let mut note = None;
         let mut why = self.held.at(&node, self.now());
         if why.is_none()
             && let Err(refused) = self.ask(&node).await
         {
             self.held
                 .set(&node, self.now().saturating_add(HOLD_SECS), &refused);
-            self.notes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(format!(
-                    "a payment is held back: {refused}; asked again in {HOLD_SECS} s"
-                ));
+            note = Some(format!(
+                "a payment is held back: {refused}; asked again in {HOLD_SECS} s"
+            ));
             why = Some(refused);
         }
-        match why {
-            Some(why) => Ok(PaymentState::Failed {
-                reason: format!("not sent, {why}"),
-            }),
-            None => {
-                self.inner
-                    .pay_invoice(bolt11, max_fee_msat, wait_secs)
-                    .await
+        let Some(why) = why else {
+            return self
+                .inner
+                .pay_invoice(bolt11, max_fee_msat, wait_secs)
+                .await;
+        };
+        // An invoice paid before and asked for again is answered with where that payment stands
+        // ([`LightningBackend::pay_invoice`]): "not sent" would be false. A node that cannot say
+        // is an error, not a payment that failed.
+        let hash = invoice.payment_hash().to_string();
+        match self.inner.payment_lookup(&hash).await? {
+            Some(out @ (PaymentState::InFlight | PaymentState::Succeeded { .. })) => {
+                return Ok(out);
             }
+            None | Some(PaymentState::Failed { .. }) => {}
         }
+        self.notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(note);
+        Ok(PaymentState::Failed {
+            reason: format!("not sent, {why}"),
+        })
     }
 
     // The rest passes through. Each is forwarded, defaults included: a wrapper that answered with
@@ -621,6 +631,55 @@ mod tests {
         // What is not a payment does not wait for the relays.
         check.node_info().await.expect("info");
         check.reconnect(&theirs.id()).await.expect("forwarded");
+    }
+
+    /// A payment that is out is never called unsent, whatever the relays say of its payee now.
+    #[tokio::test]
+    async fn an_invoice_paid_before_is_answered_with_where_its_payment_stands() {
+        let (ours, theirs) = nodes();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let hash = Bolt11Invoice::from_str(&invoice)
+            .expect("invoice")
+            .payment_hash()
+            .to_string();
+        let stands = |state: PaymentState| {
+            let mut world = ours.world.lock().expect("world");
+            world.payments.insert(hash.clone(), state);
+        };
+        // No relay to ask: anything not paid yet is held back.
+        let check = |held: &HeldBack| {
+            PayeeCheck::new(
+                &ours,
+                Client::default(),
+                held.clone(),
+                Network::Regtest,
+                NOW,
+            )
+        };
+        let paid = PaymentState::Succeeded {
+            preimage: "00".repeat(32),
+        };
+        for out in [PaymentState::InFlight, paid] {
+            stands(out.clone());
+            let memory = HeldBack::default();
+            // Asked for the first time, and again while the payee is held back.
+            for _ in 0..2 {
+                let step = check(&memory);
+                assert_eq!(step.pay_invoice(&invoice, 10, 5).await.ok(), Some(out.clone()));
+                assert_eq!(step.notes(), Vec::<String>::new());
+            }
+        }
+        // One that failed is a new payment, and waits.
+        stands(PaymentState::Failed {
+            reason: "no route".into(),
+        });
+        let step = check(&HeldBack::default());
+        assert!(held(&step, &invoice).await.contains("not sent"));
+        assert_eq!(step.notes().len(), 1);
+        // The node cannot say whether it is out: neither can we.
+        ours.world.lock().expect("world").fail_payment_lookups = 1;
+        let step = check(&HeldBack::default());
+        assert!(step.pay_invoice(&invoice, 10, 5).await.is_err());
     }
 
     #[test]

@@ -108,13 +108,14 @@ A payment comes long after that check: hours after a take, or a lease's whole le
 (the upfront share, the completion share, a bond) the buyer's agent asks the relays for the newest statement
 of the node it is about to pay, and pays only if that is a `bind` on the lease's network; for a bond, a
 `bind` to the instance's own key. After a `revoke`, or when no relay answers or one that does cannot be read
-to the end, nothing is paid and the agent looks again later. The lease does not end by it: a seller that
-revoked its binding is paid once its node is bound again, if the invoice is still good then. The completion
-share alone is also paid when the relays hold no statement of the node at all: it is earned by then, and a
-relay that dropped an old event revokes nothing. Not so in a lease with a bond whose seller runs on the
-instance's own node: a payment to that node keeps to the bond's rule, whatever it is for. The share can still
-be lost to a long wait: a seller may bill it eight times and bipnip's agent stops a week after the lease
-ended, so a share held back past the last invoice stays unpaid.
+to the end, nothing is paid and the agent looks again later. (A relay that is down, or refuses to be asked
+at all, counts as one that does not answer; ADR 0004 lists what this look can miss.) The lease does not end
+by it: a seller that revoked its binding is paid once its node is bound again, if the invoice is still good
+then. The completion share alone is also paid when the relays hold no statement of the node at all: it is
+earned by then, and a relay that dropped an old event revokes nothing. Not so in a lease with a bond whose
+seller runs on the instance's own node: a payment to that node keeps to the bond's rule, whatever it is for.
+The share can still be lost to a long wait: a seller may bill it eight times and bipnip's agent stops a week
+after the lease ended, so a share held back past the last invoice stays unpaid.
 
 A seller with no answer to its `lease-offer` sends it again while the offer can be taken: unchanged,
 from the same identity and trade key, under the same request id. An instance that was down when the
