@@ -5,7 +5,8 @@
 //! commands use ([`crate::lease::cmd`], [`crate::ring::cmd`]), stepped by the same step
 //! functions, and saved by the same stores. What the engine adds:
 //!
-//! - one relay query per tick for all runs, handed out by trade key ([`Link::deliver`]);
+//! - one relay query per tick for each instance (and each lease peer a run waits for), handed
+//!   out by trade key ([`Link::deliver`]);
 //! - the policy: a new run is weighed before anything of it is stored or sent, parked when it
 //!   is over a limit, and given a [`Grant`] that the run's node access is then held to
 //!   ([`Guard`]);
@@ -14,7 +15,7 @@
 //! A run started by a one-shot command has no grant. The daemon carries it on as that command
 //! would have: the person who typed it gave it its limits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bipnip_ln::LightningBackend;
@@ -22,7 +23,7 @@ use mostro_core::lease::LeaseContract;
 use mostro_core::node_binding::Action as BindingAction;
 use mostro_core::prelude::Message;
 use mostro_core::rules::Rules;
-use nostr_sdk::prelude::{Client, Event, EventId, Filter, Kind, PublicKey, Timestamp, ToBech32};
+use nostr_sdk::prelude::{Client, Event, EventId, PublicKey, Timestamp, ToBech32};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -129,6 +130,14 @@ impl Run {
             Run::Seller(_) => None,
             Run::Buyer(run) => run.waiting_on(),
             Run::Ring(run) => run.waiting_on(),
+        }
+    }
+
+    /// The lease peer whose message the run waits for, if it waits for one.
+    fn awaited_peer(&self) -> Option<PublicKey> {
+        match self {
+            Run::Seller(run) => run.awaited_peer(),
+            Run::Buyer(_) | Run::Ring(_) => None,
         }
     }
 
@@ -323,6 +332,13 @@ struct Entry {
     halted: Option<String>,
     /// For a run that is only watched: not stepped again before this time (unix seconds).
     next_look: u64,
+}
+
+impl Entry {
+    /// True for a run a round still steps, and so reads messages for.
+    fn steps(&self) -> bool {
+        self.halted.is_none() && !self.run.finished()
+    }
 }
 
 /// What every run's step in a round reads from the engine.
@@ -563,15 +579,6 @@ fn send_line(lines: &Lines, line: String) {
     let _ = lines.try_send(line);
 }
 
-/// True when `event` is addressed to `key` by a `p` tag.
-fn addressed_to(event: &Event, key: &PublicKey) -> bool {
-    let hex = key.to_hex();
-    event.tags.iter().any(|tag| {
-        let tag = tag.as_slice();
-        tag.first().map(String::as_str) == Some("p") && tag.get(1) == Some(&hex)
-    })
-}
-
 async fn step_run(
     run: &mut Run,
     link: &mut Link,
@@ -792,54 +799,55 @@ impl Engine {
         if self.ticks.is_multiple_of(TIDY_EVERY_TICKS) {
             self.tidy(now);
         }
-        let keys: Vec<PublicKey> = self
-            .entries
-            .iter()
-            .filter(|entry| entry.halted.is_none() && !entry.run.finished())
-            .map(|entry| entry.link.trade_pubkey())
-            .collect();
-        if keys.is_empty() {
+        // Whose messages to which of our trade keys: each run's instance's, and a lease peer's
+        // while a run waits for one.
+        let mut wanted: BTreeMap<PublicKey, Vec<PublicKey>> = BTreeMap::new();
+        for entry in self.entries.iter().filter(|entry| entry.steps()) {
+            let authors = std::iter::once(entry.link.instance()).chain(entry.run.awaited_peer());
+            for author in authors {
+                let keys = wanted.entry(author).or_default();
+                keys.push(entry.link.trade_pubkey());
+            }
+        }
+        if wanted.is_empty() {
             // Idle: the status still follows what the instances' info events say.
             self.read_info_if_due().await;
             return;
         }
-        let filter = Filter::new()
-            .kind(Kind::PrivateDirectMessage)
-            .pubkeys(keys)
-            .since(Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS)));
-        // Filters cover every run's trade key over a 3-day window: read in pages, within a
-        // budget, so a hostile relay cannot hand back an unbounded backlog, nor a flood push a
-        // run's answer out of one capped read unnoticed.
-        match relay::fetch_paged(&self.client, filter, relay::PAGE_EVENTS, relay::MAX_PAGES).await {
-            Ok(paged) => {
-                if !paged.complete {
-                    (self.log)(format!(
-                        "problem: relays: more than {} events in the window; nothing ends for want of an answer this round",
-                        relay::PAGE_EVENTS * relay::MAX_PAGES
+        // Over a 3-day window, read in pages, each author's within a budget of its own: a hostile
+        // relay cannot hand back an unbounded backlog, a stranger's flood is never read, and an
+        // instance or a peer that floods us costs only the runs that wait for it.
+        let since = Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS));
+        let mail = relay::fetch_mail(&self.client, wanted, since).await;
+        // Each problem once, not once for every author it struck.
+        let mut problems = BTreeSet::new();
+        for (author, read) in &mail {
+            match read {
+                Ok(paged) if paged.complete => {}
+                Ok(_) => {
+                    problems.insert(format!(
+                        "not all that {} wrote to us could be read; its runs end nothing for want of an answer this round",
+                        author.to_hex()
                     ));
                 }
-                for entry in &mut self.entries {
-                    let key = entry.link.trade_pubkey();
-                    entry.link.deliver(
-                        paged
-                            .events
-                            .iter()
-                            .filter(|event| addressed_to(event, &key))
-                            .cloned()
-                            .collect(),
-                        paged.complete,
-                    );
+                Err(e) => {
+                    problems.insert(e.clone());
                 }
             }
-            Err(e) => {
-                // Nothing read this round, and each run knows it: what waits for a fetch that
-                // worked (an offer's expiry) waits on (#98). The runs still look at the node.
-                (self.log)(format!("problem: relays: {e}"));
-                for entry in &mut self.entries {
-                    entry
-                        .link
-                        .deliver_failed("the relays could not be read this round".into());
-                }
+        }
+        for problem in problems {
+            (self.log)(format!("problem: relays: {problem}"));
+        }
+        for entry in self.entries.iter_mut().filter(|entry| entry.steps()) {
+            let (key, instance) = (entry.link.trade_pubkey(), entry.link.instance());
+            let peer = entry.run.awaited_peer();
+            match relay::mail_for(&mail, &key, &instance, peer.as_ref()) {
+                Ok((events, complete)) => entry.link.deliver(events, complete),
+                // Nothing read for this run this round, and it knows it: what waits for a fetch
+                // that worked (an offer's expiry) waits on (#98). It still looks at the node.
+                Err(_) => entry
+                    .link
+                    .deliver_failed("the relays could not be read this round".into()),
             }
         }
         // Every run at once: one run's node or relay calls hold back no other run's look (#118).

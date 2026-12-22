@@ -19,25 +19,28 @@
 //! daemon's ([`Link::shared`]): the daemon asks the relays once for all of its runs and hands
 //! each link the events addressed to its trade key ([`Link::deliver`]).
 //!
+//! Only messages a run could act on are asked for: its instance's and, while a seller waits for
+//! the preimage, its buyer's ([`Link::listen_to`]). Anyone can address a trade key; what
+//! strangers write to it is never read.
+//!
 //! An answer no relay took is owed, not lost. The run is marked and saved, and the next step
 //! starts by making the message its state implies again and sending that. What is sent twice
 //! does no harm: the instance refuses a step it already recorded, and a run refuses a message
 //! it already handled.
 
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;
 use nostr_sdk::prelude::{
-    Client, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, PublicKey, Timestamp,
+    Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, PublicKey, Timestamp,
 };
 
 use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
-use crate::relay::{MAX_PAGES, PAGE_EVENTS, RELAY_TIMEOUT, connected, fetch_paged};
+use crate::relay::{RELAY_TIMEOUT, connected, fetch_mail, mail_for};
 use crate::ring_wire::{self, RingIncoming};
 
 /// A message a poll found, not handled yet.
@@ -96,6 +99,8 @@ pub struct Link {
     identity: Keys,
     trade: Keys,
     instance: PublicKey,
+    /// The lease peer's trade key, while the run waits for a message only the peer sends.
+    peer: Option<PublicKey>,
     pow: u8,
     since: Timestamp,
     done: DoneSet,
@@ -133,6 +138,7 @@ impl Link {
             identity,
             trade,
             instance,
+            peer: None,
             pow,
             since: Timestamp::from(since),
             done: DoneSet::default(),
@@ -157,6 +163,7 @@ impl Link {
             identity,
             trade,
             instance,
+            peer: None,
             pow,
             since: Timestamp::from(0),
             done: DoneSet::default(),
@@ -221,6 +228,14 @@ impl Link {
         self.read_complete
     }
 
+    /// Sets whose messages this link reads beside its instance's: the lease peer's trade key
+    /// while the run waits for something only the peer sends ([`SellerRun::awaited_peer`]), or
+    /// nobody's. What the peer wrote before it was set is still read, back to the start of the
+    /// link's window.
+    pub fn listen_to(&mut self, peer: Option<PublicKey>) {
+        self.peer = peer;
+    }
+
     /// The trade key this link reads for.
     pub fn trade_pubkey(&self) -> PublicKey {
         self.trade.public_key()
@@ -280,18 +295,19 @@ impl Link {
                 *complete,
             ),
             Source::Own => {
-                let filter = Filter::new()
-                    .kind(Kind::PrivateDirectMessage)
-                    .pubkey(self.trade.public_key())
-                    .since(self.since);
-                let paged = fetch_paged(&self.client, filter, PAGE_EVENTS, MAX_PAGES).await?;
+                let us = self.trade.public_key();
+                let wanted: BTreeMap<_, _> = std::iter::once(self.instance)
+                    .chain(self.peer)
+                    .map(|author| (author, vec![us]))
+                    .collect();
+                let mail = fetch_mail(&self.client, wanted, self.since).await;
+                let (events, complete) = mail_for(&mail, &us, &self.instance, self.peer.as_ref())?;
                 (
-                    paged
-                        .events
+                    events
                         .into_iter()
                         .filter(|event| !self.done.contains(&event.id))
                         .collect(),
-                    paged.complete,
+                    complete,
                 )
             }
         };
@@ -477,6 +493,7 @@ pub async fn step_seller(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
+    link.listen_to(run.awaited_peer());
     match link.poll().await {
         Err(e) => report.problems.push(e),
         Ok(received) => {

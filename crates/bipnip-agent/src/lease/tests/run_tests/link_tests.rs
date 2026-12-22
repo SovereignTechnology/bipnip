@@ -1246,3 +1246,36 @@ fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
     };
     assert!(fine.launch_notes("the take").is_empty());
 }
+
+/// A link reads its instance, and the lease peer while its run waits for one. What anyone else
+/// writes to its trade key is not read, however well formed (AUD-11).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_reads_its_instance_and_the_peer_it_waits_for_and_nobody_else() {
+    let wired = Wired::new("listens").await;
+    let us = wired.stage.seller.trade.public_key();
+    let buyer = wired.stage.buyer.trade.clone();
+    let stranger = Keys::generate();
+    // The same message from all three, which opens for us whoever sent it.
+    let message = wired.instance.peer_key(buyer.public_key());
+    for author in [&wired.instance.keys, &buyer, &stranger] {
+        let event = lease_wire::seal_for_peer(&message, author, us).expect("seal");
+        let sent = wired.instance.client.send_event(&event).await;
+        assert!(!sent.expect("send").success.is_empty());
+    }
+    let mut link = wired.seller_link().await;
+    let instance = wired.stage.instance_key();
+    for (peer, mut authors) in [
+        (None, vec![instance]),
+        (Some(buyer.public_key()), vec![instance, buyer.public_key()]),
+        (None, vec![instance]),
+    ] {
+        link.listen_to(peer);
+        let received = link.poll().await.expect("poll");
+        assert!(link.read_complete());
+        let mut senders: Vec<_> = received.iter().map(|message| message.sender).collect();
+        senders.sort();
+        authors.sort();
+        assert_eq!(senders, authors);
+    }
+    link.close().await;
+}
