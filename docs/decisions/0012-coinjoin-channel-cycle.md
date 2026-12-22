@@ -122,11 +122,14 @@ the accepting peer and the instance's node, with the instance's payout limits ap
 `tools/lnd-spike`). These are LND's answers; the same steps against a real bipnipd and mostro-cli are the
 end-to-end test's.
 
-- LND funds a **private taproot channel** from a transaction built outside it (`psbt_shim` with
-  `no_publish`, then `psbt_verify` with `skip_finalize`; we sign and broadcast). The transaction had three
-  equal P2TR outputs, the funding output one of them, and the channel opened private and stayed out of the
-  graph. This holds for LND's production taproot type (`TAPROOT`, `lncli --channel_type taproot`) and for the
-  older staging one (`SIMPLE_TAPROOT`, `taproot-staging`); vortex-ng uses the production type.
+- LND opens a **private taproot channel** through its PSBT funding shim (`psbt_shim` with `no_publish`, then
+  `psbt_verify` with `skip_finalize`; the transaction is signed and broadcast outside the open). The
+  transaction had three equal P2TR outputs, the funding output one of them, and the channel opened private and
+  stayed out of the graph. The opening node's own wallet built and funded that transaction
+  (`wallet psbt fund`), so this shows the order of the calls, not an open from a transaction the node did not
+  build; vortex-ng's channel-open test has to show that. The same held for LND's production taproot type (`TAPROOT`,
+  `lncli --channel_type taproot`) and for the older staging one (`SIMPLE_TAPROOT`, `taproot-staging`);
+  vortex-ng uses the production type.
 - LND **refuses a public taproot channel** ("taproot channels must be private").
 - A **public anchors channel** funded the same way opened with a P2WSH funding output and was announced.
 - Cancelling before the commitment signatures (`shim_cancel`) leaves nothing pending. After them, abandoning
