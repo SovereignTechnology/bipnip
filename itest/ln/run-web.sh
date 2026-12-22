@@ -244,12 +244,12 @@ host() { # listen address, log name, more flags
   runuser -u bipweb -- /opt/bipnip-web/bipnip-webhost --dist /opt/bipnip-web/dist --listen "$at" "$@" \
     --allow-host "$at" --no-tor --agent-socket "$DOOR_DIR/web.sock" > "$W/$name.log" 2>&1 &
 }
-# The VM's address is not on a tailnet: refused, unless asked for by name.
+# Every address at once (whatever range the VM's own is in): refused, unless asked for by name.
 if timeout 30 runuser -u bipweb -- /opt/bipnip-web/bipnip-webhost --dist /opt/bipnip-web/dist \
-  --listen "$IP:12600" --allow-host "$IP:12600" --no-tor > "$W/host-refused.log" 2>&1; then
-  fail "the web host listened on $IP without --insecure-listen"
+  --listen 0.0.0.0:12600 --allow-host "$IP:12600" --no-tor > "$W/host-refused.log" 2>&1; then
+  fail "the web host listened on every address without --insecure-listen"
 fi
-grep -q -- --insecure-listen "$W/host-refused.log" || fail "the web host did not say why it refused $IP"
+grep -q -- --insecure-listen "$W/host-refused.log" || fail "the web host did not say why it refused 0.0.0.0"
 host "$IP:12600" host-vm --insecure-listen
 host "127.0.0.1:12601" host-loopback
 wait_until 30 grep -q serving "$W/host-vm.log" || fail "the web host did not start"

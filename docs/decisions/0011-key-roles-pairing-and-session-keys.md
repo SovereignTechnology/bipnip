@@ -126,9 +126,9 @@ address without a word. On a LAN, whoever shares the network could change the pa
 session key and use it as described under Consequences.
 
 It now refuses an address that is not loopback, `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, wildcards included,
-unless `--insecure-listen` is given, and warns at every start with that flag. The check reads the address,
-not the interface: `100.64.0.0/10` is also used by some internet providers, so on such a line the operator has
-to know which address is the tailnet's.
+unless `--insecure-listen` is given, and warns whenever it listens somewhere only that flag allows. The check
+reads the address, not the interface: `100.64.0.0/10` is also used by some internet providers, so on such a
+line the operator has to know which address is the tailnet's; an address in that range gets no warning.
 
 Not chosen: TLS in the web host (certificates to issue and renew, and no gain on a tailnet but the page's
 secure context), and a reverse proxy in front of it, which the `Origin` check refuses today (it expects
