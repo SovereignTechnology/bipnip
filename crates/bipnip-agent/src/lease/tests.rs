@@ -77,9 +77,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) fn secret(n: u8) -> SecretKey {
-    let mut b = [0u8; 32];
-    b[31] = n;
-    SecretKey::from_slice(&b).expect("key")
+    SecretKey::from_slice(&[n; 32]).expect("key")
 }
 
 fn pubkey(sk: &SecretKey) -> String {

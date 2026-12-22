@@ -71,6 +71,8 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
 - **When no relay answers, the payment waits.** Paying anyway would let whoever can cut the agent off from
   its relays hide a revocation. The cost is that they can delay a payment, and so can someone who floods a
   relay with events that name the node. An upfront invoice that expires meanwhile costs the lease, not the money.
+  A completion share does cost its seller the money once the last invoice for it expires, about eight days
+  after the lease ended: a seller that revoked its binding must bind its node again before then.
 - **What it does not cover:** a node taken over whose owner has not revoked it; a relay that withholds a
   revocation; and one that is down while another answers, if only it holds the revocation. A relay that is
   down is left out of the read, or one dead relay would hold every payment. A revocation should go to

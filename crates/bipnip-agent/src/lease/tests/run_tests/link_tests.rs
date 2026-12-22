@@ -162,7 +162,7 @@ impl Wired {
     async fn new(name: &str) -> Self {
         let wired = Self::on(name, LocalRelay::builder().build()).await;
         // A buyer pays a node only while the relays hold its binding.
-        publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, now() - 60).await;
+        publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, NOW - 60).await;
         wired
     }
 
@@ -1259,6 +1259,8 @@ fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
     assert!(fine.launch_notes("the take").is_empty());
 }
 
+/// The lease becomes active and its completion invoice comes in one step, and the relays hold no
+/// binding of the seller's node any more: what it earned is paid in that step.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completion_payment_can_follow_activation_in_the_same_step() {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent};
@@ -1318,7 +1320,6 @@ async fn a_completion_payment_can_follow_activation_in_the_same_step() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     let mut wired = Wired::new("revoked").await;
-    let binding_time = now();
     let (mut seller, offer) = SellerRun::offer(
         wired.stage.instance_key(),
         wired.stage.offer.clone(),
@@ -1344,13 +1345,7 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
         .await
         .expect("launch");
-    publish_statement(
-        &wired.stage,
-        &wired.relays,
-        BindingAction::Revoke,
-        binding_time - 30,
-    )
-    .await;
+    publish_statement(&wired.stage, &wired.relays, BindingAction::Revoke, NOW - 30).await;
 
     // Until the seller's invoice is with the instance, and so with the buyer.
     for _ in 0..20 {
@@ -1371,7 +1366,7 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     assert!(wired.instance.saw.contains(&Action::LeaseInvoice));
 
     let mut problems = Vec::new();
-    for now in [NOW, NOW + 1, NOW + 2] {
+    for now in [NOW, NOW + 10, NOW + 20] {
         let report = step_buyer(
             &mut buyer,
             &mut buyer_link,
@@ -1391,19 +1386,13 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     assert_eq!(paid, 0, "nothing left the buyer's node");
 
     // The same invoice, once the seller's node is bound again.
-    publish_statement(
-        &wired.stage,
-        &wired.relays,
-        BindingAction::Bind,
-        binding_time - 10,
-    )
-    .await;
+    publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, NOW - 10).await;
     let report = step_buyer(
         &mut buyer,
         &mut buyer_link,
         &wired.stage.buyer_node,
         &wired.buyer_store,
-        NOW + crate::payee::HOLD_SECS,
+        NOW + crate::payee::HOLD_SECS + 20,
     )
     .await
     .expect("step");

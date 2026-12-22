@@ -632,7 +632,7 @@ pub async fn step_buyer(
             }
         }
     }
-    // An activation message can make the completion share payable in this step.
+    // Only now: a message of this step may have made the lease active, and its last share due.
     let checked = checked.with_owed(run.state() == BuyerState::Active);
     match run.tick(&checked, now).await {
         Ok(outgoing) => {
