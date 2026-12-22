@@ -12,7 +12,8 @@ use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
 use super::super::NOW;
 use super::{BUYER, SELLER, Stage};
 use crate::config::Repeats;
-use crate::lease::link::{Link, launch_buyer, launch_seller, step_buyer, step_seller};
+use crate::lease::SELLER_CANCEL_MARGIN_BLOCKS;
+use crate::lease::link::{Link, Received, launch_buyer, launch_seller, step_buyer, step_seller};
 use crate::lease::run::{
     BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, SellerRun, SellerState,
 };
@@ -43,6 +44,8 @@ struct Relayer {
     buyer: Option<PublicKey>,
     /// Every action that reached the instance.
     saw: Vec<Action>,
+    /// Whether the seller is told the buyer's trade key with the take, as `bipnipd` does.
+    names_the_buyer: bool,
 }
 
 impl Relayer {
@@ -126,7 +129,9 @@ impl Relayer {
                     let seller = self.seller.expect("an offer first");
                     self.buyer = Some(opened.sender);
                     self.send(seller, relayed).await;
-                    self.send(seller, self.peer_key(opened.sender)).await;
+                    if self.names_the_buyer {
+                        self.send(seller, self.peer_key(opened.sender)).await;
+                    }
                     self.send(opened.sender, self.peer_key(seller)).await;
                 }
                 Action::LeaseInvoice | Action::LeaseChannelOpened | Action::LeaseActive => {
@@ -168,6 +173,7 @@ impl Wired {
             seller: None,
             buyer: None,
             saw: Vec::new(),
+            names_the_buyer: true,
         };
         Wired {
             seller_store: LeaseStore::open(&dir(&format!("{name}-seller"))).expect("store"),
@@ -1245,4 +1251,162 @@ fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
         ..StepReport::default()
     };
     assert!(fine.launch_notes("the take").is_empty());
+}
+
+/// A link reads its instance's messages, and the lease peer's when its run asks for them. What
+/// anyone else writes to its trade key is not read, however well formed (AUD-11).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_reads_its_instance_and_the_peer_it_is_asked_for_and_nobody_else() {
+    let wired = Wired::new("listens").await;
+    let us = wired.stage.seller.trade.public_key();
+    let buyer = wired.stage.buyer.trade.clone();
+    let stranger = Keys::generate();
+    // The same message from all three, which opens for us whoever sent it.
+    let message = wired.instance.peer_key(buyer.public_key());
+    for author in [&wired.instance.keys, &buyer, &stranger] {
+        let event = lease_wire::seal_for_peer(&message, author, us).expect("seal");
+        let sent = wired.instance.client.send_event(&event).await;
+        assert!(!sent.expect("send").success.is_empty());
+    }
+    let mut link = wired.seller_link().await;
+    let senders = |received: Vec<Received>| -> Vec<_> {
+        received.iter().map(|message| message.sender).collect()
+    };
+    let instance = wired.stage.instance_key();
+    assert_eq!(senders(link.poll().await.expect("poll")), vec![instance]);
+    assert!(link.read_complete());
+    let theirs = link.poll_peer(buyer.public_key()).await.expect("poll");
+    assert_eq!(theirs.len(), 1);
+    link.mark_done(theirs[0].id);
+    assert_eq!(senders(theirs), vec![buyer.public_key()]);
+    let again = link.poll_peer(buyer.public_key()).await.expect("poll");
+    assert!(again.is_empty(), "handled once");
+    link.close().await;
+}
+
+/// Runs a lease until the buyer has released the preimage, with the seller not stepped since it
+/// opened the channel: the preimage waits for it on the relay.
+async fn until_released(wired: &mut Wired) -> (SellerRun, BuyerRun) {
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    let (mut buyer, take) = BuyerRun::take(
+        &wired.stage.buyer_node,
+        wired.stage.instance_key(),
+        wired.stage.take_request(),
+        BUYER,
+        NOW,
+    )
+    .await
+    .expect("take");
+    let mut buyer_link = wired.buyer_link().await;
+    launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
+        .await
+        .expect("launch");
+    for _ in 0..60 {
+        wired.instance.step().await;
+        if seller.state() != SellerState::Opened {
+            step_seller(
+                &mut seller,
+                &mut seller_link,
+                &wired.stage.seller_node,
+                &wired.seller_store,
+                NOW,
+            )
+            .await
+            .expect("step");
+        }
+        wired.instance.step().await;
+        step_buyer(
+            &mut buyer,
+            &mut buyer_link,
+            &wired.stage.buyer_node,
+            &wired.buyer_store,
+            NOW,
+        )
+        .await
+        .expect("step");
+        wired.confirm_channels();
+        if buyer.state() == BuyerState::Released {
+            break;
+        }
+    }
+    assert_eq!(
+        (seller.state(), buyer.state()),
+        (SellerState::Opened, BuyerState::Released)
+    );
+    (seller, buyer)
+}
+
+/// The preimage is on the relay and the buyer's lock is about to run out, in a round whose read
+/// of the instance's messages failed. The buyer's are another read: the seller settles, and does
+/// not give the payment back for want of a preimage it could have had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preimage_is_found_in_a_round_that_could_not_read_the_instance() {
+    let mut wired = Wired::new("instance-unread").await;
+    let (mut seller, buyer) = until_released(&mut wired).await;
+    wired.stage.at_height(1_000);
+    wired
+        .stage
+        .lock_expires_at(&buyer, 1_000 + SELLER_CANCEL_MARGIN_BLOCKS);
+    let mut link = Link::shared(
+        connected(&wired.relays).await.expect("connect"),
+        wired.stage.seller.identity.clone(),
+        wired.stage.seller.trade.clone(),
+        wired.stage.instance_key(),
+        0,
+    );
+    link.deliver_failed("the relays could not be read this round".into());
+    let report = step_seller(
+        &mut seller,
+        &mut link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW,
+    )
+    .await
+    .expect("step");
+    assert_eq!(seller.state(), SellerState::Active);
+    assert_eq!(wired.stage.hold_state(&buyer).await, HoldState::Settled);
+    assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    assert!(report.problems[0].contains("could not be read"));
+}
+
+/// The same deadline, and the seller first learns whose preimage it waits for in that very round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preimage_is_found_in_the_round_that_names_the_buyer() {
+    let mut wired = Wired::new("late-peer-key").await;
+    wired.instance.names_the_buyer = false;
+    let (mut seller, buyer) = until_released(&mut wired).await;
+    assert_eq!(seller.awaited_peer(), None);
+    wired.stage.at_height(1_000);
+    wired
+        .stage
+        .lock_expires_at(&buyer, 1_000 + SELLER_CANCEL_MARGIN_BLOCKS);
+    let named = wired
+        .instance
+        .peer_key(wired.stage.buyer.trade.public_key());
+    let to = wired.stage.seller.trade.public_key();
+    wired.instance.send(to, named).await;
+    let mut link = wired.seller_link().await;
+    let report = step_seller(
+        &mut seller,
+        &mut link,
+        &wired.stage.seller_node,
+        &wired.seller_store,
+        NOW,
+    )
+    .await
+    .expect("step");
+    assert_eq!(seller.state(), SellerState::Active, "{:?}", report.problems);
+    assert_eq!(wired.stage.hold_state(&buyer).await, HoldState::Settled);
 }
