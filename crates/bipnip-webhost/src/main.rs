@@ -1,10 +1,14 @@
-//! `bipnip-webhost --dist <bipnip-web dist dir> [--listen ADDR:PORT] [--allow-host HOST:PORT]…
-//!                 [--tor-dir DIR | --no-tor] [--agent-socket PATH]`
+//! `bipnip-webhost --dist <bipnip-web dist dir> [--listen ADDR:PORT] [--insecure-listen]
+//!                 [--allow-host HOST:PORT]… [--tor-dir DIR | --no-tor] [--agent-socket PATH]`
 //!
 //! Serves `dist/basic.html`, `dist/pro.html` and `dist/static/`, and proxies
 //! `/<mainnet|testnet>/<alias>/…` to the coordinator's onion (from `dist/static/federation.json`)
 //! over Tor. Defaults: listen `127.0.0.1:12596`; allowed hosts `127.0.0.1:<port>` and
 //! `localhost:<port>`. Binding a wildcard address requires naming the allowed hosts.
+//!
+//! The host speaks plain HTTP, so it listens on loopback or on a tailnet address and refuses any
+//! other. `--insecure-listen` lifts that, for a network whose every user may read and change the
+//! page ([`bipnip_webhost::listen`]).
 //!
 //! `--agent-socket` names an agent's web door (its `[web] socket`): a paired page's requests go
 //! there (`POST /agent/call`). `--no-tor` starts no Tor client: the coordinator routes answer 503,
@@ -18,11 +22,13 @@ use bipnip_webhost::agent::AgentLink;
 use bipnip_webhost::app::{AppState, router};
 use bipnip_webhost::connector::{Connector, Tor};
 use bipnip_webhost::federation::Coordinators;
+use bipnip_webhost::listen;
 use bipnip_webhost::security::Allowed;
 
 struct Args {
     dist: PathBuf,
     listen: SocketAddr,
+    insecure_listen: bool,
     allow_hosts: Vec<String>,
     tor_dir: PathBuf,
     no_tor: bool,
@@ -31,8 +37,8 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: bipnip-webhost --dist DIR [--listen ADDR:PORT] [--allow-host HOST:PORT]... \
-         [--tor-dir DIR | --no-tor] [--agent-socket PATH]"
+        "usage: bipnip-webhost --dist DIR [--listen ADDR:PORT] [--insecure-listen] \
+         [--allow-host HOST:PORT]... [--tor-dir DIR | --no-tor] [--agent-socket PATH]"
     );
     std::process::exit(2);
 }
@@ -40,6 +46,7 @@ fn usage() -> ! {
 fn parse_args() -> Args {
     let mut dist = None;
     let mut listen: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 12596));
+    let mut insecure_listen = false;
     let mut allow_hosts = Vec::new();
     let mut tor_dir = None;
     let mut no_tor = false;
@@ -50,6 +57,7 @@ fn parse_args() -> Args {
         match flag.as_str() {
             "--dist" => dist = Some(PathBuf::from(value())),
             "--listen" => listen = value().parse().unwrap_or_else(|_| usage()),
+            "--insecure-listen" => insecure_listen = true,
             "--allow-host" => allow_hosts.push(value()),
             "--tor-dir" => tor_dir = Some(PathBuf::from(value())),
             "--no-tor" => no_tor = true,
@@ -70,6 +78,7 @@ fn parse_args() -> Args {
     Args {
         dist: dist.unwrap_or_else(|| usage()),
         listen,
+        insecure_listen,
         allow_hosts,
         tor_dir,
         no_tor,
@@ -85,6 +94,12 @@ fn fail(msg: String) -> ! {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    // First, before anything is read or started: nothing else matters if we may not listen.
+    match listen::check(args.listen, args.insecure_listen) {
+        Ok(None) => {}
+        Ok(Some(warning)) => eprintln!("bipnip-webhost: {warning}"),
+        Err(why) => fail(why),
+    }
     let dist = std::fs::canonicalize(&args.dist)
         .unwrap_or_else(|e| fail(format!("dist {}: {e}", args.dist.display())));
     let read = |name: &str| {

@@ -192,6 +192,10 @@ shows> [--scope trade]`; `bipnip sessions` and `bipnip revoke <session>` manage 
 for is parked until `bipnip approve`. `docs/decisions/0011-key-roles-pairing-and-session-keys.md` says what
 a page can and cannot do.
 
+`bipnip-webhost` speaks plain HTTP, so it listens only on loopback (the default) or on this machine's tailnet
+address (`--listen 100.x.y.z:12596`), where WireGuard encrypts it. Any other address is refused: on a LAN,
+anyone could read the page, change it and use a paired session. `--insecure-listen` lifts that.
+
 A run the daemon starts can pay and open only what it was granted: a payment or a channel beyond that is
 refused before it reaches the node. While the daemon runs, the one-shot `lease` and `ring` commands are
 refused (one process at a time drives the runs of a data directory). `docs/agent-api.md` is the socket's

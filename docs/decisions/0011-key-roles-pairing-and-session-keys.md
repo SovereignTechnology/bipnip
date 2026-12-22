@@ -117,3 +117,19 @@ one-line summary and without the outpoint of a channel that is not announced.
   day.
 - Relay reads (`orders`, `record`) run beside the engine, so neither a page nor a slow relay holds
   up the operator or the runs.
+
+## Addendum (2026-12-21): the web host listens on loopback or the tailnet only
+
+The page is served over plain HTTP, which this decision accepts because loopback never leaves the machine
+and the tailnet is encrypted by WireGuard. `bipnip-webhost` did not hold itself to that: `--listen` took any
+address without a word. On a LAN, whoever shares the network could change the page on its way, take the
+session key and use it as described under Consequences.
+
+It now refuses an address that is not loopback, `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, wildcards included,
+unless `--insecure-listen` is given, and warns whenever it listens somewhere only that flag allows. The check
+reads the address, not the interface: `100.64.0.0/10` is also used by some internet providers, so on such a
+line the operator has to know which address is the tailnet's; an address in that range gets no warning.
+
+Not chosen: TLS in the web host (certificates to issue and renew, and no gain on a tailnet but the page's
+secure context), and a reverse proxy in front of it, which the `Origin` check refuses today (it expects
+`http://`). Either is the way to go if the page is ever to be served beyond the tailnet.
