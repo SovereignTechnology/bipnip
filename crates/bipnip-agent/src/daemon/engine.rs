@@ -5,8 +5,7 @@
 //! commands use ([`crate::lease::cmd`], [`crate::ring::cmd`]), stepped by the same step
 //! functions, and saved by the same stores. What the engine adds:
 //!
-//! - one relay query per tick for each instance (and each lease peer a run waits for), handed
-//!   out by trade key ([`Link::deliver`]);
+//! - one relay query per tick for each instance, handed out by trade key ([`Link::deliver`]);
 //! - the policy: a new run is weighed before anything of it is stored or sent, parked when it
 //!   is over a limit, and given a [`Grant`] that the run's node access is then held to
 //!   ([`Guard`]);
@@ -130,14 +129,6 @@ impl Run {
             Run::Seller(_) => None,
             Run::Buyer(run) => run.waiting_on(),
             Run::Ring(run) => run.waiting_on(),
-        }
-    }
-
-    /// The lease peer whose message the run waits for, if it waits for one.
-    fn awaited_peer(&self) -> Option<PublicKey> {
-        match self {
-            Run::Seller(run) => run.awaited_peer(),
-            Run::Buyer(_) | Run::Ring(_) => None,
         }
     }
 
@@ -799,35 +790,32 @@ impl Engine {
         if self.ticks.is_multiple_of(TIDY_EVERY_TICKS) {
             self.tidy(now);
         }
-        // Whose messages to which of our trade keys: each run's instance's, and a lease peer's
-        // while a run waits for one.
+        // Which of our trade keys each instance writes to.
         let mut wanted: BTreeMap<PublicKey, Vec<PublicKey>> = BTreeMap::new();
         for entry in self.entries.iter().filter(|entry| entry.steps()) {
-            let authors = std::iter::once(entry.link.instance()).chain(entry.run.awaited_peer());
-            for author in authors {
-                let keys = wanted.entry(author).or_default();
-                keys.push(entry.link.trade_pubkey());
-            }
+            let keys = wanted.entry(entry.link.instance()).or_default();
+            keys.push(entry.link.trade_pubkey());
         }
         if wanted.is_empty() {
             // Idle: the status still follows what the instances' info events say.
             self.read_info_if_due().await;
             return;
         }
-        // Over a 3-day window, read in pages, each author's within a budget of its own: a hostile
-        // relay cannot hand back an unbounded backlog, a stranger's flood is never read, and an
-        // instance or a peer that floods us costs only the runs that wait for it.
+        // Over a 3-day window, read in pages, each instance's within a budget of its own: a
+        // hostile relay cannot hand back an unbounded backlog, a stranger's flood is never read,
+        // and an instance that floods us costs only the runs on it. A lease peer's messages are
+        // read by the run that waits for them, in its own step ([`Link::poll_peer`]).
         let since = Timestamp::from(now.saturating_sub(RESUME_LOOKBACK_SECS));
-        let mail = relay::fetch_mail(&self.client, wanted, since).await;
-        // Each problem once, not once for every author it struck.
+        let mail = relay::fetch_instance_mail(&self.client, wanted, since).await;
+        // Each problem once, not once for every instance it struck.
         let mut problems = BTreeSet::new();
-        for (author, read) in &mail {
+        for (instance, read) in &mail {
             match read {
                 Ok(paged) if paged.complete => {}
                 Ok(_) => {
                     problems.insert(format!(
                         "not all that {} wrote to us could be read; its runs end nothing for want of an answer this round",
-                        author.to_hex()
+                        instance.to_hex()
                     ));
                 }
                 Err(e) => {
@@ -840,8 +828,7 @@ impl Engine {
         }
         for entry in self.entries.iter_mut().filter(|entry| entry.steps()) {
             let (key, instance) = (entry.link.trade_pubkey(), entry.link.instance());
-            let peer = entry.run.awaited_peer();
-            match relay::mail_for(&mail, &key, &instance, peer.as_ref()) {
+            match relay::mail_for(&mail, &key, &instance) {
                 Ok((events, complete)) => entry.link.deliver(events, complete),
                 // Nothing read for this run this round, and it knows it: what waits for a fetch
                 // that worked (an offer's expiry) waits on (#98). It still looks at the node.

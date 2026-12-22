@@ -20,15 +20,16 @@
 //! each link the events addressed to its trade key ([`Link::deliver`]).
 //!
 //! Only messages a run could act on are asked for: its instance's and, while a seller waits for
-//! the preimage, its buyer's ([`Link::listen_to`]). Anyone can address a trade key; what
-//! strangers write to it is never read.
+//! the preimage, its buyer's. Anyone can address a trade key; what strangers write to it is
+//! never read. The buyer's are asked for by the seller's own step ([`Link::poll_peer`]), on the
+//! daemon's link too: a round that could not read the instance still finds the preimage.
 //!
 //! An answer no relay took is owed, not lost. The run is marked and saved, and the next step
 //! starts by making the message its state implies again and sending that. What is sent twice
 //! does no harm: the instance refuses a step it already recorded, and a run refuses a message
 //! it already handled.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;
@@ -40,7 +41,7 @@ use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
-use crate::relay::{RELAY_TIMEOUT, connected, fetch_mail, mail_for};
+use crate::relay::{RELAY_TIMEOUT, connected, fetch_mail};
 use crate::ring_wire::{self, RingIncoming};
 
 /// A message a poll found, not handled yet.
@@ -48,6 +49,8 @@ use crate::ring_wire::{self, RingIncoming};
 pub struct Received {
     /// The event that carried it.
     pub id: EventId,
+    /// When that event says it was made.
+    pub at: Timestamp,
     /// The message, with its own fields checked.
     pub incoming: Incoming,
     /// The key that authored the event.
@@ -99,8 +102,6 @@ pub struct Link {
     identity: Keys,
     trade: Keys,
     instance: PublicKey,
-    /// The lease peer's trade key, while the run waits for a message only the peer sends.
-    peer: Option<PublicKey>,
     pow: u8,
     since: Timestamp,
     done: DoneSet,
@@ -138,7 +139,6 @@ impl Link {
             identity,
             trade,
             instance,
-            peer: None,
             pow,
             since: Timestamp::from(since),
             done: DoneSet::default(),
@@ -163,7 +163,6 @@ impl Link {
             identity,
             trade,
             instance,
-            peer: None,
             pow,
             since: Timestamp::from(0),
             done: DoneSet::default(),
@@ -228,14 +227,6 @@ impl Link {
         self.read_complete
     }
 
-    /// Sets whose messages this link reads beside its instance's: the lease peer's trade key
-    /// while the run waits for something only the peer sends ([`SellerRun::awaited_peer`]), or
-    /// nobody's. What the peer wrote before it was set is still read, back to the start of the
-    /// link's window.
-    pub fn listen_to(&mut self, peer: Option<PublicKey>) {
-        self.peer = peer;
-    }
-
     /// The trade key this link reads for.
     pub fn trade_pubkey(&self) -> PublicKey {
         self.trade.public_key()
@@ -280,8 +271,8 @@ impl Link {
         self.publish(&event).await
     }
 
-    /// The events the relays hold for our trade key that are not marked done, oldest first,
-    /// and whether the read reached the start of its window.
+    /// The events of our instance's that the relays hold for our trade key and that are not
+    /// marked done, oldest first. [`Link::read_complete`] then says whether that was all.
     async fn fresh(&mut self) -> Result<Vec<Event>, String> {
         self.read_complete = false;
         let (mut fresh, complete): (Vec<Event>, bool) = match &self.source {
@@ -295,19 +286,15 @@ impl Link {
                 *complete,
             ),
             Source::Own => {
-                let us = self.trade.public_key();
-                let wanted: BTreeMap<_, _> = std::iter::once(self.instance)
-                    .chain(self.peer)
-                    .map(|author| (author, vec![us]))
-                    .collect();
-                let mail = fetch_mail(&self.client, wanted, self.since).await;
-                let (events, complete) = mail_for(&mail, &us, &self.instance, self.peer.as_ref())?;
+                let us = [self.trade.public_key()];
+                let paged = fetch_mail(&self.client, self.instance, us, self.since).await?;
                 (
-                    events
+                    paged
+                        .events
                         .into_iter()
                         .filter(|event| !self.done.contains(&event.id))
                         .collect(),
-                    complete,
+                    paged.complete,
                 )
             }
         };
@@ -316,15 +303,32 @@ impl Link {
         Ok(fresh)
     }
 
-    /// The messages the relays hold for our trade key that are not marked done, oldest first.
-    /// Events that are not for us, or do not open as a lease message, are marked done and
+    /// Our instance's messages the relays hold for our trade key that are not marked done, oldest
+    /// first. Events that are not for us, or do not open as a lease message, are marked done and
     /// skipped.
     pub async fn poll(&mut self) -> Result<Vec<Received>, String> {
+        let fresh = self.fresh().await?;
+        Ok(self.opened(fresh))
+    }
+
+    /// As [`Link::poll`], for what `peer`, the lease peer's trade key, wrote to ours. The relays
+    /// are asked here and now, on the daemon's link too: a peer is known, and waited for, only in
+    /// the middle of a run's own step. [`Link::read_complete`] is about the instance's messages
+    /// and stays as it is: nothing ends for want of a peer's.
+    pub async fn poll_peer(&mut self, peer: PublicKey) -> Result<Vec<Received>, String> {
+        let us = [self.trade.public_key()];
+        let mut fresh = fetch_mail(&self.client, peer, us, self.since).await?.events;
+        fresh.retain(|event| !self.done.contains(&event.id));
+        Ok(self.opened(fresh))
+    }
+
+    fn opened(&mut self, events: Vec<Event>) -> Vec<Received> {
         let mut received = Vec::new();
-        for event in self.fresh().await? {
+        for event in events {
             match lease_wire::open(&event, &self.trade) {
                 Ok(Some((incoming, sender))) => received.push(Received {
                     id: event.id,
+                    at: event.created_at,
                     incoming,
                     sender,
                 }),
@@ -333,7 +337,7 @@ impl Link {
                 }
             }
         }
-        Ok(received)
+        received
     }
 
     /// As [`Link::poll`], for a ring run: the ring messages waiting for our trade key, each with
@@ -493,50 +497,70 @@ pub async fn step_seller(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
-    link.listen_to(run.awaited_peer());
-    match link.poll().await {
-        Err(e) => report.problems.push(e),
-        Ok(received) => {
-            for message in received {
-                match run
-                    .on_message(message.incoming, &message.sender, backend, now)
-                    .await
-                {
-                    Ok(outgoing) => {
-                        // A new answer replaces whatever was owed before it. A message that
-                        // needs none (a late answer to an offer sent again) leaves it owed.
-                        if !outgoing.is_empty() {
-                            run.set_unsent(false);
-                        }
-                        store.save_seller(run)?;
-                        link.mark_done(message.id);
-                        report.handled += 1;
-                        if !send_all(link, &outgoing, &mut report).await {
-                            run.set_unsent(true);
-                            store.save_seller(run)?;
-                        } else if !outgoing.is_empty() {
-                            run.note_sent(now);
-                            store.save_seller(run)?;
-                        }
-                    }
-                    Err(e) => {
-                        // A refusal can still change the run (a refused offer ends it).
-                        store.save_seller(run)?;
-                        if !retry_later(&e) {
-                            link.mark_done(message.id);
-                            report.problems.push(format!("refused a message: {e}"));
-                        }
-                    }
+    // A read that failed says so and brings nothing; the buyer's messages below are another read.
+    let polled = link.poll().await;
+    let mut waiting = VecDeque::from(polled.unwrap_or_else(|e| {
+        report.problems.push(e);
+        Vec::new()
+    }));
+    let mut asked = None;
+    loop {
+        // The buyer's messages, as soon as we wait for one and know whom to ask: that may be only
+        // since the message just handled. They are read before the look at our node below, which
+        // gives the payment back when its lock runs out without a preimage. What waits is
+        // handled in the order it was sent, whoever sent it.
+        let peer = run.awaited_peer().filter(|peer| *peer != link.instance);
+        if let Some(peer) = peer.filter(|peer| asked != Some(*peer)) {
+            asked = Some(peer);
+            match link.poll_peer(peer).await {
+                Ok(theirs) => {
+                    waiting.extend(theirs);
+                    let in_order = waiting.make_contiguous();
+                    in_order.sort_by_key(|message| (message.at, message.id));
                 }
-            }
-            // Only after a fetch that worked and read its whole window, and after what it
-            // brought: an unanswered offer must not end on a round that could not read its
-            // answer (#83), nor an untaken one on a round that could not read a take (#98), nor
-            // on one where a flood left older events unread.
-            if link.read_complete() && run.expire_unanswered(now) {
-                store.save_seller(run)?;
+                Err(e) => report.problems.push(format!("the buyer's messages: {e}")),
             }
         }
+        let Some(message) = waiting.pop_front() else {
+            break;
+        };
+        match run
+            .on_message(message.incoming, &message.sender, backend, now)
+            .await
+        {
+            Ok(outgoing) => {
+                // A new answer replaces whatever was owed before it. A message that
+                // needs none (a late answer to an offer sent again) leaves it owed.
+                if !outgoing.is_empty() {
+                    run.set_unsent(false);
+                }
+                store.save_seller(run)?;
+                link.mark_done(message.id);
+                report.handled += 1;
+                if !send_all(link, &outgoing, &mut report).await {
+                    run.set_unsent(true);
+                    store.save_seller(run)?;
+                } else if !outgoing.is_empty() {
+                    run.note_sent(now);
+                    store.save_seller(run)?;
+                }
+            }
+            Err(e) => {
+                // A refusal can still change the run (a refused offer ends it).
+                store.save_seller(run)?;
+                if !retry_later(&e) {
+                    link.mark_done(message.id);
+                    report.problems.push(format!("refused a message: {e}"));
+                }
+            }
+        }
+    }
+    // Only after a fetch that worked and read its whole window, and after what it brought: an
+    // unanswered offer must not end on a round that could not read its answer (#83), nor an
+    // untaken one on a round that could not read a take (#98), nor on one where a flood left
+    // older events unread.
+    if link.read_complete() && run.expire_unanswered(now) {
+        store.save_seller(run)?;
     }
     match run.tick(backend, now).await {
         Ok(outgoing) => {
