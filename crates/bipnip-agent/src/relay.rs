@@ -4,7 +4,7 @@
 //! (`SignedStatement::from_event`) and anything that fails is dropped, so a relay can withhold a
 //! binding but cannot invent one.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -15,9 +15,9 @@ use mostro_core::node_binding::{
 use mostro_core::prelude::NOSTR_INFO_EVENT_KIND;
 use mostro_core::ring_order::RingOrder;
 use nostr_sdk::prelude::{
-    Client, Event, EventId, Filter, Kind, MachineReadablePrefix, PublicKey, Relay, RelayMessage,
-    RelayNotification, RelayStatus, ReqExitPolicy, StreamExt, SubscribeAutoCloseOptions,
-    SubscriptionId, Timestamp,
+    Client, Event, EventId, Filter, Kind, MachineReadablePrefix, MatchEventOptions, PublicKey,
+    Relay, RelayMessage, RelayNotification, RelayStatus, ReqExitPolicy, StreamExt,
+    SubscribeAutoCloseOptions, SubscriptionId, Timestamp,
 };
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Events asked for per page when reading a trade key's messages.
+/// Events asked for per page when reading the messages to our trade keys.
 pub const PAGE_EVENTS: usize = 500;
 /// Requests per relay in one read. A relay that caps a page below [`PAGE_EVENTS`] gives
 /// fewer events per request, so this bounds requests per relay; [`fetch_paged`] also caps the
@@ -70,27 +70,44 @@ enum PageEnd {
 struct Page {
     events: Vec<Event>,
     end: PageEnd,
+    /// The relay sent something the page did not ask for (dropped, not among `events`). It does
+    /// not filter as asked, so what we want may lie behind that: the page proves nothing.
+    strayed: bool,
 }
 
-/// One page's events as they arrive: each kept once, and no more than the page asked for.
+/// One page's events as they arrive: each kept once, only what the page asked for, and no more
+/// than it asked for.
 struct PageBuf {
+    asked: Filter,
     events: Vec<Event>,
     ids: HashSet<EventId>,
     max: usize,
+    /// The relay sent something the page did not ask for.
+    strayed: bool,
 }
 
 impl PageBuf {
-    fn new(max: usize) -> Self {
+    fn new(asked: Filter, max: usize) -> Self {
         Self {
+            asked,
             events: Vec::new(),
             ids: HashSet::new(),
             max,
+            strayed: false,
         }
     }
 
     /// Keeps `event` unless it is a repeat. A relay that sends more distinct events than the
     /// page asked for ends the page as cut: what was kept stays, bounded, but proves nothing.
+    ///
+    /// An event the page did not ask for (another author's, say) is dropped, so it takes no
+    /// room from what we want, and it is remembered: see [`Page::strayed`]. The SDK has checked
+    /// each event's signature by now, but not that it is what we asked for.
     fn add(&mut self, event: Event) -> Option<PageEnd> {
+        if !self.asked.match_event(&event, MatchEventOptions::new()) {
+            self.strayed = true;
+            return None;
+        }
         if self.ids.contains(&event.id) {
             return None;
         }
@@ -151,17 +168,18 @@ fn page_step(
 }
 
 /// Collects the events of subscription `id` from `notifications` (see [`page_step`]) until
-/// the request ends, the stream ends, or `limit` passes.
+/// the request ends, the stream ends, or `limit` passes. `asked` is what the request asked for.
 async fn collect_page<S>(
     mut notifications: S,
     id: &SubscriptionId,
+    asked: Filter,
     max_events: usize,
     limit: Duration,
 ) -> Page
 where
     S: StreamExt<Item = RelayNotification> + Unpin,
 {
-    let mut page = PageBuf::new(max_events);
+    let mut page = PageBuf::new(asked, max_events);
     let collect = async {
         while let Some(notification) = notifications.next().await {
             if let Some(end) = page_step(&mut page, id, notification) {
@@ -176,6 +194,7 @@ where
     Page {
         events: page.events,
         end,
+        strayed: page.strayed,
     }
 }
 
@@ -188,25 +207,31 @@ async fn read_page(relay: &Relay, filter: Filter, max_events: usize, limit: Dura
         .exit_policy(ReqExitPolicy::ExitOnEOSE)
         .timeout(Some(limit));
     let started = std::time::Instant::now();
-    let sent = relay.subscribe(filter).with_id(id.clone()).close_on(close);
+    let sent = relay
+        .subscribe(filter.clone())
+        .with_id(id.clone())
+        .close_on(close);
     match tokio::time::timeout(limit, sent).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             return Page {
                 events: Vec::new(),
                 end: PageEnd::Cut(e.to_string()),
+                strayed: false,
             };
         }
         Err(_) => {
             return Page {
                 events: Vec::new(),
                 end: PageEnd::Cut("timed out".into()),
+                strayed: false,
             };
         }
     }
     collect_page(
         notifications,
         &id,
+        filter,
         max_events,
         limit.saturating_sub(started.elapsed()),
     )
@@ -217,9 +242,10 @@ async fn read_page(relay: &Relay, filter: Filter, max_events: usize, limit: Dura
 #[derive(Debug, Default)]
 struct RelayRead {
     events: Vec<Event>,
-    /// It answered something: an EOSE, or at least one event.
+    /// It answered something: an EOSE, or at least one event, asked for or not.
     answered: bool,
-    /// Read to its end: an empty page that ended with EOSE, no page cut, no second skipped.
+    /// Read to its end: an empty page that ended with EOSE, no page cut, no second skipped, and
+    /// nothing sent that was not asked for.
     complete: bool,
     error: Option<String>,
 }
@@ -239,6 +265,7 @@ where
     let mut mine = HashSet::new();
     let mut until: Option<Timestamp> = None;
     let mut skipped = false;
+    let mut strayed = false;
     // The most events this relay gave in one page: a lower bound on its page cap.
     let mut biggest = 0usize;
     for _ in 0..max_pages {
@@ -246,7 +273,12 @@ where
         if let Some(until) = until {
             one = one.until(until);
         }
-        let Page { events, end } = request(one).await;
+        let Page {
+            events,
+            end,
+            strayed: astray,
+        } = request(one).await;
+        strayed |= astray;
         let empty = events.is_empty();
         let got = events.len();
         biggest = biggest.max(got);
@@ -259,7 +291,7 @@ where
                 read.events.push(event);
             }
         }
-        read.answered |= !empty || end == PageEnd::Stored;
+        read.answered |= !empty || astray || end == PageEnd::Stored;
         if let PageEnd::Cut(reason) = end {
             // Kept what came, but the relay may hold more: not read to its end.
             read.error = Some(reason);
@@ -267,7 +299,7 @@ where
         }
         let Some(oldest) = oldest else {
             // An empty page, ended by EOSE: nothing older.
-            read.complete = !skipped;
+            read.complete = !skipped && !strayed;
             return read;
         };
         until = Some(if new == 0 {
@@ -276,7 +308,7 @@ where
             // relay caps a page at, means it stopped because it holds nothing more at or before
             // that second: the end.
             if got < biggest || got < page.min(MIN_PAGE_CAP) {
-                read.complete = !skipped;
+                read.complete = !skipped && !strayed;
                 return read;
             }
             // As many as its biggest page: its cap may hide more in that second. Step past it
@@ -297,8 +329,8 @@ where
 /// most `page` events at a time, each page ending where that relay's previous one did, for
 /// at most `max_pages` pages per relay and `max_pages * page` events in all.
 ///
-/// A relay answers a `limit` with its newest events, so anyone who floods a trade key could
-/// otherwise push its real messages out of a single capped read. Each relay keeps its own
+/// A relay answers a `limit` with its newest events, so whoever may write what the filter asks
+/// for could otherwise push older events out of a single capped read. Each relay keeps its own
 /// cursor (relays hold different events), and a relay is read to the end only when a page
 /// that the relay ended with EOSE comes back empty: a short page is not proof, since a relay
 /// may cap pages below `page`. The relays are read concurrently, so a slow one costs its own
@@ -334,6 +366,75 @@ pub async fn fetch_paged(
             .map(|(_, url, read)| (url.to_string(), read)),
         max_pages.saturating_mul(page),
     )
+}
+
+/// The messages `author` wrote to any of the trade keys `to`, from `since` on.
+///
+/// Anyone can address a trade key, and a flood of strangers' messages would fill the read
+/// before what we wait for. A run acts only on what its instance or its lease peer signed
+/// ([`crate::lease_wire::sender_ok`], [`crate::ring_wire::from_instance`]), so nothing else is
+/// asked for.
+fn mail(author: PublicKey, to: impl IntoIterator<Item = PublicKey>, since: Timestamp) -> Filter {
+    Filter::new()
+        .kind(Kind::PrivateDirectMessage)
+        .author(author)
+        .pubkeys(to)
+        .since(since)
+}
+
+/// The messages `author` wrote to any of the trade keys `to`, from `since` on. The read has an
+/// event budget of its own ([`fetch_paged`]), so an author that floods us uses up no other's.
+pub async fn fetch_mail(
+    client: &Client,
+    author: PublicKey,
+    to: impl IntoIterator<Item = PublicKey>,
+    since: Timestamp,
+) -> Result<Paged, String> {
+    fetch_paged(client, mail(author, to, since), PAGE_EVENTS, MAX_PAGES).await
+}
+
+/// What each instance wrote to our trade keys, by instance: see [`fetch_instance_mail`].
+pub type InstanceMail = BTreeMap<PublicKey, Result<Paged, String>>;
+
+/// Reads the messages of every instance in `wanted` to the trade keys listed with it
+/// ([`fetch_mail`]), all at once: there are as many as our runs have instances, a few.
+pub async fn fetch_instance_mail(
+    client: &Client,
+    wanted: BTreeMap<PublicKey, Vec<PublicKey>>,
+    since: Timestamp,
+) -> InstanceMail {
+    futures_util::future::join_all(wanted.into_iter().map(|(instance, to)| async move {
+        (instance, fetch_mail(client, instance, to, since).await)
+    }))
+    .await
+    .into_iter()
+    .collect()
+}
+
+/// What `mail` holds for the run on `instance` under trade key `key`, and whether all of it was
+/// read. An error when that instance's messages could not be.
+pub fn mail_for(
+    mail: &InstanceMail,
+    key: &PublicKey,
+    instance: &PublicKey,
+) -> Result<(Vec<Event>, bool), String> {
+    match mail.get(instance) {
+        Some(Ok(paged)) => {
+            let to_us = paged.events.iter().filter(|e| addressed_to(e, key));
+            Ok((to_us.cloned().collect(), paged.complete))
+        }
+        Some(Err(e)) => Err(e.clone()),
+        None => Err("the instance's messages were not asked for".into()),
+    }
+}
+
+/// True when `event` is addressed to `key` by a `p` tag.
+fn addressed_to(event: &Event, key: &PublicKey) -> bool {
+    let hex = key.to_hex();
+    event.tags.iter().any(|tag| {
+        let tag = tag.as_slice();
+        tag.first().map(String::as_str) == Some("p") && tag.get(1) == Some(&hex)
+    })
 }
 
 /// Merges per-relay reads, in the order given, into one read of at most `budget` events.
@@ -933,7 +1034,7 @@ mod tests {
         let keys = Keys::generate();
         let id = SubscriptionId::new("ours");
         let other = SubscriptionId::new("theirs");
-        let mut page = PageBuf::new(10);
+        let mut page = PageBuf::new(Filter::new().kind(Kind::TextNote), 10);
         let mut step = |n| page_step(&mut page, &id, n);
         let first = note_at(&keys, 1, 0);
         assert_eq!(
@@ -970,7 +1071,7 @@ mod tests {
     fn a_page_keeps_no_more_than_it_asked_for() {
         let keys = Keys::generate();
         let id = SubscriptionId::new("ours");
-        let mut page = PageBuf::new(3);
+        let mut page = PageBuf::new(Filter::new().kind(Kind::TextNote), 3);
         for n in 0..3 {
             let event = message(RelayMessage::event(id.clone(), note_at(&keys, 1, n)));
             assert_eq!(page_step(&mut page, &id, event), None);
@@ -984,9 +1085,38 @@ mod tests {
     }
 
     #[test]
+    fn what_was_not_asked_for_takes_no_room_and_leaves_the_page_unproven() {
+        let (ours, stranger) = (Keys::generate(), Keys::generate());
+        let id = SubscriptionId::new("ours");
+        let asked = Filter::new()
+            .author(ours.public_key())
+            .since(Timestamp::from(100));
+        let mut page = PageBuf::new(asked, 2);
+        let mut step = |n| page_step(&mut page, &id, n);
+        // More strangers' events than the page has room for, and one of ours from before the
+        // window: none is kept, and none ends the page.
+        for n in 0..5 {
+            let event = message(RelayMessage::event(id.clone(), note_at(&stranger, 200, n)));
+            assert_eq!(step(event), None);
+        }
+        let early = message(RelayMessage::event(id.clone(), note_at(&ours, 99, 0)));
+        assert_eq!(step(early), None);
+        let wanted = message(RelayMessage::event(id.clone(), note_at(&ours, 100, 0)));
+        assert_eq!(step(wanted), None);
+        assert_eq!(
+            step(message(RelayMessage::eose(id.clone()))),
+            Some(PageEnd::Stored)
+        );
+        // A relay that does not filter as asked may hold more behind what it sent.
+        assert!(page.strayed);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].pubkey, ours.public_key());
+    }
+
+    #[test]
     fn a_page_cut_short_is_not_taken_for_its_end() {
         let id = SubscriptionId::new("ours");
-        let mut events = PageBuf::new(10);
+        let mut events = PageBuf::new(Filter::new().kind(Kind::TextNote), 10);
         let disconnected = RelayNotification::RelayStatus {
             status: RelayStatus::Disconnected,
         };
@@ -1013,6 +1143,7 @@ mod tests {
             let next = pages.lock().expect("pages").next().unwrap_or(Page {
                 events: Vec::new(),
                 end: PageEnd::Stored,
+                strayed: false,
             });
             async move { next }
         })
@@ -1027,6 +1158,7 @@ mod tests {
             vec![Page {
                 events: vec![note_at(&keys, 1_000, 0)],
                 end: PageEnd::Cut("timed out".into()),
+                strayed: false,
             }],
             8,
         )
@@ -1039,6 +1171,7 @@ mod tests {
             vec![Page {
                 events: Vec::new(),
                 end: PageEnd::Cut("relay Disconnected".into()),
+                strayed: false,
             }],
             8,
         )
@@ -1051,10 +1184,12 @@ mod tests {
                 Page {
                     events: vec![note_at(&keys, 2_000, 1)],
                     end: PageEnd::Stored,
+                    strayed: false,
                 },
                 Page {
                     events: Vec::new(),
                     end: PageEnd::Cut("relay Disconnected".into()),
+                    strayed: false,
                 },
             ],
             8,
@@ -1067,6 +1202,7 @@ mod tests {
             vec![Page {
                 events: vec![note_at(&keys, 2_000, 1)],
                 end: PageEnd::Stored,
+                strayed: false,
             }],
             8,
         )
@@ -1083,15 +1219,18 @@ mod tests {
                 Page {
                     events: full.clone(),
                     end: PageEnd::Stored,
+                    strayed: false,
                 },
                 // The relay's cap gives the same ten again: nothing new in that second.
                 Page {
                     events: full,
                     end: PageEnd::Stored,
+                    strayed: false,
                 },
                 Page {
                     events: vec![note_at(&keys, 1_000, 99)],
                     end: PageEnd::Stored,
+                    strayed: false,
                 },
             ],
             8,
@@ -1204,6 +1343,139 @@ mod tests {
         // The page cap hid part of that one second: the read cannot prove it saw everything.
         assert!(!read.complete, "a skipped second is not proof of the end");
         client.shutdown().await;
+    }
+
+    /// A message (kind 14) from `from` to `to`, its content of no matter here.
+    fn letter(from: &Keys, to: &PublicKey, at: u64, n: usize) -> Event {
+        EventBuilder::new(Kind::PrivateDirectMessage, format!("letter {n}"))
+            .tag(Tag::public_key(*to))
+            .custom_created_at(Timestamp::from(at))
+            .finalize(from)
+            .expect("sign")
+    }
+
+    /// A stranger's flood, newer than the instance's answer and more than the read's whole
+    /// budget: the answer is read, and the read knows it saw everything (AUD-11).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_strangers_flood_takes_nothing_from_the_instances_messages() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let (instance, stranger, trade) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let us = trade.public_key();
+        let answer = letter(&instance, &us, 1_000, 0);
+        publish(&answer, &relays).await.expect("publish");
+        for n in 0..30 {
+            let junk = letter(&stranger, &us, 2_000 + n as u64, n);
+            publish(&junk, &relays).await.expect("publish");
+        }
+        let client = connected(&relays).await.expect("connect");
+        let since = Timestamp::from(500);
+
+        // Whoever wrote them, as it was asked before: two pages of ten end in the flood.
+        let anyone = Filter::new()
+            .kind(Kind::PrivateDirectMessage)
+            .pubkey(us)
+            .since(since);
+        let flooded = fetch_paged(&client, anyone, 10, 2).await.expect("read");
+        assert!(!flooded.complete);
+        assert!(!flooded.events.contains(&answer));
+
+        let ours = mail(instance.public_key(), [us], since);
+        let read = fetch_paged(&client, ours, 10, 2).await.expect("read");
+        assert!(read.complete);
+        assert_eq!(read.events, vec![answer]);
+        client.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mail_is_read_by_instance_and_handed_out_by_trade_key() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let [first, second, stranger] = [(); 3].map(|()| Keys::generate());
+        let [a, b] = [(); 2].map(|()| Keys::generate().public_key());
+        let to_a = letter(&first, &a, 1_000, 0);
+        let to_b = letter(&second, &b, 1_000, 1);
+        for event in [
+            &to_a,
+            &to_b,
+            &letter(&stranger, &a, 1_002, 2),
+            // An instance's word to a run that is not on it.
+            &letter(&second, &a, 1_003, 3),
+            // From before the window.
+            &letter(&first, &a, 999, 4),
+        ] {
+            publish(event, &relays).await.expect("publish");
+        }
+        let client = connected(&relays).await.expect("connect");
+        let (first, second) = (first.public_key(), second.public_key());
+        let wanted = BTreeMap::from([(first, vec![a]), (second, vec![b])]);
+        let mail = fetch_instance_mail(&client, wanted, Timestamp::from(1_000)).await;
+        client.shutdown().await;
+        assert_eq!(mail_for(&mail, &a, &first), Ok((vec![to_a], true)));
+        assert_eq!(mail_for(&mail, &b, &second), Ok((vec![to_b], true)));
+    }
+
+    #[test]
+    fn a_read_that_failed_costs_its_own_runs_only() {
+        let [instance, other] = [(); 2].map(|()| Keys::generate());
+        let a = Keys::generate().public_key();
+        let answer = letter(&instance, &a, 1_000, 0);
+        let (instance, other) = (instance.public_key(), other.public_key());
+        let read = |complete| {
+            Ok(Paged {
+                events: vec![answer.clone()],
+                complete,
+            })
+        };
+        let mail = InstanceMail::from([
+            (instance, read(true)),
+            (other, Err("relay gone".to_string())),
+        ]);
+        // The run on the instance that was read goes on, whatever came of the other.
+        let ok = mail_for(&mail, &a, &instance);
+        assert_eq!(ok, Ok((vec![answer.clone()], true)));
+        assert_eq!(mail_for(&mail, &a, &other), Err("relay gone".into()));
+        // Cut short, a read proves nothing.
+        let mail = InstanceMail::from([(instance, read(false))]);
+        let cut = mail_for(&mail, &a, &instance);
+        assert_eq!(cut, Ok((vec![answer.clone()], false)));
+        assert!(mail_for(&InstanceMail::new(), &a, &instance).is_err());
+    }
+
+    /// A relay that sends what it was not asked for has answered: it is not taken for one that is
+    /// down, and what it may hold back leaves the merged read incomplete, whatever another says.
+    #[tokio::test]
+    async fn a_relay_that_strays_leaves_the_merged_read_incomplete() {
+        let keys = Keys::generate();
+        let kept = note_at(&keys, 1_000, 0);
+        let end_of = |events: Vec<Event>, end, strayed| Page {
+            events,
+            end,
+            strayed,
+        };
+        let honest = || async {
+            let empty = |_| async { end_of(Vec::new(), PageEnd::Stored, false) };
+            read_relay(&Filter::new(), 10, 3, empty).await
+        };
+        for end in [PageEnd::Stored, PageEnd::Cut("timed out".into())] {
+            let astray = |_| async { end_of(Vec::new(), end.clone(), true) };
+            let read = read_relay(&Filter::new(), 10, 3, astray).await;
+            assert!(read.answered && !read.complete, "{read:?}");
+            let reads = [("a".to_string(), read), ("b".to_string(), honest().await)];
+            assert!(!merge_reads(reads, 100).expect("two answered").complete);
+        }
+        // What it sent that was asked for is kept, and its older pages are read on.
+        let mut pages = vec![
+            end_of(Vec::new(), PageEnd::Stored, false),
+            end_of(vec![kept.clone()], PageEnd::Stored, true),
+        ];
+        let read = read_relay(&Filter::new(), 10, 3, |_| {
+            let page = pages.pop().expect("two pages");
+            async move { page }
+        })
+        .await;
+        assert_eq!((read.events, read.complete), (vec![kept], false));
+        assert!(pages.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -664,3 +664,28 @@ async fn open_watches_are_limited_and_one_the_page_drops_frees_its_slot() {
     }
     assert!(freed, "the dropped watch's slot came back");
 }
+
+/// The program itself, not only the check it calls: an address off loopback and the tailnet stops
+/// it at once, with the way out named, and the flag takes it past that.
+#[test]
+fn the_program_refuses_an_open_address_unless_told() {
+    let run = |more: &[&str]| {
+        let nowhere = std::env::temp_dir().join("bipnip-webhost-no-such-dist");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bipnip-webhost"))
+            .arg("--dist")
+            .arg(nowhere)
+            .args(["--no-tor", "--listen", "0.0.0.0:0"])
+            .args(more)
+            .output()
+            .expect("run bipnip-webhost");
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let refused = run(&[]);
+    assert!(refused.contains("--insecure-listen"), "{refused}");
+    assert!(!refused.contains("no-such-dist"), "{refused}");
+    // With the flag it warns and goes on, to the next thing that is wrong here.
+    let warned = run(&["--insecure-listen"]);
+    assert!(warned.contains("WARNING"), "{warned}");
+    assert!(warned.contains("no-such-dist"), "{warned}");
+}

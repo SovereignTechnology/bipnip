@@ -715,6 +715,14 @@ impl SellerRun {
         self.instance
     }
 
+    /// The trade key whose message this run now waits for beside its instance's: the buyer's,
+    /// while the channel is out and the preimage is not in. Only the preimage travels peer to
+    /// peer, and it can come at no other time.
+    pub fn awaited_peer(&self) -> Option<PublicKey> {
+        self.buyer_trade
+            .filter(|_| self.state == SellerState::Opened)
+    }
+
     /// What this run offers.
     pub fn offered(&self) -> &LeaseOffer {
         &self.offer
