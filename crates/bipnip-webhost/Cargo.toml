@@ -13,10 +13,11 @@ name = "bipnip-webhost"
 path = "src/main.rs"
 
 [dependencies]
-# Tor: 0.47.0 is the newest release at least 7 days old (2026-11-10); 0.48.0 is 6 days old.
-arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"] }
+# Tor: 0.49.0 (2026-12-01) is the newest release at least 7 days old (2026-12-21). It allows rusqlite 0.41+, whose
+# bundled SQLite fixes RUSTSEC-2026-0459.
+arti-client = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"] }
 # The runtime type arti's TorClient is generic over (same release as arti-client).
-tor-rtcompat = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls"] }
+tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
 # arti's TLS (rustls 0.23) needs a process-wide crypto provider; ring is the one already in the tree.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
