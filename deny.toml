@@ -16,13 +16,7 @@ ignore = [
     # fork of upstream), which uses it for timestamps; replacing it there is fork divergence from upstream.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only via mostro-core (bipnip-core), no vulnerability" },
     #
-    # The entries below arrive with bipnip-webhost's arti-client (pinned =0.47.0).
-    # Bundled C SQLite before 3.54 (rusqlite `bundled` via arti's `static-sqlite`). The bug needs a process to open
-    # a database plus `-wal` pair that a less trusted party wrote. arti's only database is its directory cache
-    # under --tor-dir, and tor-dirmgr checks that directory and dir.sqlite3 with fs-mistrust before it opens them,
-    # refusing any that another user can write. arti 0.47 caps rusqlite < 0.41 (the fix is libsqlite3-sys 0.39 /
-    # rusqlite 0.41); arti 0.49 lifts the cap, so drop this entry at the arti bump.
-    { id = "RUSTSEC-2026-0459", reason = "arti's dir cache only; fs-mistrust refuses a cache dir other users can write; arti 0.47 caps rusqlite < 0.41" },
+    # The entries below arrive with bipnip-webhost's arti-client (pinned =0.49.0).
     # Marvin attack: timing of RSA *private-key* operations. arti uses rsa to verify relays' legacy identity
     # signatures; a client (no relay, no onion service) holds no RSA private key, so it never decrypts or signs.
     { id = "RUSTSEC-2023-0071", reason = "rsa via arti: client verifies relay signatures only, holds no RSA private key" },
@@ -30,10 +24,6 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "build-time proc macro via arti's pwd-grp; no safe upgrade" },
     # humantime is flagged unmaintained; arti-client and tor-circmgr use it to read config durations.
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; arti's tree only, no replacement there" },
-    # curve25519-dalek 4.1.3 (arti's tor-llcrypto: ed25519-dalek, x25519-dalek). The bug is in the AVX-512
-    # backend, which 4.0-4.1.3 compile only when build.rs sees a nightly rustc (`cfg(nightly)`);
-    # rust-toolchain.toml pins stable 1.94.0. The fix is 5.1, which no arti release takes yet.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend compiled only on nightly; toolchain pinned to stable 1.94.0" },
     #
     # heapless 0.8.0 reaches us through faster-hex 0.10.1 (nostr 0.45's hex encoding), which uses only a
     # `heapless::Vec` and `String` (its src/encode.rs): never an IntoIter, Deque, IndexMap, Spsc, sorted list or
