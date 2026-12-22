@@ -28,15 +28,17 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 
 use bipnip_ln::LightningBackend;
+use mostro_core::node_binding::Network;
 use mostro_core::prelude::Message;
 use nostr_sdk::prelude::{
     Client, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, PublicKey, Timestamp,
 };
 
-use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
+use super::run::{BuyerRun, BuyerState, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
+use crate::payee::{HeldBack, PayeeCheck};
 use crate::relay::{MAX_PAGES, PAGE_EVENTS, RELAY_TIMEOUT, connected, fetch_paged};
 use crate::ring_wire::{self, RingIncoming};
 
@@ -107,6 +109,8 @@ pub struct Link {
     /// Whether the instance answers an offer or a take sent again with what its first copy
     /// made, so a run may send one again (#115).
     repeats: Repeats,
+    /// The payments held back for the payee's binding, from one step to the next.
+    held_back: HeldBack,
 }
 
 impl std::fmt::Debug for Link {
@@ -139,6 +143,7 @@ impl Link {
             outcomes: PublishOutcomes::default(),
             read_complete: false,
             repeats: Repeats::default(),
+            held_back: HeldBack::default(),
         })
     }
 
@@ -163,6 +168,7 @@ impl Link {
             outcomes: PublishOutcomes::default(),
             read_complete: false,
             repeats: Repeats::default(),
+            held_back: HeldBack::default(),
         }
     }
 
@@ -219,6 +225,23 @@ impl Link {
     /// pushed an answer back).
     pub fn read_complete(&self) -> bool {
         self.read_complete
+    }
+
+    /// `backend` as a step of this link's run at `now` is to pay with it: a payment goes out
+    /// only to a node whose binding still stands on the relays ([`PayeeCheck`]).
+    pub fn check_payees<'a>(
+        &self,
+        backend: &'a dyn LightningBackend,
+        network: Network,
+        now: u64,
+    ) -> PayeeCheck<'a> {
+        PayeeCheck::new(
+            backend,
+            self.client.clone(),
+            self.held_back.clone(),
+            network,
+            now,
+        )
     }
 
     /// The trade key this link reads for.
@@ -562,8 +585,13 @@ pub async fn step_buyer(
 ) -> Result<StepReport, StoreError> {
     run.set_held(store.held().clone());
     let mut report = StepReport::default();
+    // Every payment of this step looks at its payee's binding first.
+    let checked = link
+        .check_payees(backend, run.contract().network, now)
+        .with_bond_to(run.instance(), run.instance_node())
+        .with_owed(run.state() == BuyerState::Active);
     if run.unsent() {
-        match run.pending(backend).await {
+        match run.pending(&checked).await {
             Ok(owed) => {
                 if send_all(link, &owed, &mut report).await {
                     run.set_unsent(false);
@@ -578,7 +606,7 @@ pub async fn step_buyer(
         Ok(received) => {
             for message in received {
                 match run
-                    .on_message(message.incoming, &message.sender, backend, now)
+                    .on_message(message.incoming, &message.sender, &checked, now)
                     .await
                 {
                     Ok(outgoing) => {
@@ -605,7 +633,7 @@ pub async fn step_buyer(
             }
         }
     }
-    match run.tick(backend, now).await {
+    match run.tick(&checked, now).await {
         Ok(outgoing) => {
             store.save_buyer(run)?;
             if !send_all(link, &outgoing, &mut report).await {
@@ -615,6 +643,7 @@ pub async fn step_buyer(
         }
         Err(e) => report.problems.push(format!("node: {e}")),
     }
+    report.problems.extend(checked.notes());
     if run.outcome_owed() {
         let done = match (link.outcomes.allows(run.announced()), run.outcome_event()) {
             (true, Some(Ok(builder))) => publish_outcome(link, builder, &mut report).await,

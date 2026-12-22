@@ -58,3 +58,20 @@ restores everything, and the node-bound key shares no derivation branch with the
 are never the same key and cannot be linked without the mnemonic. The node-derived variant (the key held
 inside LND or derived by Core Lightning) remains an option on top; the M0 spike showed LND can sign Nostr
 events with a derived key that never leaves the node.
+
+## Addendum (2026-12-21): the binding is looked up again before every payment
+
+A run checked a binding once, when it started, and paid up to a lease's length later. The invoice cannot
+show a node that was taken over in between: it still pays the node that was agreed on. The agent now asks
+the relays for the payee's newest statement right before each payment it makes, and holds the payment
+back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lease and ring drafts).
+
+- **There is no maximum age.** A binding stands until its node says otherwise. An age limit would make
+  every seller sign again on a schedule, and would still pay a node revoked a minute ago.
+- **When no relay answers, the payment waits.** Paying anyway would let whoever can cut the agent off from
+  its relays hide a revocation. The cost is that they can delay a payment, and so can someone who floods a
+  relay with events that name the node. An upfront invoice that expires meanwhile costs the lease, not the money.
+- **What it does not cover:** a node taken over whose owner has not revoked it; a relay that withholds a
+  revocation; and one that is down while another answers, if only it holds the revocation. A relay that is
+  down is left out of the read, or one dead relay would hold every payment. A revocation should go to
+  every relay the binding went to.

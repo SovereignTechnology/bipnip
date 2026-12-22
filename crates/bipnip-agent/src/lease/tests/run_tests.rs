@@ -13,7 +13,7 @@ use mostro_core::node_binding::{
     Action as BindingAction, Network, SignedStatement, Statement, sign_ln_message,
 };
 use mostro_core::prelude::{Action, CantDoReason, Message, Payload, Peer};
-use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
+use nostr_sdk::prelude::{Event, FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret};
@@ -59,15 +59,20 @@ impl Agent {
 
 /// `node`'s binding of `identity`.
 fn binding(node: &Node, identity: &Keys) -> String {
+    statement(node, identity, BindingAction::Bind, NOW - 60).as_json()
+}
+
+/// `node`'s statement about `identity`, made at `at`.
+fn statement(node: &Node, identity: &Keys, action: BindingAction, at: u64) -> Event {
     let secret = secp256k1::SecretKey::from_slice(&node.secret.secret_bytes()).expect("key");
     let node_key =
         secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::signing_only(), &secret);
     let statement = Statement::new(
-        BindingAction::Bind,
+        action,
         Network::Regtest,
         &identity.public_key().to_hex(),
         node_key,
-        NOW - 60,
+        at,
     )
     .expect("statement");
     let node_signature = sign_ln_message(statement.text().as_bytes(), &secret);
@@ -78,7 +83,6 @@ fn binding(node: &Node, identity: &Keys) -> String {
     .to_event_builder()
     .finalize(identity)
     .expect("event")
-    .as_json()
 }
 
 /// The one message an answer holds, which must be for the instance.

@@ -36,6 +36,7 @@
 use crate::stall::{Dial, Stall};
 use bipnip_ln::{ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
+use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
 use mostro_core::prelude::{Action, CantDoReason, Message};
 use mostro_core::ring::{Ring, RingTerms};
@@ -764,6 +765,16 @@ impl RingRun {
     /// Positions the closing report named as having lost their bond.
     pub fn reported_slashed(&self) -> &[u8] {
         &self.slashed
+    }
+
+    /// The node (66 hex) our bond is paid to, in a ring with one: the instance's.
+    pub fn instance_node(&self) -> Option<&str> {
+        self.instance_node.as_deref()
+    }
+
+    /// The network the ring is on.
+    pub fn network(&self) -> Network {
+        self.terms.network
     }
 
     /// Our bond payment, once the instance's invoice passed our checks.

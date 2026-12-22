@@ -444,14 +444,49 @@ pub async fn fetch_statements(
     let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
     client.shutdown().await;
     let events = fetched.map_err(|e| format!("fetch: {e}"))?;
+    Ok(statements_of(events.iter(), node_pubkey))
+}
+
+/// The binding statements of `node_pubkey` among `events` that verify, oldest first, each once.
+fn statements_of<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    node_pubkey: &str,
+) -> Vec<SignedStatement> {
     let mut statements: Vec<SignedStatement> = events
-        .iter()
+        .into_iter()
         .filter_map(|event| SignedStatement::from_event(event).ok())
         .filter(|s| s.statement.node_pubkey.to_string() == node_pubkey)
         .collect();
     statements.sort_by_key(|s| s.statement.created_at);
     statements.dedup();
-    Ok(statements)
+    statements
+}
+
+/// What the relays hold of one node's binding, as [`read_statements`] found it.
+#[derive(Debug, Clone, Default)]
+pub struct Statements {
+    /// Every statement read that verifies, binds and revocations alike, oldest first.
+    pub statements: Vec<SignedStatement>,
+    /// Whether everything the relays hold was read ([`Paged::complete`]). If not, a newer
+    /// statement may be among what was not.
+    pub complete: bool,
+}
+
+/// As [`fetch_statements`], over a connection there is already, and saying whether the read was
+/// complete. Whoever published a statement does not matter, only who signed it: a node that lost
+/// its Nostr key revokes its binding under another.
+///
+/// Anyone may publish an event that names the node, so a flood of them can keep a read from
+/// ever being complete.
+pub async fn read_statements(client: &Client, node_pubkey: &str) -> Result<Statements, String> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_NODE_BINDING))
+        .identifier(node_pubkey);
+    let paged = fetch_paged(client, filter, PAGE_EVENTS, MAX_PAGES).await?;
+    Ok(Statements {
+        statements: statements_of(&paged.events, node_pubkey),
+        complete: paged.complete,
+    })
 }
 
 /// The node `instance` runs on `network`, by its own published binding (66 hex), if the relays

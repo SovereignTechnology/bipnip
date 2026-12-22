@@ -10,6 +10,7 @@ pub mod keys;
 pub mod lease;
 pub mod lease_wire;
 pub mod lock;
+pub mod payee;
 pub mod record;
 pub mod relay;
 pub mod ring;

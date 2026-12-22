@@ -104,6 +104,15 @@ A binding carried in a message must verify and bind that node, on that network, 
 sent the message. That shows the node once vouched for the key; a receiver that can reach relays still
 looks for a newer revocation.
 
+A payment comes long after that check: hours after a take, or a lease's whole length. Right before each one
+(the upfront share, the completion share, a bond) the buyer's agent asks the relays for the newest statement
+of the node it is about to pay, and pays only if that is a `bind` on the lease's network; for a bond, a
+`bind` to the instance's own key. After a `revoke`, or when no relay answers or one that does cannot be read
+to the end, nothing is paid and the agent looks again later. The lease does not end by it: a seller that
+revoked its binding is paid once its node is bound again, if the invoice is still good then. The completion
+share alone is also paid when the relays hold no statement of the node at all: it is earned by then, and a
+relay that dropped an old event revokes nothing.
+
 A seller with no answer to its `lease-offer` sends it again while the offer can be taken: unchanged,
 from the same identity and trade key, under the same request id. An instance that was down when the
 first copy reached the relays never reads it. The instance answers a repeat with the order its first

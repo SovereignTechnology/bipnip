@@ -1922,6 +1922,13 @@ impl BuyerRun {
         }
     }
 
+    /// The node (66 hex) our bond is paid to, when the order asks for one: the instance's.
+    pub fn instance_node(&self) -> Option<&str> {
+        self.bond_terms
+            .as_ref()
+            .map(|terms| terms.instance_node.as_str())
+    }
+
     /// The bond the order asks of us, in satoshi; 0 for none.
     pub fn bond_sat(&self) -> u64 {
         self.bond_terms.as_ref().map_or(0, |terms| terms.bond_sat)
@@ -1952,7 +1959,8 @@ impl BuyerRun {
         self.lease.contract()
     }
 
-    /// Why the channel the seller reported has not passed our node's check yet, if it has not.
+    /// What the run waits on, as it last looked: why a payment did not go out, or why the channel
+    /// the seller reported has not passed our node's check yet.
     pub fn waiting_on(&self) -> Option<&str> {
         self.waiting_on.as_deref()
     }
@@ -2097,6 +2105,7 @@ impl BuyerRun {
                     Ok(PaymentState::InFlight)
                 ) {
                     self.state = BuyerState::Paid;
+                    self.waiting_on = None;
                     return Ok(Vec::new());
                 }
                 let paid = self
@@ -2109,9 +2118,11 @@ impl BuyerRun {
                     )
                     .await?;
                 if let PaymentState::Failed { reason } = paid {
+                    self.waiting_on = Some(format!("the upfront payment failed: {reason}"));
                     return Err(RunError::PaymentFailed(reason));
                 }
                 self.state = BuyerState::Paid;
+                self.waiting_on = None;
                 Ok(Vec::new())
             }
             (Incoming::ChannelOpened { channel, .. }, BuyerState::Paid) => {
@@ -2177,7 +2188,10 @@ impl BuyerRun {
             return Ok(Vec::new());
         }
         if self.state == BuyerState::Taking {
-            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms) {
+            // Once it is out, what we wait on is no longer the bond's to say.
+            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms)
+                && !bond.sent
+            {
                 let failure = bond::pay_bond(backend, bond, terms.bond_sat)
                     .await
                     .map_err(LeaseStepError::from)?;
