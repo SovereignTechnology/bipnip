@@ -162,7 +162,7 @@ impl Wired {
     async fn new(name: &str) -> Self {
         let wired = Self::on(name, LocalRelay::builder().build()).await;
         // A buyer pays a node only while the relays hold its binding.
-        publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, NOW - 60).await;
+        publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, now() - 60).await;
         wired
     }
 
@@ -1259,11 +1259,66 @@ fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
     assert!(fine.launch_notes("the take").is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_payment_can_follow_activation_in_the_same_step() {
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent};
+
+    let wired = Wired::on("late-activation", LocalRelay::builder().build()).await;
+    let stage = &wired.stage;
+    let (mut seller, mut buyer) = stage.opened().await;
+    stage.confirm(&seller);
+    let release = buyer.tick(&stage.buyer_node, NOW).await.expect("release");
+    assert_eq!(buyer.state(), BuyerState::Released);
+    let active = super::to_instance(
+        stage
+            .peer_to_seller(&mut seller, &release[0])
+            .await
+            .expect("preimage"),
+    );
+    stage.age(&seller, buyer.contract().terms.duration_blocks);
+    let bill = super::to_instance(seller.tick(&stage.seller_node, NOW).await.expect("bill"));
+
+    let mut link = Link::shared(
+        wired.instance.client.clone(),
+        stage.buyer.identity.clone(),
+        stage.buyer.trade.clone(),
+        stage.instance_key(),
+        0,
+    );
+    let addressed = |message: &Message, at: u64| {
+        let event =
+            lease_wire::seal_for_peer(message, &stage.instance, stage.buyer.trade.public_key())
+                .expect("seal");
+        EventBuilder::new(event.kind, event.content)
+            .tags(event.tags)
+            .custom_created_at(at.into())
+            .finalize(&stage.instance)
+            .expect("sign")
+    };
+    link.deliver(
+        vec![addressed(&active, NOW - 1), addressed(&bill, NOW)],
+        true,
+    );
+
+    let report = step_buyer(
+        &mut buyer,
+        &mut link,
+        &stage.buyer_node,
+        &wired.buyer_store,
+        NOW,
+    )
+    .await
+    .expect("step");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(buyer.state(), BuyerState::Complete);
+}
+
 /// A seller whose node revokes its binding after the take is not paid, although its invoice is
 /// all the contract asks for. The lease waits, says why, and goes on once the node is bound again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     let mut wired = Wired::new("revoked").await;
+    let binding_time = now();
     let (mut seller, offer) = SellerRun::offer(
         wired.stage.instance_key(),
         wired.stage.offer.clone(),
@@ -1289,7 +1344,13 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
         .await
         .expect("launch");
-    publish_statement(&wired.stage, &wired.relays, BindingAction::Revoke, NOW - 30).await;
+    publish_statement(
+        &wired.stage,
+        &wired.relays,
+        BindingAction::Revoke,
+        binding_time - 30,
+    )
+    .await;
 
     // Until the seller's invoice is with the instance, and so with the buyer.
     for _ in 0..20 {
@@ -1330,7 +1391,13 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     assert_eq!(paid, 0, "nothing left the buyer's node");
 
     // The same invoice, once the seller's node is bound again.
-    publish_statement(&wired.stage, &wired.relays, BindingAction::Bind, NOW - 10).await;
+    publish_statement(
+        &wired.stage,
+        &wired.relays,
+        BindingAction::Bind,
+        binding_time - 10,
+    )
+    .await;
     let report = step_buyer(
         &mut buyer,
         &mut buyer_link,

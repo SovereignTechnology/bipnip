@@ -30,7 +30,7 @@ use lightning_invoice::Bolt11Invoice;
 use mostro_core::node_binding::{Action, Network, SignedStatement, latest_for_node};
 use nostr_sdk::prelude::{Client, PublicKey};
 
-use crate::relay;
+use crate::{lease::cmd::unix_now, relay};
 
 /// How long a payment that was held back waits before the relays are asked again, in seconds. A
 /// run looks every few seconds.
@@ -166,7 +166,7 @@ impl<'a> PayeeCheck<'a> {
             key: instance.map(|(key, _)| key),
             unlisted: self.owed && instance.is_none(),
         };
-        verdict(node, &read.statements, wanted, self.now)?;
+        verdict(node, &read.statements, wanted, unix_now())?;
         if !read.complete {
             // What was read allows it, but a revocation may be in what was not.
             return Err("its node's binding statements could not all be read".into());
@@ -424,6 +424,9 @@ mod tests {
         let client = relay::connected(&relays).await.expect("connect");
         let (ours, theirs) = nodes();
         let (key, stranger) = (Keys::generate(), Keys::generate());
+        let payment_time = unix_now();
+        // Simulate an old step clock so these statements are outside its future horizon.
+        let step_start = payment_time - 1_200;
         let memory = HeldBack::default();
         let check =
             |now| PayeeCheck::new(&ours, client.clone(), memory.clone(), Network::Regtest, now);
@@ -438,14 +441,14 @@ mod tests {
         }
 
         // Bound: paid.
-        publish(Action::Bind, &key, &key, NOW - 60).await;
-        let state = check(NOW).pay_invoice(&invoices[0], 10, 5).await;
+        publish(Action::Bind, &key, &key, payment_time - 60).await;
+        let state = check(step_start).pay_invoice(&invoices[0], 10, 5).await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         assert_eq!(payments(&ours), 1);
 
         // The owner lost the key as well, and publishes the revocation under another.
-        publish(Action::Revoke, &key, &stranger, NOW - 30).await;
-        let step = check(NOW + 1);
+        publish(Action::Revoke, &key, &stranger, payment_time - 30).await;
+        let step = check(step_start + 1);
         assert!(held(&step, &invoices[1]).await.contains("revoked"));
         let notes = step.notes();
         assert!(
@@ -454,15 +457,15 @@ mod tests {
         );
         assert_eq!(payments(&ours), 1, "the node was not asked to pay");
         // A lease's last share waits as well.
-        let step = check(NOW + 1 + HOLD_SECS).with_owed(true);
+        let step = check(step_start + 1 + HOLD_SECS).with_owed(true);
         assert!(held(&step, &invoices[1]).await.contains("revoked"));
 
         // Bound again. The relays are asked again only after the wait, and nothing is said twice.
-        publish(Action::Bind, &key, &key, NOW - 10).await;
-        let step = check(NOW + 2 * HOLD_SECS);
+        publish(Action::Bind, &key, &key, payment_time - 10).await;
+        let step = check(step_start + 2 * HOLD_SECS);
         assert!(held(&step, &invoices[1]).await.contains("revoked"));
         assert_eq!(step.notes(), Vec::<String>::new());
-        let step = check(NOW + 1 + 2 * HOLD_SECS);
+        let step = check(step_start + 1 + 2 * HOLD_SECS);
         let state = step.pay_invoice(&invoices[1], 10, 5).await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         assert_eq!(payments(&ours), 2);
@@ -476,6 +479,7 @@ mod tests {
         let client = relay::connected(&relays).await.expect("connect");
         let (ours, theirs) = nodes();
         let (instance, other) = (Keys::generate(), Keys::generate());
+        let payment_time = unix_now();
         let bond = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
         let check = |now| {
             PayeeCheck::new(
@@ -490,7 +494,7 @@ mod tests {
             .with_owed(true)
         };
         assert!(held(&check(NOW), &bond).await.contains("no binding"));
-        for (key, at) in [(&instance, NOW - 60), (&other, NOW - 50)] {
+        for (key, at) in [(&instance, payment_time - 60), (&other, payment_time - 50)] {
             let event = event(&theirs, Action::Bind, Network::Regtest, key, key, at);
             relay::publish(&event, &relays).await.expect("publish");
         }
@@ -502,7 +506,7 @@ mod tests {
             Network::Regtest,
             &instance,
             &instance,
-            NOW - 40,
+            payment_time - 40,
         );
         relay::publish(&event, &relays).await.expect("publish");
         let state = check(NOW).pay_invoice(&bond, 10, 5).await;

@@ -588,8 +588,7 @@ pub async fn step_buyer(
     // Every payment of this step looks at its payee's binding first.
     let checked = link
         .check_payees(backend, run.contract().network, now)
-        .with_bond_to(run.instance(), run.instance_node())
-        .with_owed(run.state() == BuyerState::Active);
+        .with_bond_to(run.instance(), run.instance_node());
     if run.unsent() {
         match run.pending(&checked).await {
             Ok(owed) => {
@@ -633,6 +632,8 @@ pub async fn step_buyer(
             }
         }
     }
+    // An activation message can make the completion share payable in this step.
+    let checked = checked.with_owed(run.state() == BuyerState::Active);
     match run.tick(&checked, now).await {
         Ok(outgoing) => {
             store.save_buyer(run)?;
