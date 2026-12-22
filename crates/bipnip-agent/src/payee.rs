@@ -325,12 +325,12 @@ impl LightningBackend for PayeeCheck<'_> {
 mod tests {
     use std::time::Duration;
 
-    use nostr_sdk::local_relay::MockRelay;
-    use nostr_sdk::prelude::{Event, FinalizeEvent, Keys};
+    use nostr_sdk::local_relay::{LocalRelay, MockRelay};
+    use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 
     use super::*;
     use crate::lease::tests::{NOW, Node, World, secret};
-    use mostro_core::node_binding::{Statement, sign_ln_message};
+    use mostro_core::node_binding::{KIND_NODE_BINDING, Statement, sign_ln_message};
 
     fn nodes() -> (Node, Node) {
         let world = Arc::new(Mutex::new(World::default()));
@@ -479,6 +479,58 @@ mod tests {
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         assert_eq!(payments(&ours), 2);
         client.shutdown().await;
+    }
+
+    /// Strangers' events that name the node fill the page of a relay that gives five at a time.
+    /// A lease's last share is paid when a node has no statement at all, so a read that took them
+    /// for all the relay holds would pay a node that was revoked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flood_on_a_relay_with_small_pages_hides_no_revocation() {
+        let key = Keys::generate();
+        // After the revocation, and in its own second.
+        for flooded in [NOW - 10, NOW - 30] {
+            let (ours, theirs) = nodes();
+            let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+            let relay = LocalRelay::builder().max_filter_limit(5).build();
+            relay.run().await.expect("relay");
+            let relays = vec![relay.url().await.to_string()];
+            for (action, at) in [(Action::Bind, NOW - 60), (Action::Revoke, NOW - 30)] {
+                // The revocation under another key, or it would replace the binding.
+                let publisher = match action {
+                    Action::Bind => key.clone(),
+                    Action::Revoke => Keys::generate(),
+                };
+                let event = event(&theirs, action, Network::Regtest, &key, &publisher, at);
+                relay::publish(&event, &relays).await.expect("publish");
+            }
+            for _ in 0..10 {
+                let junk = EventBuilder::new(Kind::Custom(KIND_NODE_BINDING), "")
+                    .tag(Tag::identifier(theirs.id()))
+                    .custom_created_at(Timestamp::from(flooded))
+                    .finalize(&Keys::generate())
+                    .expect("sign");
+                relay::publish(&junk, &relays).await.expect("publish");
+            }
+            let client = relay::connected(&relays).await.expect("connect");
+            let step = PayeeCheck::new(
+                &ours,
+                client.clone(),
+                HeldBack::default(),
+                Network::Regtest,
+                NOW,
+            )
+            .with_owed(true);
+            let why = held(&step, &invoice).await;
+            assert!(
+                why.contains("revoked") || why.contains("not all be read"),
+                "{why}"
+            );
+            if flooded > NOW - 30 {
+                assert!(why.contains("revoked"), "read behind the flood: {why}");
+            }
+            assert_eq!(payments(&ours), 0);
+            client.shutdown().await;
+        }
     }
 
     /// A step that waited a long time judges the statements, and counts the wait it sets, by the

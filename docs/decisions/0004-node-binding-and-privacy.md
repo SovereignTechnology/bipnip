@@ -78,7 +78,8 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
   revocation; and one that is down while another answers, if only it holds the revocation. A relay that is
   down is left out of the read, or one dead relay would hold every payment. A revocation should go to
   every relay the binding went to. Nor does it see past a flood dated to the revocation's own second on a
-  relay that gives fewer than 100 events a page: a read takes a shorter page of repeats for the end.
+  relay that gives fewer than 100 events a page, if that relay holds nothing older that names the node: a
+  short page of repeats with nothing behind it is taken for all there is.
 - **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the instance's
   is held to the bond's rule for its own shares too, and waits if the relays lost that node's binding.
 - **What the relays learn.** Each lookup names the payee's node, on the connection the agent also reads its

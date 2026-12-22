@@ -33,9 +33,10 @@ pub const PAGE_EVENTS: usize = 500;
 /// merged read at `max_pages * page` events, whatever the number of relays.
 pub const MAX_PAGES: usize = 8;
 
-/// The fewest events a relay is taken to give in one page when it holds more. A page of
-/// repeats smaller than this ends a relay's read; a relay that caps pages lower could hide part
-/// of a flooded second without the read saying so. Relays cap pages in the hundreds.
+/// The fewest events a relay is taken to give in one page when it holds more; relays cap pages
+/// in the hundreds. A page of repeats smaller than this ends a relay's read once the relay has
+/// nothing older either. If it has, its cap is that low, and the read says it is not complete.
+/// Only where nothing older is left can such a relay hide part of a flooded second unnoticed.
 const MIN_PAGE_CAP: usize = 100;
 
 /// What one paged read brought back.
@@ -268,6 +269,8 @@ where
     let mut strayed = false;
     // The most events this relay gave in one page: a lower bound on its page cap.
     let mut biggest = 0usize;
+    // The last page looked like the relay's end; this one asks whether anything is older.
+    let mut at_end = false;
     for _ in 0..max_pages {
         let mut one = filter.clone().limit(page);
         if let Some(until) = until {
@@ -302,19 +305,24 @@ where
             read.complete = !skipped && !strayed;
             return read;
         };
+        // Something is older after all, so the relay cut the page before: it caps pages that low,
+        // and may hold more of the second the page stood on.
+        skipped |= std::mem::take(&mut at_end);
         until = Some(if new == 0 {
             // Nothing new: the page held only events at `oldest`, the second the cursor stands
-            // on, all read before. Fewer than the relay has given in one page, or fewer than any
-            // relay caps a page at, means it stopped because it holds nothing more at or before
-            // that second: the end.
-            if got < biggest || got < page.min(MIN_PAGE_CAP) {
+            // on, all read before. Fewer than the relay has given in one page means it stopped
+            // because it holds nothing more at or before that second: the end.
+            let earlier = oldest.as_secs().checked_sub(1);
+            at_end = got < page.min(MIN_PAGE_CAP);
+            if got < biggest || (at_end && earlier.is_none()) {
                 read.complete = !skipped && !strayed;
                 return read;
             }
             // As many as its biggest page: its cap may hide more in that second. Step past it
-            // to read what is older, but the read can no longer prove it saw everything.
-            skipped = true;
-            match oldest.as_secs().checked_sub(1) {
+            // to read what is older. The read can then no longer prove it saw everything, unless
+            // that is fewer than a relay caps a page at and nothing older comes.
+            skipped |= !at_end;
+            match earlier {
                 Some(earlier) => Timestamp::from(earlier),
                 None => return read,
             }
@@ -1245,6 +1253,43 @@ mod tests {
         assert!(!read.complete);
     }
 
+    /// A relay that caps its pages below [`MIN_PAGE_CAP`]: a flood in any later second fills its
+    /// page, which then repeats like the end of a relay that holds no more than that.
+    #[tokio::test]
+    async fn a_low_page_cap_neither_hides_what_is_older_nor_passes_for_the_end() {
+        let keys = Keys::generate();
+        let page = |events: &[Event]| Page {
+            events: events.to_vec(),
+            end: PageEnd::Stored,
+            strayed: false,
+        };
+        let flood: Vec<Event> = (0..5).map(|n| note_at(&keys, 2_000, n)).collect();
+        let older = [note_at(&keys, 1_000, 99)];
+        let read = scripted(
+            vec![page(&flood), page(&flood), page(&older), page(&older)],
+            8,
+        )
+        .await;
+        assert!(read.events.contains(&older[0]), "read behind the flood");
+        assert!(!read.complete, "the flooded second may hold more");
+
+        // The same page twice and nothing older: that is all the relay holds.
+        let read = scripted(vec![page(&flood), page(&flood)], 8).await;
+        assert_eq!(read.events.len(), 5);
+        assert!(read.complete);
+
+        // The question whether anything is older went unanswered: not known to be the end.
+        let cut = Page {
+            events: Vec::new(),
+            end: PageEnd::Cut("timed out".into()),
+            strayed: false,
+        };
+        let read = scripted(vec![page(&flood), page(&flood), cut], 8).await;
+        assert!(!read.complete);
+        let read = scripted(vec![page(&flood), page(&flood)], 2).await;
+        assert!(!read.complete, "nor when the pages ran out first");
+    }
+
     #[test]
     fn the_merged_read_keeps_to_its_event_budget() {
         let keys = Keys::generate();
@@ -1381,7 +1426,8 @@ mod tests {
         assert!(!flooded.events.contains(&answer));
 
         let ours = mail(instance.public_key(), [us], since);
-        let read = fetch_paged(&client, ours, 10, 2).await.expect("read");
+        // One more page than that: to see that nothing is older than the one message.
+        let read = fetch_paged(&client, ours, 10, 3).await.expect("read");
         assert!(read.complete);
         assert_eq!(read.events, vec![answer]);
         client.shutdown().await;

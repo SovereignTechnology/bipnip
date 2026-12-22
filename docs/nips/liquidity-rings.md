@@ -108,7 +108,8 @@ the copy.
    `ring-bond-invoice`. The member's agent pays it only if it pays **the node the instance's own binding
    names**, for exactly the bond in the roster, on the ring's network, with a final CLTV delta of at most
    720 blocks. Right before it pays, the agent asks the relays whether that binding still stands, and waits if
-   it was revoked or replaced, or if none of them answers. A bond not paid within an hour cancels the ring; the bonds already locked are returned.
+   it was revoked or replaced, or if none of them answers. A bond not paid within an hour cancels the ring;
+   the bonds already locked are returned.
 6. **Open.** When the instance has every commit (and, in a ring with a bond, every bond is locked) it sends
    the commits in `ring-open`. A member opens **only
    after** checking that there is exactly one valid commit per member, by the key that member's node vouches
