@@ -81,3 +81,6 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
   relay that gives fewer than 100 events a page: a read takes a shorter page of repeats for the end.
 - **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the instance's
   is held to the bond's rule for its own shares too, and waits if the relays lost that node's binding.
+- **What the relays learn.** Each lookup names the payee's node, on the connection the agent also reads its
+  messages with. A relay can link the agent's trade keys to that node and see when a payment to it is due, also
+  one that is then held back. It does not see the invoice, the amount or whether the payment went out.
