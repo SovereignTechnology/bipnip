@@ -239,11 +239,18 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.connect(("192.0.2.1", 9))
 print(s.getsockname()[0])' 2>/dev/null || true)
 case "$IP" in "" | 127.*) fail "the VM has no address but loopback (${IP:-none})" ;; esac
-host() { # listen address, log name
-  runuser -u bipweb -- /opt/bipnip-web/bipnip-webhost --dist /opt/bipnip-web/dist --listen "$1" \
-    --allow-host "$1" --no-tor --agent-socket "$DOOR_DIR/web.sock" > "$W/$2.log" 2>&1 &
+host() { # listen address, log name, more flags
+  local at=$1 name=$2; shift 2
+  runuser -u bipweb -- /opt/bipnip-web/bipnip-webhost --dist /opt/bipnip-web/dist --listen "$at" "$@" \
+    --allow-host "$at" --no-tor --agent-socket "$DOOR_DIR/web.sock" > "$W/$name.log" 2>&1 &
 }
-host "$IP:12600" host-vm
+# The VM's address is not on a tailnet: refused, unless asked for by name.
+if timeout 30 runuser -u bipweb -- /opt/bipnip-web/bipnip-webhost --dist /opt/bipnip-web/dist \
+  --listen "$IP:12600" --allow-host "$IP:12600" --no-tor > "$W/host-refused.log" 2>&1; then
+  fail "the web host listened on $IP without --insecure-listen"
+fi
+grep -q -- --insecure-listen "$W/host-refused.log" || fail "the web host did not say why it refused $IP"
+host "$IP:12600" host-vm --insecure-listen
 host "127.0.0.1:12601" host-loopback
 wait_until 30 grep -q serving "$W/host-vm.log" || fail "the web host did not start"
 wait_until 30 grep -q serving "$W/host-loopback.log" || fail "the loopback web host did not start"
