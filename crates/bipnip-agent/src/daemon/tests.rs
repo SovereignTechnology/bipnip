@@ -654,6 +654,44 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert_eq!(world.payments.len(), 1);
 }
 
+/// An approval whose start fails before the grant is saved stays parked for another try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_approved_start_keeps_the_approval() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let agent = Agent::new(
+        "kept",
+        &url,
+        &Keys::generate().public_key(),
+        "max_runs = 1",
+        4,
+    );
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        // Over max_capacity_per_day_sat: parked.
+        let parked = error(&agent.socket(), "lease.offer", offer).await;
+        assert_eq!(parked["code"], json!("needs-approval"), "{parked}");
+        let approval = parked["approval"].as_str().expect("approval").to_string();
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"].as_array().map(Vec::len), Some(1));
+        // The binding cannot be published before the grant is saved: no side effect.
+        relay.shutdown();
+        let failed = error(&agent.socket(), "approve", json!({"approval": approval})).await;
+        assert_eq!(failed["code"], json!("relay"), "{failed}");
+        // The approval is still listed and no run was started.
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"].as_array().map(Vec::len), Some(1));
+        assert_eq!(waiting["approvals"][0]["approval"], json!(approval));
+        assert_eq!(lease_state(&agent.socket()).await, None);
+    };
+    tokio::select! {
+        end = agent.run(&world, "kept") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
 /// A node key, any real one: what `record` would ask about.
 const SOME_NODE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 

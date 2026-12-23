@@ -1118,11 +1118,9 @@ impl Engine {
                     params: parked.params.clone(),
                     call,
                 };
-                // Consume the approval *before* the run starts: if the daemon dies (or the run
-                // fails) after any side effect, the approval is already gone and cannot be
-                // spent twice. A failure before any side effect just means the operator
-                // approves again.
-                self.policy.unpark(approval).map_err(internal)?;
+                // The approval is released in `start_run`, just before the grant is saved:
+                // a failure before any side effect (the order changed, the binding could not
+                // be published) leaves the approval in place so the operator can retry.
                 self.start_run(&again, Some(&parked), lines, &Caller::Owner)
                     .await
             }
@@ -1631,6 +1629,11 @@ impl Engine {
             relay::publish(binding, &self.config.relays)
                 .await
                 .map_err(|e| ApiError::new(Code::Relay, e))?;
+        }
+        // Release the approval only now, just before the grant is saved: everything that can
+        // fail without a side effect (preparation, `within`, the binding publish) has passed.
+        if let Some(parked) = approved {
+            self.policy.unpark(&parked.approval).map_err(internal)?;
         }
         // The grant is on disk before the run exists, so a run of the daemon's is never
         // without one.
