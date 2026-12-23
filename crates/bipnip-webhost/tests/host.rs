@@ -92,7 +92,11 @@ fn dist(coordinator_port: u16) -> PathBuf {
             "<html><head>\n<meta http-equiv=\"onion-location\" content=\"{{{{ ONION_LOCATION }}}}\" />\n<script>window.RobosatsSettings='{name}'</script>\n<script defer src=\"/static/frontend/main.js\"></script>\n</head><body></body></html>\n"
         )
     };
-    std::fs::write(dir.join("basic.html"), page("selfhosted-basic")).expect("write");
+    // The production build puts the page on one line and drops the quotes it can.
+    let minified = page("selfhosted-basic")
+        .replace('\n', "")
+        .replace("\"onion-location\"", "onion-location");
+    std::fs::write(dir.join("basic.html"), minified).expect("write");
     std::fs::write(dir.join("pro.html"), page("selfhosted-pro")).expect("write");
     std::fs::write(dir.join("static/frontend/main.js"), "console.log(1)").expect("write");
     std::fs::write(dir.join("secret.txt"), "outside static").expect("write");
@@ -206,16 +210,20 @@ async fn pages_carry_a_nonce_matching_the_csp() {
         "{csp}"
     );
     assert!(!csp.contains("unsafe-inline"), "{csp}");
-    assert!(!body.contains("onion-location"));
     assert!(body.contains("selfhosted-basic"));
     assert_eq!(hv(&h, "x-frame-options"), "DENY");
     assert_eq!(hv(&h, "cache-control"), "no-store");
-    let (_, h2, _) = call(addr, "GET", "/pro/", &[], "").await;
+    let (_, h2, pro) = call(addr, "GET", "/pro/", &[], "").await;
     assert_ne!(
         hv(&h2, "content-security-policy"),
         csp,
         "nonce is per response"
     );
+    assert!(pro.contains("selfhosted-pro"));
+    for page in [&body, &pro] {
+        assert!(!page.contains("onion-location"), "{page}");
+        assert!(!page.contains("{{"), "{page}");
+    }
 }
 
 #[tokio::test]
