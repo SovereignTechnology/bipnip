@@ -254,6 +254,12 @@ host "$IP:12600" host-vm --insecure-listen
 host "127.0.0.1:12601" host-loopback
 wait_until 30 grep -q serving "$W/host-vm.log" || fail "the web host did not start"
 wait_until 30 grep -q serving "$W/host-loopback.log" || fail "the loopback web host did not start"
+# The pages as built, not a fixture: scripts carry the nonce, and the onion-location tag is gone.
+for path in / /pro/; do
+  curl -fsS --max-time 10 "http://$IP:12600$path" > "$W/page.html" || fail "the web host did not serve $path"
+  grep -q '<script nonce=' "$W/page.html" || fail "$path has no script with a nonce"
+  if grep -qE 'onion-location|\{\{' "$W/page.html"; then fail "$path still has the onion-location tag"; fi
+done
 log "page at http://$IP:12600 (plain HTTP, not loopback: no secure context)"
 
 log "what the page asks for that happens where the agents run"
