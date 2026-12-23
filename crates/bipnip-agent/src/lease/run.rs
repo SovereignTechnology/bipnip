@@ -2160,7 +2160,8 @@ impl BuyerRun {
                 // looked at again: a payment that is out is found then, and paying again would
                 // not pay twice.
                 if let Err(LeaseStepError::Node(e)) = paid {
-                    self.waiting_on = Some(format!("our node to make the upfront payment ({e})"));
+                    let why = format!("our node gave an error for the upfront payment: {e}");
+                    self.waiting_on = Some(why);
                     return Err(RunError::PaymentFailed(e.to_string()));
                 }
                 let paid = paid?;
@@ -2239,10 +2240,9 @@ impl BuyerRun {
             if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms)
                 && !bond.sent
             {
-                let failure = bond::pay_bond(backend, bond, terms.bond_sat)
-                    .await
-                    .map_err(LeaseStepError::from)?;
-                self.waiting_on = failure.map(|why| format!("the bond payment failed: {why}"));
+                let paid = bond::pay_bond(backend, bond, terms.bond_sat).await;
+                self.waiting_on = bond::waits_on(&paid);
+                paid.map_err(LeaseStepError::from)?;
             }
             return Ok(Vec::new());
         }
@@ -2500,7 +2500,12 @@ impl BuyerRun {
             self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
-            return self.pay_completion(kept, backend, now).await;
+            let paid = self.pay_completion(kept, backend, now).await;
+            if let Err(RunError::Step(LeaseStepError::Node(e))) = &paid {
+                let why = format!("our node gave an error for the completion payment: {e}");
+                self.waiting_on = Some(why);
+            }
+            return paid;
         }
         if terms.completion_sat().map_err(LeaseStepError::from)? == 0 {
             if ran {

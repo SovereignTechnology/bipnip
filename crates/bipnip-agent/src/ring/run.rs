@@ -1344,8 +1344,9 @@ impl RingRun {
         let Some(bond) = &mut self.bond else {
             return Ok(());
         };
-        let failure = super::bond::pay_bond(backend, bond, self.terms.bond_sat).await?;
-        self.waiting_on = failure.map(|reason| format!("the bond payment failed: {reason}"));
+        let paid = super::bond::pay_bond(backend, bond, self.terms.bond_sat).await;
+        self.waiting_on = super::bond::waits_on(&paid);
+        paid?;
         Ok(())
     }
 

@@ -203,7 +203,8 @@ impl Heard {
         }
         // What counts now is only bindings that fit. The newest is kept, for a revocation from
         // before it that is read later; the oldest, for a clock that goes back to before the
-        // newest; and what is still to come.
+        // newest; and what is still to come. If both happen, only one from in between may allow
+        // the payment, which then waits until a binding is read again.
         let bound = |(at, said): &&(u64, Said)| matches!(said, Said::Bound(_)) && *at <= horizon;
         let bound = self.said.iter().rfind(bound).cloned();
         while self.said.len() > MAX_SAID
@@ -371,8 +372,9 @@ impl<'a> PayeeCheck<'a> {
             unlisted: self.owed && instance.is_none(),
         };
         let hear = |found: &Found| {
-            self.held
-                .hear(node, &key, &found.statements, wanted, self.now())
+            let now = self.now();
+            let statements = found.statements(now);
+            self.held.hear(node, &key, &statements, wanted, now)
         };
         let half =
             |why: &str| format!("its node's binding statements could not all be read ({why})");
@@ -1155,6 +1157,36 @@ mod tests {
         assert!(reason.contains("no binding"), "{reason}");
         assert_eq!(payments(&ours), 0);
         let paid = look(&bound, 5, false).await;
+        assert!(matches!(paid, PaymentState::Succeeded { .. }));
+    }
+
+    /// A binding can expire while the relays are still asked for the rest. Then it pays nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_binding_that_expires_during_the_look_does_not_count() {
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        // A look at `NOW` that takes twice as long as `slow`.
+        let look = async |expires: u64, slow| {
+            let bound = theirs.says(Action::Bind, Network::Regtest, &key, NOW - 60);
+            let bound = bound.tag(Tag::expiration(Timestamp::from(expires)));
+            let bound = bound.finalize(&key).expect("sign");
+            let mut relay = Fake::holding(vec![(NOW - 60, bound.as_json())]);
+            relay.slow = slow;
+            let (client, held) = (relay.client().await, HeldBack::default());
+            let step = PayeeCheck::new(&ours, client, held, Network::Regtest, NOW);
+            let paid = step.pay_invoice(&invoice, 10, 5).await;
+            paid.expect("an answer")
+        };
+        for (expires, slow) in [(NOW - 1, 0), (NOW + 1, 1)] {
+            let paid = look(expires, Duration::from_secs(slow)).await;
+            let PaymentState::Failed { reason } = paid else {
+                panic!("it was paid: {expires}");
+            };
+            assert!(reason.contains("no binding"), "{reason}");
+        }
+        assert_eq!(payments(&ours), 0);
+        let paid = look(NOW + 600, Duration::ZERO).await;
         assert!(matches!(paid, PaymentState::Succeeded { .. }));
     }
 

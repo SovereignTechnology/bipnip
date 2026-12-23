@@ -62,12 +62,15 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct Found {
     /// What the node said, binds and revocations alike, in no order. Some may be there twice.
-    pub statements: Vec<SignedStatement>,
+    said: Vec<Saying>,
     /// Why this may not be all, if it may not: a relay that answered did not give all it holds,
     /// and a newer statement may be in the rest. A relay that gives nothing at all (down,
     /// refusing, too slow) is left out: what it holds is not known either way.
     pub missing: Option<String>,
 }
+
+/// What the node said in one event, and the last second in which that counts, if there is one.
+type Saying = (SignedStatement, Option<Timestamp>);
 
 /// A look at what the relays hold of one node.
 pub struct Look {
@@ -118,7 +121,7 @@ impl Look {
         match side_by_side(reads).await {
             Ok(found) => Found::all(found),
             Err(why) => Found {
-                statements: Vec::new(),
+                said: Vec::new(),
                 missing: Some(why),
             },
         }
@@ -129,14 +132,22 @@ impl Found {
     /// What several relays or requests gave, taken together.
     pub fn all(parts: impl IntoIterator<Item = Found>) -> Self {
         let mut all = Found {
-            statements: Vec::new(),
+            said: Vec::new(),
             missing: None,
         };
         for part in parts {
-            all.statements.extend(part.statements);
+            all.said.extend(part.said);
             all.missing = all.missing.or(part.missing);
         }
         all
+    }
+
+    /// What of it counts at `now` (unix seconds): all but the bindings whose events have expired.
+    /// A look goes on after it has read one, so this is to be asked when it is over.
+    pub fn statements(&self, now: u64) -> Vec<SignedStatement> {
+        let counts = |last: &Option<Timestamp>| last.is_none_or(|last| now <= last.as_secs());
+        let counting = self.said.iter().filter(|(_, last)| counts(last));
+        counting.map(|(signed, _)| signed.clone()).collect()
     }
 }
 
@@ -160,7 +171,7 @@ async fn side_by_side<T: Send + 'static>(
 /// when the relay gives nothing at all.
 async fn read_all(url: RelayUrl, node: String) -> Result<(Line, Found), String> {
     let mut relay = Line::to(url).await?;
-    let (mut statements, mut walk) = (Vec::new(), Walk::default());
+    let (mut said, mut walk) = (Vec::new(), Walk::default());
     // Until the walk has come to the end.
     let mut missing = Some(relay.blame("more than can be read names the node"));
     let began = Instant::now();
@@ -179,7 +190,7 @@ async fn read_all(url: RelayUrl, node: String) -> Result<(Line, Found), String> 
             return Err(relay.blame(&why));
         }
         let ended = walk.step(&page);
-        statements.extend(page.said);
+        said.extend(page.said);
         if let Some(complete) = ended {
             let why = page
                 .cut
@@ -189,13 +200,7 @@ async fn read_all(url: RelayUrl, node: String) -> Result<(Line, Found), String> 
             break;
         }
     }
-    Ok((
-        relay,
-        Found {
-            statements,
-            missing,
-        },
-    ))
+    Ok((relay, Found { said, missing }))
 }
 
 /// The way back in time through what one relay holds, page by page.
@@ -323,11 +328,11 @@ impl Asked<'_> {
 
     /// What the node itself says in `event`, if it says something.
     ///
-    /// A binding needs the word of both keys, so its event must be valid. A revocation is the
-    /// node's word alone, and counts whatever became of the event around it. A relay may hold
-    /// nothing but a copy that is not valid: some take one with its signature written in another way,
-    /// and then have the event already when the owner sends it.
-    fn said_in(&self, event: &Value) -> Option<SignedStatement> {
+    /// A binding needs the word of both keys, so its event must be valid, and it counts until that
+    /// expires. A revocation is the node's word alone, and counts whatever became of the event
+    /// around it. A relay may hold nothing but a copy that is not valid: some take one with its
+    /// signature written in another way, and then have the event already when the owner sends it.
+    fn said_in(&self, event: &Value) -> Option<Saying> {
         let tags = event["tags"].as_array()?;
         let value = |name: &str| tags.iter().find(|tag| tag[0] == name)?[1].as_str();
         let signed = SignedStatement {
@@ -338,11 +343,11 @@ impl Asked<'_> {
             return None;
         }
         match signed.statement.action {
-            Action::Revoke => signed.verify().is_ok().then_some(signed),
+            Action::Revoke => signed.verify().is_ok().then_some((signed, None)),
             Action::Bind => {
                 let event = Event::deserialize(event).ok()?;
                 let valid = SignedStatement::from_event(&event).ok()?;
-                (!event.is_expired()).then_some(valid)
+                Some((valid, event.tags.expiration()))
             }
         }
     }
@@ -356,7 +361,7 @@ struct Page {
     /// How many more came. They may stand anywhere, or are not to be read.
     astray: usize,
     /// What the node said in any of them.
-    said: Vec<SignedStatement>,
+    said: Vec<Saying>,
     /// What the relay let us know meanwhile, the last of it.
     notice: Option<String>,
     /// Why this is not all the relay gives for the request, if it did not say that it is.
@@ -469,7 +474,7 @@ impl Line {
                 .then_some("it may hold more of what one key published than it gave");
             let short = page.cut.as_deref().or(more);
             found.missing = short.map(|why| self.blame(why));
-            found.statements.extend(page.said);
+            found.said.extend(page.said);
             if found.missing.is_some() {
                 break;
             }
@@ -585,6 +590,8 @@ pub(crate) mod tests {
         pub(crate) finds: Finds,
         /// Leaves out what has expired only when it has cut its answer to the limit.
         pub(crate) cuts_first: bool,
+        /// How long it takes to answer when it is asked for what a key published.
+        pub(crate) slow: Duration,
         /// What others publish while it answers, one event for each request in turn.
         pub(crate) meanwhile: Vec<(u64, String)>,
         /// How it answers each request in turn. The last way is also how it answers all that
@@ -617,6 +624,9 @@ pub(crate) mod tests {
                     while let Some(Ok(frame)) = ws.next().await {
                         let text = frame.to_text().unwrap_or_default();
                         self.heard.lock().expect("heard").push(text.to_string());
+                        if text.contains(r#""authors""#) {
+                            tokio::time::sleep(self.slow).await;
+                        }
                         let Some(answers) = self.answer(text) else {
                             let _ = ws.close(None).await;
                             break;
@@ -747,9 +757,9 @@ pub(crate) mod tests {
         rows
     }
 
-    /// The dates and actions of `statements`, each once, oldest first.
-    fn dates(statements: &[SignedStatement]) -> Vec<(u64, &'static str)> {
-        let said = statements.iter().map(|signed| &signed.statement);
+    /// The dates and actions of what a node `said`, each once, oldest first.
+    fn dates(said: &[Saying]) -> Vec<(u64, &'static str)> {
+        let said = said.iter().map(|(signed, _)| &signed.statement);
         let mut dates: Vec<_> = said.map(|s| (s.created_at, s.action.as_str())).collect();
         dates.sort_unstable();
         dates.dedup();
@@ -995,21 +1005,29 @@ pub(crate) mod tests {
         assert_eq!(stands(&odd, None), Some(7));
     }
 
-    /// A binding counts in a valid event only, a revocation wherever the node's word is found.
+    /// A binding counts in a valid event only, and until that expires; a revocation wherever the
+    /// node's word is found.
     #[test]
     fn the_nodes_word_is_found_in_any_event_that_holds_it() {
         let node = &node(2).id();
         let (key, stranger) = (Keys::generate(), Keys::generate());
-        let found = |event: &str| {
+        let found_at = |now, event: &str| {
             let asked = Asked {
                 node,
                 until: None,
                 by: None,
                 named: true,
             };
-            let said = asked.said_in(&serde_json::from_str(event).expect("json"))?;
-            Some((said.statement.created_at, said.statement.action))
+            let said = asked.said_in(&serde_json::from_str(event).expect("json"));
+            let found = Found {
+                said: said.into_iter().collect(),
+                missing: None,
+            };
+            let counts = found.statements(now);
+            let said = &counts.first()?.statement;
+            Some((said.created_at, said.action))
         };
+        let found = |event: &str| found_at(NOW, event);
         // What the node says at 7, in each way an event can be made of it: as it should be, signed by
         // a stranger, expired, and with the id or the signature written in another way, which some
         // relays take and keep.
@@ -1039,6 +1057,13 @@ pub(crate) mod tests {
         assert_eq!(found(&good), Some((7, Action::Revoke)));
         for as_well in others {
             assert_eq!(found(&as_well), Some((7, Action::Revoke)), "{as_well}");
+        }
+        // The last second of an event is the one it bears.
+        for (action, after) in [(Action::Bind, None), (Action::Revoke, Some(7))] {
+            let lasts = says(2, action, &key, 7).tag(Tag::expiration(Timestamp::from(NOW)));
+            let lasts = lasts.finalize(&key).expect("sign").as_json();
+            assert_eq!(found(&lasts), Some((7, action)));
+            assert_eq!(found_at(NOW + 1, &lasts), after.map(|at| (at, action)));
         }
         // Not the node's word: a changed one, another node's, or none.
         let changed = good.replace(":7\\n", ":8\\n").replace(":7\"", ":8\"");
@@ -1109,11 +1134,11 @@ pub(crate) mod tests {
         let heard = fake.heard.clone();
         let (look, found) = Look::at(&fake.client().await, &node).await.expect("read");
         let both = [(NOW - 60, "bind"), (NOW - 30, "revoke")];
-        let read = (&dates(&found.statements)[..], found.missing);
+        let read = (&dates(&found.said)[..], found.missing);
         assert_eq!(read, (&both[..], None));
         let keys = [&key, &stranger].map(Keys::public_key);
         let by_key = look.by(&keys).await;
-        let read = (&dates(&by_key.statements)[..], by_key.missing);
+        let read = (&dates(&by_key.said)[..], by_key.missing);
         assert_eq!(read, (&both[..], None));
         // The relay reads the last of it after the look is over.
         let all_of_it = async {
@@ -1178,7 +1203,7 @@ pub(crate) mod tests {
         let one = knows(&nothing).await;
         let (look, found) = Look::at(&one, &node).await.expect("read");
         assert_eq!((look.relays.len(), found.missing), (1, None));
-        assert_eq!(dates(&found.statements), bound);
+        assert_eq!(dates(&found.said), bound);
 
         // One that has begun to answer may hold what it does not get to say. Whoever is told of it
         // can see which relay it is. What it did say counts, though no other relay has it.
@@ -1200,7 +1225,7 @@ pub(crate) mod tests {
             let missing = found.missing.expect("not all of it");
             assert_eq!(missing, format!("{stops}: {why}"));
             assert_eq!(
-                (look.relays.len(), dates(&found.statements)),
+                (look.relays.len(), dates(&found.said)),
                 (2, both_said.into()),
                 "{n} {way:?}"
             );
@@ -1223,7 +1248,7 @@ pub(crate) mod tests {
             assert!(by_key.missing.is_some(), "{n} {way:?}");
             let said = (n, way) == (3, BreaksOff) || n == 4;
             let said = if said { &bound[..] } else { &[] };
-            assert_eq!(dates(&by_key.statements), said, "{n} {way:?}");
+            assert_eq!(dates(&by_key.said), said, "{n} {way:?}");
         }
         // Of two keys, the first or the second.
         for n in 3..7 {
@@ -1236,10 +1261,7 @@ pub(crate) mod tests {
         // A notice with an answer takes nothing from it. Only the end of the walk holds nothing.
         let warns = knows(&[relay(0, &[Warns, Warns, Well, Warns]).await]).await;
         let (look, found) = Look::at(&warns, &node).await.expect("read");
-        assert_eq!(
-            (dates(&found.statements), found.missing),
-            (bound.into(), None)
-        );
+        assert_eq!((dates(&found.said), found.missing), (bound.into(), None));
         assert_eq!(look.by(&[key.public_key()]).await.missing, None);
         // A store that failed once is asked again.
         for n in 0..5 {
@@ -1247,8 +1269,8 @@ pub(crate) mod tests {
             let (look, found) = Look::at(&recovers, &node).await.expect("read");
             let by_key = look.by(&[key.public_key()]).await;
             assert_eq!((found.missing, by_key.missing), (None, None));
-            assert_eq!(dates(&found.statements), bound);
-            assert_eq!(dates(&by_key.statements), bound);
+            assert_eq!(dates(&found.said), bound);
+            assert_eq!(dates(&by_key.said), bound);
         }
     }
 
@@ -1311,7 +1333,7 @@ pub(crate) mod tests {
             ]);
             fake.meanwhile = meanwhile;
             let (_, found) = Look::at(&fake.client().await, &node).await.expect("read");
-            let there = dates(&found.statements).contains(&(revoked, "revoke"));
+            let there = dates(&found.said).contains(&(revoked, "revoke"));
             (there, found.missing.is_none())
         };
         let (longer, shorter) = (&format!("{node}i"), &node[..63]);
@@ -1385,7 +1407,7 @@ pub(crate) mod tests {
             fake.finds = finds;
             let look = Look::at(&fake.client().await, &its).await.expect("read").0;
             let found = look.by(&[key.public_key()]).await;
-            let found = (dates(&found.statements), found.missing);
+            let found = (dates(&found.said), found.missing);
             assert_eq!(found, (vec![(NOW - 60, "revoke")], None), "{finds:?}");
         }
     }

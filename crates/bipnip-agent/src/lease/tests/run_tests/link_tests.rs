@@ -1631,14 +1631,16 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
         let why = buyer.waiting_on().unwrap_or_default().to_string();
         (why, stage.payments())
     };
-    // The same while our own node cannot pay: with that, and when it is tried again.
+    // The same while our own node cannot pay: with that, and when it is tried again. The run waits
+    // on that then, and no longer on the binding.
     let cannot = |yes: bool| {
         let error = BackendError::Unavailable("no answer".into());
         stage.world.lock().expect("world").pays_nothing = yes.then_some(Err(error));
     };
-    let told_of_it = || {
+    let told_of_it = |why: &str, what| {
         let told = told.borrow();
-        told.len() == 1 && told[0].contains("no answer; next try in 5 s")
+        let once = told.len() == 1 && told[0].contains("no answer; next try in 5 s");
+        once && why.contains(what) && why.contains("no answer")
     };
 
     // The bond.
@@ -1656,8 +1658,8 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     publish(relays, &house, Bind, &stage.instance, NOW - 30).await;
     now += 2 * HOLD_SECS + 20;
     cannot(true);
-    assert_eq!(step(&mut buyer, false, now).await.1, 0);
-    assert!(told_of_it(), "{told:?}");
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(told_of_it(&why, "bond") && paid == 0, "{why}, {told:?}");
     cannot(false);
     now += 20;
     assert_eq!(step(&mut buyer, false, now).await, (String::new(), 1));
@@ -1679,8 +1681,8 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     wired.seller_says(Bind, NOW - 40).await;
     now += 2 * HOLD_SECS + 20;
     cannot(true);
-    assert_eq!(step(&mut buyer, true, now).await.1, 1);
-    assert!(told_of_it(), "{told:?}");
+    let (why, paid) = step(&mut buyer, true, now).await;
+    assert!(told_of_it(&why, "upfront") && paid == 1, "{why}, {told:?}");
     cannot(false);
     now += 20;
     assert_eq!(step(&mut buyer, true, now).await, (String::new(), 2));
@@ -1712,8 +1714,11 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     wired.seller_says(Bind, NOW - 20).await;
     now += HOLD_SECS + 20;
     cannot(true);
-    assert_eq!(step(&mut buyer, false, now).await.1, 2);
-    assert!(told_of_it(), "{told:?}");
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(
+        told_of_it(&why, "completion") && paid == 2,
+        "{why}, {told:?}"
+    );
     cannot(false);
     now += 20;
     assert_eq!(step(&mut buyer, false, now).await, (String::new(), 3));

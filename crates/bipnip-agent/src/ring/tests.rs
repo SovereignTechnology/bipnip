@@ -1596,13 +1596,16 @@ async fn a_bond_waits_for_the_binding_of_the_instances_node() {
         now += 2 * HOLD_SECS + 20;
     }
     says(Bind, &table.instance, NOW - 30).await;
-    // An error of our own node is told once, with when the bond is tried again.
+    // An error of our own node is told once, with when the bond is tried again. The ring waits on
+    // that then, and no longer on the binding.
     let error = BackendError::Unavailable("no answer".into());
     table.world.lock().expect("world").pays_nothing = Some(Err(error));
     let report = step(run, &mut link, &member.node, &store, now).await;
     let said = report.expect("step").problems;
     let once = said.len() == 1 && said[0].contains("no answer; next try in 5 s");
     assert!(once && table.payments() == 0, "{said:?}");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("bond") && why.contains("no answer"), "{why}");
     table.world.lock().expect("world").pays_nothing = None;
     now += 20;
     let report = step(run, &mut link, &member.node, &store, now).await;
