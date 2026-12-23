@@ -127,6 +127,8 @@ struct Tally {
     record: Record,
     /// Positive outcomes counted: the pair of nodes and the window (or subject).
     positives: BTreeSet<(PublicKey, PublicKey, String)>,
+    /// Disputes counted: once per pair of nodes and window (or subject).
+    disputes: BTreeSet<(PublicKey, PublicKey, String)>,
     counterparties: BTreeSet<PublicKey>,
 }
 
@@ -151,6 +153,13 @@ impl Tally {
     fn negative(&mut self, field: fn(&mut Record) -> &mut u32, other: PublicKey) {
         *field(&mut self.record) += 1;
         self.counterparties.insert(other);
+    }
+
+    /// A dispute with `other`, counted once per pair and window like positives.
+    fn dispute(&mut self, pair: (PublicKey, PublicKey), window: &str) {
+        if self.disputes.insert((pair.0, pair.1, window.to_string())) {
+            self.record.disputed += 1;
+        }
     }
 }
 
@@ -218,7 +227,7 @@ pub fn summarize(node: &PublicKey, stated: &[Stated]) -> Record {
                             if both_name_us || own_word {
                                 tally.negative(|r| &mut r.closed_early, other);
                             } else if [s.closer, b.closer].contains(&Some(ClosedBy::Party(ours))) {
-                                tally.record.disputed += 1;
+                                tally.dispute(pair, &window);
                             }
                         }
                         OutcomeResult::Unpaid if ours == Role::Buyer => {
@@ -231,7 +240,7 @@ pub fn summarize(node: &PublicKey, stated: &[Stated]) -> Record {
                     // against the node is shown as disputed.
                     _ => {
                         if said.values().any(|o| o.result != OutcomeResult::Kept) {
-                            tally.record.disputed += 1;
+                            tally.dispute(pair, &window);
                         }
                     }
                 }
@@ -250,7 +259,7 @@ pub fn summarize(node: &PublicKey, stated: &[Stated]) -> Record {
                 } else if says(instance, OutcomeResult::Missing) {
                     tally.negative(|r| &mut r.missing, other);
                 } else if says(receiver, OutcomeResult::Missing) {
-                    tally.record.disputed += 1;
+                    tally.dispute(pair, &window);
                 }
             }
         }
@@ -266,7 +275,11 @@ fn admits(outcome: &Outcome, role: Role) -> bool {
 
 /// Two outcomes say the same thing (the parts a reader counts).
 fn same(a: &Outcome, b: &Outcome) -> bool {
-    a.result == b.result && a.closer == b.closer && a.deal == b.deal
+    a.result == b.result
+        && a.closer == b.closer
+        && a.deal == b.deal
+        && a.funding_height == b.funding_height
+        && a.outpoint == b.outpoint
 }
 
 #[cfg(test)]

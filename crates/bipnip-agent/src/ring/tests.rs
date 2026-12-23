@@ -1684,9 +1684,25 @@ async fn a_member_owed_a_bond_claims_the_exact_payout_and_sees_it_paid_on_its_ow
     let second = claimed_invoice(&out, &ring);
     assert_ne!(second, invoice);
 
-    // An invoice that expires unpaid is replaced too.
+    // Local expiry passes but our node still reports the invoice payable (its clock lags):
+    // the same claim stays, no second invoice is issued.
     assert!(
         run.tick(node, NOW + 61 + 3_600)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert!(
+        run.tick(node, NOW + 61 + 3_601)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(run.owed_status(), "claimed");
+    // An invoice the node itself says expired unpaid is dropped, then replaced.
+    table.world.lock().expect("world").clock = Some(NOW + 61 + 3_601);
+    assert!(
+        run.tick(node, NOW + 61 + 3_601)
             .await
             .expect("tick")
             .is_empty()
@@ -1861,8 +1877,10 @@ async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_windo
     let run = &mut runs[0];
     let out = run.tick(node, NOW).await.expect("tick");
     claimed_invoice(&out, &ring);
-    // The claim expires; past the window no new one is made and the run ends.
+    // The claim expires (the node now reports it expired); past the window no new one is made
+    // and the run ends.
     let end = NOW + BOND_CLAIM_WINDOW_SECS;
+    table.world.lock().expect("world").clock = Some(end);
     assert!(run.tick(node, end).await.expect("tick").is_empty());
     assert!(run.tick(node, end).await.expect("tick").is_empty());
     assert_eq!(run.owed_status(), "-");
