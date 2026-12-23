@@ -629,7 +629,8 @@ pub async fn step_buyer(
     // Every payment of this step looks at its payee's binding first.
     let checked = link
         .check_payees(backend, run.contract().network, now)
-        .with_bond_to(run.instance(), run.instance_node());
+        .with_bond_to(run.instance(), run.instance_node())
+        .with_seller(run.seller_key(), run.contract().seller_node.to_string());
     if run.unsent() {
         match run.pending(&checked).await {
             Ok(owed) => {

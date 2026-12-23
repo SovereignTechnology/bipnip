@@ -8,6 +8,7 @@ use bipnip_ln::LightningBackend;
 use mostro_core::lease_message::LeaseOffer;
 use mostro_core::node_binding::{Action, latest_for_node};
 use mostro_core::rules::Rules;
+use nostr_sdk::prelude::PublicKey;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -358,10 +359,12 @@ pub async fn prepare_take(
     }
     let seller_node = order.seller_node.to_string();
     let statements = relay::fetch_statements(&seller_node, &config.relays).await?;
-    match latest_for_node(&order.seller_node, statements.iter(), now) {
-        Some(s) if s.statement.action == Action::Bind && s.statement.network == config.network => {}
+    let seller_key = match latest_for_node(&order.seller_node, statements.iter(), now) {
+        Some(s) if s.statement.action == Action::Bind && s.statement.network == config.network => {
+            PublicKey::from_hex(&s.statement.nostr_pubkey).map_err(|e| e.to_string())?
+        }
         _ => return Err("the seller's node has no current binding on the relays".into()),
-    }
+    };
     let terms = order
         .terms_for(params.capacity_sat)
         .map_err(|e| e.to_string())?;
@@ -381,6 +384,7 @@ pub async fn prepare_take(
         request_id: now,
         trade_index,
         seller_node,
+        seller_key,
         network: config.network,
         terms,
         binding: binding.as_json(),

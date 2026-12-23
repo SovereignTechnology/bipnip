@@ -1634,6 +1634,8 @@ pub struct TakeRequest {
     /// The seller's node key (66 hex), from the order. The caller has checked the seller's
     /// binding.
     pub seller_node: String,
+    /// The Nostr key that binding is for.
+    pub seller_key: PublicKey,
     /// The network, from the order.
     pub network: Network,
     /// The terms, from the order at the capacity we want.
@@ -1668,6 +1670,9 @@ pub struct BuyerRun {
     lease: BuyerLease,
     state: BuyerState,
     seller_trade: Option<PublicKey>,
+    /// The Nostr key the seller's node was bound to at the take. A run stored before this was
+    /// kept has none.
+    seller_key: Option<PublicKey>,
     /// Funding outpoints of the channels our node already had with the seller at the take.
     channels_before: Vec<String>,
     outpoint: Option<String>,
@@ -1709,6 +1714,8 @@ struct BuyerRecord {
     max_cltv_delta: u32,
     state: BuyerState,
     seller_trade: Option<String>,
+    #[serde(default)]
+    seller_key: Option<String>,
     channels_before: Vec<String>,
     outpoint: Option<String>,
     binding: String,
@@ -1754,6 +1761,7 @@ impl BuyerRun {
             max_cltv_delta: self.config.max_cltv_delta,
             state: self.state,
             seller_trade: self.seller_trade.map(|key| key.to_hex()),
+            seller_key: self.seller_key.map(|key| key.to_hex()),
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),
@@ -1807,6 +1815,7 @@ impl BuyerRun {
             lease,
             state,
             seller_trade,
+            seller_key: record.seller_key.as_deref().map(stored_key).transpose()?,
             channels_before: record.channels_before,
             outpoint: record.outpoint,
             waiting_on: None,
@@ -1865,6 +1874,7 @@ impl BuyerRun {
             lease,
             state: BuyerState::Taking,
             seller_trade: None,
+            seller_key: Some(request.seller_key),
             channels_before,
             outpoint: None,
             waiting_on: None,
@@ -1929,6 +1939,11 @@ impl BuyerRun {
             (Some(bond), Some(_)) if bond.sent => "sent",
             (Some(_), Some(_)) => "checked",
         }
+    }
+
+    /// The Nostr key the seller's node was bound to when we took the order, if that was kept.
+    pub fn seller_key(&self) -> Option<PublicKey> {
+        self.seller_key
     }
 
     /// The node (66 hex) our bond is paid to, when the order asks for one: the instance's.

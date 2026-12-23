@@ -10,6 +10,8 @@ use bipnip_ln::{ChannelType, NodeInfo};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use lightning_invoice::{InvoiceBuilder, PaymentSecret};
+use mostro_core::node_binding::{Action, SignedStatement, Statement, sign_ln_message};
+use nostr_sdk::prelude::{EventBuilder, Keys};
 
 use super::*;
 
@@ -135,6 +137,25 @@ fn invoice_at(
 impl Node {
     pub(crate) fn id(&self) -> String {
         pubkey(&self.secret)
+    }
+
+    /// What this node says of `key` at `at`, as an event that is still to be signed.
+    pub(crate) fn says(
+        &self,
+        action: Action,
+        network: Network,
+        key: &Keys,
+        at: u64,
+    ) -> EventBuilder {
+        let secret = secp256k1::SecretKey::from_slice(&self.secret.secret_bytes()).expect("key");
+        let node = self.id().parse().expect("key");
+        let key = key.public_key().to_hex();
+        let statement = Statement::new(action, network, &key, node, at).expect("statement");
+        SignedStatement {
+            node_signature: sign_ln_message(statement.text().as_bytes(), &secret),
+            statement,
+        }
+        .to_event_builder()
     }
 }
 

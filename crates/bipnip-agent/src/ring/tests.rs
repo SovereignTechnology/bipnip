@@ -1542,6 +1542,65 @@ async fn a_bond_is_paid_once_and_only_to_the_instances_node_for_the_rings_amount
     assert_eq!(run.state(), RingState::Open);
 }
 
+/// A ring's bond waits while the instance's node is revoked or bound to another key, says why, and
+/// goes out once that node is bound to the instance again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bond_waits_for_the_binding_of_the_instances_node() {
+    use BindingAction::{Bind, Revoke};
+    use nostr_sdk::local_relay::MockRelay;
+
+    use crate::lease::link::Link;
+    use crate::payee::HOLD_SECS;
+    use crate::relay::{connected, publish};
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-payee-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let (run, member) = (&mut runs[0], &table.members[0]);
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 1).await;
+    table.deliver(run, 0, invoice).await.expect("bond invoice");
+    let mut link = Link::shared(
+        connected(&relays).await.expect("connect"),
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    let says = async |action, key: &Keys, at| {
+        let event = table.house.says(action, Network::Regtest, key, at);
+        let event = event.finalize(key).expect("sign");
+        publish(&event, &relays).await.expect("publish");
+    };
+
+    let another = Keys::generate();
+    says(Bind, &table.instance, NOW - 60).await;
+    let mut now = NOW;
+    for (action, key, at, why) in [
+        (Revoke, &table.instance, NOW - 50, "revoked"),
+        (Bind, &another, NOW - 40, "another key"),
+    ] {
+        says(action, key, at).await;
+        let report = step(run, &mut link, &member.node, &store, now).await;
+        let said = report.expect("step").problems;
+        assert!(said.iter().any(|line| line.contains(why)), "{said:?}");
+        assert!(run.waiting_on().is_some_and(|line| line.contains(why)));
+        assert_eq!((run.bond_status(), table.payments()), ("checked", 0));
+        now += 2 * HOLD_SECS + 20;
+    }
+    says(Bind, &table.instance, NOW - 30).await;
+    let report = step(run, &mut link, &member.node, &store, now).await;
+    assert_eq!(report.expect("step").problems, Vec::<String>::new());
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 1));
+    assert_eq!(run.waiting_on(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_ring_with_a_bond_gets_no_commit_when_the_instances_node_is_not_known() {
     let mut table = Table::bonded(3);

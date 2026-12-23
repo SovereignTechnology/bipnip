@@ -10,12 +10,17 @@
 //! payments go through [`LightningBackend::pay_invoice`], so none goes round it: a lease's
 //! upfront and completion shares, and the bonds of leases and rings.
 //!
+//! It asks twice: for everything that names the node, whoever published it, and for what was
+//! published under the keys that the node is known to have been bound to, which nobody else can
+//! put anything in front of ([`crate::statements`]).
+//!
 //! A payment held back is reported as one that failed ([`PaymentState::Failed`]), which is what
-//! it is: nothing left the wallet, and the run tries again at a later look. Nothing is ended or
+//! it is: nothing left the wallet, and the run tries again at a later look. The relays are asked
+//! again after half a minute, and after longer each time ([`HOLD_SECS`]). Nothing is ended or
 //! refused here. When no relay answers, or one that does cannot be read to the end, the payment
 //! waits too. A relay that is down or refuses to be asked is left out while another answers, or
-//! that one relay would hold every payment ([`relay::Paged::complete`]); so a revocation that only
-//! it holds is missed, as is one that a relay withholds.
+//! that one relay would hold every payment ([`Found::complete`]); so a revocation that only it
+//! holds is missed, as is one that a relay withholds.
 
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
@@ -33,15 +38,23 @@ use mostro_core::node_binding::{
 };
 use nostr_sdk::prelude::{Client, PublicKey};
 
-use crate::relay;
+use crate::statements::{Found, Look};
 
 /// How long a payment that was held back waits before the relays are asked again, in seconds. A
-/// run looks every few seconds.
+/// run looks every few seconds. Each time it is held back again it waits twice as long.
 pub const HOLD_SECS: u64 = 30;
 
-/// How many statements of one node are remembered. The oldest bindings go first. A node that
-/// signs more than this ahead of our clock is not paid any more ([`Heard::hear`]).
+/// The longest that a payment waits before the relays are asked again, in seconds. It may be held
+/// back for weeks, and some relays take no more than a connection every five minutes.
+const LONGEST_HOLD_SECS: u64 = 600;
+
+/// How many statements of one node are remembered. Of the bindings that count, only the oldest and
+/// the newest must stay. A node with more than this, those two and all that is still ahead of our
+/// clock taken together, is not paid any more ([`Heard::hear`]).
 const MAX_SAID: usize = 1_000;
+
+/// For how many of the keys that a node was bound to the relays are asked, the latest ones.
+const MAX_KEYS: usize = 20;
 
 /// What a run's link keeps of its payees' nodes from one step to the next.
 #[derive(Debug, Clone, Default)]
@@ -49,25 +62,48 @@ pub struct HeldBack(Arc<Mutex<Kept>>);
 
 #[derive(Debug, Default)]
 struct Kept {
-    /// The payments held back, by the payee's node: until when (unix seconds), and why.
-    waits: HashMap<String, (u64, String)>,
+    /// The payments held back, by the payee's node.
+    waits: HashMap<String, Wait>,
     /// What was read of each payee's node so far.
     heard: HashMap<String, Heard>,
 }
 
+#[derive(Debug)]
+struct Wait {
+    /// When the relays are asked again (unix seconds).
+    until: u64,
+    /// How long that was from when the payment was held back, in seconds.
+    secs: u64,
+    why: String,
+}
+
 impl HeldBack {
-    /// Why a payment to `node` is still held back at `now`, if it is. A wait longer than one is
-    /// ever set for (our clock went back) is over.
+    /// Why a payment to `node` is still held back at `now`, if it is. When more is left of the
+    /// wait than it was set for (our clock went back), it is over.
     fn at(&self, node: &str, now: u64) -> Option<String> {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (until, why) = kept.waits.get(node)?;
-        (now < *until && until.saturating_sub(now) <= HOLD_SECS).then(|| why.clone())
+        let wait = kept.waits.get(node)?;
+        (now < wait.until && wait.until - now <= wait.secs).then(|| wait.why.clone())
     }
 
-    fn set(&self, node: &str, until: u64, why: &str) {
+    /// Holds payments to `node` back from `now` on, and says for how many seconds.
+    fn wait(&self, node: &str, now: u64, why: &str) -> u64 {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.waits
-            .insert(node.to_string(), (until, why.to_string()));
+        let last = kept.waits.get(node).map_or(0, |wait| wait.secs);
+        let secs = (2 * last).clamp(HOLD_SECS, LONGEST_HOLD_SECS);
+        let wait = Wait {
+            until: now.saturating_add(secs),
+            secs,
+            why: why.to_string(),
+        };
+        kept.waits.insert(node.to_string(), wait);
+        secs
+    }
+
+    /// `node` may be paid: the next wait is a short one again.
+    fn end(&self, node: &str) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.waits.remove(node);
     }
 
     /// [`Heard::hear`] for `node`, whose key is `key`.
@@ -78,7 +114,7 @@ impl HeldBack {
         statements: &[SignedStatement],
         wanted: Wanted<'_>,
         now: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<PublicKey>, &'static str> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let heard = kept.heard.entry(node.to_string()).or_default();
         heard.hear(key, statements, wanted, now)
@@ -92,42 +128,61 @@ impl HeldBack {
 struct Heard {
     /// The newest reason not to pay that has counted so far: when it was signed, and what it is.
     against: Option<(u64, &'static str)>,
-    /// When each statement since then was signed, and why it is a reason not to pay, if it is one.
-    said: BTreeSet<(u64, Option<&'static str>)>,
+    /// When each statement since then was signed, and what it says.
+    said: BTreeSet<(u64, Said)>,
+}
+
+/// What a statement says of whether its node may be paid.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Said {
+    /// It is bound as it must be, to this Nostr key.
+    Bound(String),
+    /// Why it is not to be paid. At the same second this outranks a binding, as in
+    /// [`latest_for_node`].
+    Against(&'static str),
 }
 
 impl Heard {
-    /// Adds the `statements` that a read at `now` gave of `node`, and says why a payment to it
-    /// must wait, if it must. The network and key `wanted` of a node never change during a run.
+    /// Adds the `statements` that a look at `now` found of `node`, and says why a payment to it
+    /// must wait, if it must. If not, gives the Nostr keys that the node was bound to, the latest
+    /// first. The network and key `wanted` of a node never change during a run.
     fn hear(
         &mut self,
         node: &secp256k1::PublicKey,
         statements: &[SignedStatement],
         wanted: Wanted<'_>,
         now: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<PublicKey>, &'static str> {
         for statement in statements.iter().map(|signed| &signed.statement) {
             if statement.node_pubkey == *node {
-                let why = wanted.refuses(statement);
-                self.said.insert((statement.created_at, why));
+                self.said
+                    .insert((statement.created_at, wanted.reads(statement)));
             }
         }
         // What is from the future counts for nothing yet, as in `latest_for_node`. A reason not
         // to pay that did count still does when our clock goes back.
         let horizon = now.saturating_add(MAX_FUTURE_SKEW_SECS);
         let counted = self.said.iter().filter(|(at, _)| *at <= horizon);
-        let reasons = counted.filter_map(|(at, why)| why.map(|why| (*at, why)));
+        let reasons = counted.filter_map(|(at, said)| match said {
+            Said::Against(why) => Some((*at, *why)),
+            Said::Bound(_) => None,
+        });
         self.against = self.against.max(reasons.max());
         // Only a newer binding ends it, so what came before it is of no use any more. At the same
         // second it stands, as in `latest_for_node`.
         if let Some((against, _)) = self.against {
             self.said.retain(|(at, _)| *at > against);
         }
-        // What counts now is only bindings that fit. The newest is kept, and what is still to come.
-        let bound = |(at, why): &&(u64, Option<_>)| why.is_none() && *at <= horizon;
-        let bound = self.said.iter().rfind(bound).copied();
-        while self.said.len() > MAX_SAID && self.said.first().copied() < bound {
-            self.said.pop_first();
+        // What counts now is only bindings that fit. The newest is kept, for a revocation from
+        // before it that is read later; the oldest, for a clock that goes back to before the
+        // newest; and what is still to come.
+        let bound = |(at, said): &&(u64, Said)| matches!(said, Said::Bound(_)) && *at <= horizon;
+        let bound = self.said.iter().rfind(bound).cloned();
+        while self.said.len() > MAX_SAID
+            && let Some(second) = self.said.iter().nth(1).cloned()
+            && Some(&second) < bound.as_ref()
+        {
+            self.said.remove(&second);
         }
         // Still too many: a revocation may be in what would have to go, so nothing ends this.
         if self.said.len() > MAX_SAID {
@@ -139,14 +194,31 @@ impl Heard {
         {
             return Err(why);
         }
-        // Nothing stands against the payment. The relays must hold a binding as well, if it is
-        // not owed: one that only we remember pays nobody.
+        // Nothing stands against the payment. The relays must hold a binding as well: one that
+        // only we remember pays nobody.
         let listed = latest_for_node(node, statements, now)
-            .is_some_and(|signed| wanted.refuses(&signed.statement).is_none());
-        if !listed && !wanted.unlisted {
-            return Err("the relays hold no binding of its node");
+            .is_some_and(|signed| matches!(wanted.reads(&signed.statement), Said::Bound(_)));
+        if !listed {
+            if !wanted.unlisted {
+                return Err("no binding of its node was found on the relays");
+            }
+            // What is owed goes to a node that nothing is known against, which includes what is
+            // dated ahead of our clock: that may be behind.
+            if let Some((_, Said::Against(why))) = self.said.last() {
+                return Err(why);
+            }
         }
-        Ok(())
+        let mut keys = Vec::new();
+        for (_, said) in self.said.iter().rev() {
+            if keys.len() < MAX_KEYS
+                && let Said::Bound(key) = said
+                && let Ok(key) = PublicKey::from_hex(key)
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
     }
 }
 
@@ -163,19 +235,19 @@ struct Wanted<'a> {
 }
 
 impl Wanted<'_> {
-    /// Why a node that says this is not paid. `None` for a binding that fits.
-    fn refuses(&self, statement: &Statement) -> Option<&'static str> {
+    /// What `statement` means for a payment to its node.
+    fn reads(&self, statement: &Statement) -> Said {
         if statement.action != Action::Bind {
-            Some("its node revoked its binding")
+            Said::Against("its node revoked its binding")
         } else if statement.network != self.network {
-            Some("its node is bound on another network now")
+            Said::Against("its node is bound on another network now")
         } else if self
             .key
             .is_some_and(|key| statement.nostr_pubkey != key.to_hex())
         {
-            Some("its node is bound to another key now")
+            Said::Against("its node is bound to another key now")
         } else {
-            None
+            Said::Bound(statement.nostr_pubkey.clone())
         }
     }
 }
@@ -192,6 +264,8 @@ pub struct PayeeCheck<'a> {
     /// The instance's key, and its node, in a run with a bond. That node is paid only while it
     /// is bound to that very key.
     instance: Option<(PublicKey, String)>,
+    /// The key that a lease's seller was bound to when the lease began, and its node.
+    seller: Option<(PublicKey, String)>,
     owed: bool,
     notes: Mutex<Vec<String>>,
 }
@@ -213,6 +287,7 @@ impl<'a> PayeeCheck<'a> {
             network,
             began: (now, SystemTime::now()),
             instance: None,
+            seller: None,
             owed: false,
             notes: Mutex::new(Vec::new()),
         }
@@ -221,6 +296,14 @@ impl<'a> PayeeCheck<'a> {
     /// For a run with a bond: `node` (66 hex) is the instance's, and is to be bound to `key`.
     pub fn with_bond_to(mut self, key: PublicKey, node: Option<&str>) -> Self {
         self.instance = node.map(|node| (key, node.to_string()));
+        self
+    }
+
+    /// For a lease: `node` (66 hex) is the seller's, and was bound to `key` when the lease began.
+    /// It may be bound to another by now. That key is asked for whatever else is found, so that
+    /// a revocation published under it is not missed after a restart, when nothing is remembered.
+    pub fn with_seller(mut self, key: Option<PublicKey>, node: String) -> Self {
+        self.seller = key.map(|key| (key, node));
         self
     }
 
@@ -253,18 +336,26 @@ impl<'a> PayeeCheck<'a> {
     /// Asks the relays whether `node` may be paid now; if not, why.
     async fn ask(&self, node: &str) -> Result<(), String> {
         let key = secp256k1::PublicKey::from_str(node).map_err(|_| "it is not a node key")?;
-        let read = relay::read_statements(&self.client, node)
-            .await
-            .map_err(|e| format!("its node's binding could not be looked up ({e})"))?;
         let instance = self.instance.as_ref().filter(|(_, theirs)| theirs == node);
         let wanted = Wanted {
             network: self.network,
             key: instance.map(|(key, _)| key),
             unlisted: self.owed && instance.is_none(),
         };
-        self.held
-            .hear(node, &key, &read.statements, wanted, self.now())?;
-        if !read.complete {
+        let hear = |found: &Found| {
+            self.held
+                .hear(node, &key, &found.statements, wanted, self.now())
+        };
+        let (look, found) = Look::at(&self.client, node)
+            .await
+            .map_err(|e| format!("its node's binding could not be looked up ({e})"))?;
+        let mut keys = hear(&found)?;
+        let seller = self.seller.iter().filter(|(_, theirs)| theirs == node);
+        keys.extend(seller.map(|(key, _)| *key));
+        // Whatever others publish, what those keys said since is in this answer.
+        let found = Found::all([found, look.by(&keys).await]);
+        hear(&found)?;
+        if !found.complete {
             // What was read allows it, but a revocation may be in what was not.
             return Err("its node's binding statements could not all be read".into());
         }
@@ -285,15 +376,17 @@ impl LightningBackend for PayeeCheck<'_> {
         let node = invoice.get_payee_pub_key().to_string();
         let mut note = None;
         let mut why = self.held.at(&node, self.now());
-        if why.is_none()
-            && let Err(refused) = self.ask(&node).await
-        {
-            self.held
-                .set(&node, self.now().saturating_add(HOLD_SECS), &refused);
-            note = Some(format!(
-                "a payment is held back: {refused}; asked again in {HOLD_SECS} s"
-            ));
-            why = Some(refused);
+        if why.is_none() {
+            match self.ask(&node).await {
+                Ok(()) => self.held.end(&node),
+                Err(refused) => {
+                    let secs = self.held.wait(&node, self.now(), &refused);
+                    note = Some(format!(
+                        "a payment is held back: {refused}; asked again in {secs} s"
+                    ));
+                    why = Some(refused);
+                }
+            }
         }
         let Some(why) = why else {
             return self
@@ -431,7 +524,9 @@ mod tests {
 
     use super::*;
     use crate::lease::tests::{NOW, Node, World, secret};
-    use mostro_core::node_binding::{KIND_NODE_BINDING, sign_ln_message};
+    use crate::relay;
+    use crate::statements::tests::{Fake, flood};
+    use mostro_core::node_binding::KIND_NODE_BINDING;
 
     fn nodes() -> (Node, Node) {
         let world = Arc::new(Mutex::new(World::default()));
@@ -452,19 +547,8 @@ mod tests {
         publisher: &Keys,
         at: u64,
     ) -> Event {
-        let secret = secp256k1::SecretKey::from_slice(&node.secret.secret_bytes()).expect("key");
-        let node_key =
-            secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::signing_only(), &secret);
-        let statement = Statement::new(action, network, &key.public_key().to_hex(), node_key, at)
-            .expect("statement");
-        let node_signature = sign_ln_message(statement.text().as_bytes(), &secret);
-        SignedStatement {
-            statement,
-            node_signature,
-        }
-        .to_event_builder()
-        .finalize(publisher)
-        .expect("sign")
+        let event = node.says(action, network, key, at);
+        event.finalize(publisher).expect("sign")
     }
 
     /// Whether `node` may be paid after a read of `statements` at `now`; if not, why.
@@ -476,7 +560,8 @@ mod tests {
         now: u64,
     ) -> Result<(), &'static str> {
         let key = secp256k1::PublicKey::from_str(&node.id()).expect("key");
-        held.hear(&node.id(), &key, statements, wanted, now)
+        let keys = held.hear(&node.id(), &key, statements, wanted, now);
+        keys.map(|_| ())
     }
 
     fn payments(node: &Node) -> usize {
@@ -606,10 +691,18 @@ mod tests {
         assert_eq!(look(&held, std::slice::from_ref(&bound), earlier), waits);
         assert_eq!(look(&held, &[], earlier), waits);
         // Our clock was behind when it was read: it counts once the clock is right, whether the
-        // relays kept it or not. So does a binding.
+        // relays kept it or not. Until then an earned share waits as well, unless the relays hold
+        // a binding or the node said something newer.
         let held = HeldBack::default();
-        assert_eq!(look(&held, &[ahead], earlier), share_only);
+        assert_eq!(look(&held, std::slice::from_ref(&ahead), earlier), waits);
+        assert_eq!(look(&held, &[], earlier), waits);
+        assert_eq!(look(&held, std::slice::from_ref(&bound), earlier), paid);
         assert_eq!(look(&held, &[], NOW), waits);
+        let held = HeldBack::default();
+        let newer = said(Bind, Regtest, NOW + 501);
+        assert_eq!(look(&held, &[ahead, newer], earlier), share_only);
+        assert_eq!(look(&held, &[], NOW), share_only);
+        // So does a binding.
         let held = HeldBack::default();
         let later = said(Bind, Regtest, NOW + 500);
         assert_eq!(look(&held, &[revoked.clone(), later], earlier), waits);
@@ -639,7 +732,8 @@ mod tests {
     /// Every order of three reads that show up to two statements each, while our clock is right,
     /// ahead or behind, held against the rule itself, over all that was read. A reason not to pay
     /// counts for good from the first look at which it is not from the future. It stands until a
-    /// binding that fits is newer, and that binding is not from the future by our clock now.
+    /// binding that fits is newer, and that binding is not from the future by our clock now. What
+    /// is owed waits as well while the newest of all is a reason not to pay, and no binding listed.
     #[test]
     fn no_order_of_reads_loses_what_stands_against_a_payment() {
         use Action::{Bind, Revoke};
@@ -698,13 +792,14 @@ mod tests {
                 let statements: Vec<_> = shown.iter().map(|(.., signed)| signed.clone()).collect();
                 let owed = heard.hear(&node, &statements, wanted(true), now).is_ok();
                 let any = heard.hear(&node, &statements, wanted(false), now).is_ok();
-                assert_eq!(owed, !stands, "at {now} after {known:?}");
+                let shown = shown.iter().filter(|(at, ..)| in_time(*at));
+                let listed = shown.max_by_key(|(at, fits, _)| (*at, !fits));
+                let listed = listed.is_some_and(|(_, fits, _)| *fits);
+                let last = known.iter().max_by_key(|(at, fits, _)| (*at, !fits));
+                let clear = listed || last.is_none_or(|(_, fits, _)| *fits);
+                assert_eq!(owed, !stands && clear, "at {now} after {known:?}");
                 // What is not owed asks for a binding on the relays as well.
-                let newest = shown
-                    .iter()
-                    .filter(|(at, ..)| in_time(*at))
-                    .max_by_key(|(at, fits, _)| (*at, !fits));
-                assert_eq!(any, owed && newest.is_some_and(|(_, fits, _)| *fits));
+                assert_eq!(any, !stands && listed, "at {now} after {known:?}");
                 paid += u32::from(owed);
                 if reads < 3 {
                     open.push((heard, known, reads + 1));
@@ -769,6 +864,17 @@ mod tests {
         assert!(look(&mut heard, &[&old[..], &[newest]].concat(), NOW));
         assert!(look(&mut heard, &[said(Action::Revoke, NOW - 20)], NOW));
 
+        // The oldest, which is the only one to count after our clock was ahead and is set back.
+        let mut heard = Heard::default();
+        let first = [
+            said(Action::Revoke, NOW + 999),
+            said(Action::Bind, NOW + 1_000),
+        ];
+        let all = [&first[..], &many(NOW + 2_000)].concat();
+        assert!(look(&mut heard, &all, NOW + 5_000));
+        assert!(look(&mut heard, &[], NOW + 1_000 - MAX_FUTURE_SKEW_SECS));
+        assert!(!look(&mut heard, &[], NOW + 999 - MAX_FUTURE_SKEW_SECS));
+
         // More to come than can be followed: not paid any more, whatever is said later.
         let mut heard = Heard::default();
         assert!(!look(&mut heard, &many(NOW + 5_000), NOW));
@@ -812,17 +918,17 @@ mod tests {
             "{notes:?}"
         );
         assert_eq!(payments(&ours), 1, "the node was not asked to pay");
-        // A lease's last share waits as well.
+        // A lease's last share waits as well, and twice as long.
         let last_asked = NOW + HOLD_SECS + 20;
         let step = check(last_asked).with_owed(true);
         assert!(held(&step, &invoices[1]).await.contains("revoked"));
 
         // Bound again. The relays are asked again only after the wait, and nothing is said twice.
         publish(Action::Bind, &key, &key, NOW - 10).await;
-        let step = check(last_asked + HOLD_SECS - 10);
+        let step = check(last_asked + 2 * HOLD_SECS - 10);
         assert!(held(&step, &invoices[1]).await.contains("revoked"));
         assert_eq!(step.notes(), Vec::<String>::new());
-        let step = check(last_asked + HOLD_SECS + 20);
+        let step = check(last_asked + 2 * HOLD_SECS + 20);
         let state = step.pay_invoice(&invoices[1], 10, 5).await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         assert_eq!(payments(&ours), 2);
@@ -879,6 +985,78 @@ mod tests {
             assert_eq!(payments(&ours), 0);
             client.shutdown().await;
         }
+    }
+
+    /// A relay that leaves expired events out only when it has cut its answer to the limit gives an
+    /// empty one behind a flood of them, as if it held nothing. What the node's key published is
+    /// asked for by itself, so a revocation under a key that the run knows is found all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flood_hides_no_revocation_under_a_key_that_is_known() {
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let says = |action, at| {
+            let event = event(&theirs, action, Network::Regtest, &key, &key, at);
+            (at, event.as_json())
+        };
+        let expired = [["expiration", "1"]];
+        let mut flooded = Fake::holding(flood(&theirs.id(), NOW - 500, 100, &expired));
+        flooded.rows.push(says(Action::Revoke, NOW - 600));
+        flooded.cuts_first = true;
+        let revoked = flooded.client().await;
+        let bound = Fake::holding(vec![says(Action::Bind, NOW - 700)]);
+        let bound = bound.client().await;
+        let check = |client: &Client, held: &HeldBack| {
+            PayeeCheck::new(&ours, client.clone(), held.clone(), Network::Regtest, NOW)
+                .with_owed(true)
+        };
+        // The key is known from an earlier look, or from when the lease began.
+        let memory = HeldBack::default();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let state = check(&bound, &memory).pay_invoice(&invoice, 10, 5).await;
+        assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
+        let next = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let why = held(&check(&revoked, &memory), &next).await;
+        assert!(why.contains("revoked"), "{why}");
+        let from_the_start = |node| {
+            let step = check(&revoked, &HeldBack::default());
+            step.with_seller(Some(key.public_key()), node)
+        };
+        let why = held(&from_the_start(theirs.id()), &next).await;
+        assert!(why.contains("revoked"), "{why}");
+        assert_eq!(payments(&ours), 1);
+        // That is what finds it: with no key, or another node's, nothing shows that it is there.
+        let state = from_the_start(ours.id()).pay_invoice(&next, 10, 5).await;
+        assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
+    }
+
+    /// What was read allows the payment, but the relay stopped before it had given all it holds: in
+    /// the middle of the reading, or when it was asked for what the node's key published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_paid_on_half_an_answer() {
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let at = NOW - 60;
+        let bound = event(&theirs, Action::Bind, Network::Regtest, &key, &key, at);
+        let look = async |answers| {
+            let mut relay = Fake::holding(vec![(at, bound.as_json())]);
+            relay.answers = answers;
+            let client = relay.client().await;
+            let held = HeldBack::default();
+            let step = PayeeCheck::new(&ours, client, held, Network::Regtest, NOW);
+            step.pay_invoice(&invoice, 10, 5).await.expect("an answer")
+        };
+        for answers in 1..4 {
+            let PaymentState::Failed { reason } = look(Some(answers)).await else {
+                panic!("it was paid after {answers}");
+            };
+            assert!(reason.contains("not all be read"), "{answers}: {reason}");
+        }
+        assert_eq!(payments(&ours), 0);
+        assert!(matches!(
+            look(Some(4)).await,
+            PaymentState::Succeeded { .. }
+        ));
     }
 
     /// A step that waited a long time judges the statements, and counts the wait it sets, by the
@@ -1090,17 +1268,17 @@ mod tests {
         };
         let why = held(&check(&before, &memory, NOW), &invoice).await;
         assert!(why.contains("revoked"), "{why}");
-        let mut now = NOW + HOLD_SECS + 20;
+        let mut now = NOW + LONGEST_HOLD_SECS;
         let why = held(&check(&after, &memory, now), &invoice).await;
         assert!(why.contains("revoked"), "{why}");
         // An older binding does not bring it back; a newer one does.
         publish(Action::Bind, NOW - 60, &later_urls).await;
-        now += HOLD_SECS + 20;
+        now += LONGEST_HOLD_SECS;
         let why = held(&check(&after, &memory, now), &invoice).await;
         assert!(why.contains("revoked"), "{why}");
         assert_eq!(payments(&ours), 0);
         publish(Action::Bind, NOW - 10, &later_urls).await;
-        now += HOLD_SECS + 20;
+        now += LONGEST_HOLD_SECS;
         let state = check(&after, &memory, now)
             .pay_invoice(&invoice, 10, 5)
             .await;
@@ -1119,15 +1297,24 @@ mod tests {
         }
     }
 
+    /// Each wait is twice as long as the one before, up to a limit, until a payment goes out. It
+    /// is over early when our clock goes back, or it could last for as long as that.
     #[test]
-    fn a_wait_ends_when_it_is_over_or_our_clock_went_back() {
+    fn a_payment_held_back_again_waits_longer() {
         let held = HeldBack::default();
         assert_eq!(held.at("node", NOW), None);
-        held.set("node", NOW + HOLD_SECS, "why");
-        assert_eq!(held.at("node", NOW), Some("why".into()));
-        assert_eq!(held.at("node", NOW + HOLD_SECS - 1), Some("why".into()));
-        assert_eq!(held.at("node", NOW + HOLD_SECS), None);
-        assert_eq!(held.at("node", NOW - 1), None);
-        assert_eq!(held.at("another", NOW), None);
+        let (mut now, why) = (NOW, || Some("why".to_string()));
+        for secs in [30, 60, 120, 240, 480, 600, 600] {
+            assert_eq!(held.wait("node", now, "why"), secs);
+            assert_eq!(held.at("node", now), why());
+            assert_eq!(held.at("node", now + secs - 1), why());
+            assert_eq!(held.at("node", now - 1), None);
+            assert_eq!(held.at("another", now), None);
+            now += secs;
+            assert_eq!(held.at("node", now), None);
+        }
+        held.end("node");
+        assert_eq!(held.at("node", now), None);
+        assert_eq!(held.wait("node", now, "why"), HOLD_SECS);
     }
 }

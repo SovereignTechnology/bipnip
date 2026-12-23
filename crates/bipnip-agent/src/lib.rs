@@ -18,3 +18,4 @@ pub mod ring_wire;
 pub mod round;
 pub mod secretfile;
 pub mod stall;
+pub mod statements;

@@ -63,32 +63,48 @@ events with a derived key that never leaves the node.
 
 A run checked a binding once, when it started, and paid up to a lease's length later. The invoice cannot
 show a node that was taken over in between: it still pays the node that was agreed on. The agent now asks
-the relays for the payee's newest statement right before each payment it makes, and holds the payment
-back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lease and ring drafts).
+the relays for the payee's newest statement right before each payment it makes, and holds the payment back
+after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lease and ring drafts).
 
 - **There is no maximum age.** A binding stands until its node says otherwise. An age limit would make
   every seller sign again on a schedule, and would still pay a node revoked a minute ago.
-- **When no relay answers, the payment waits.** Paying anyway would let whoever can cut the agent off from its
-  relays hide a revocation. The cost is that they can delay a payment, and so can someone who floods a relay
-  with events that name the node. An upfront or bond invoice that expires meanwhile costs the lease or the
-  ring, not the money. A completion share does cost its seller the money once the last invoice for it expires.
-  The seller's agent stops replacing expired ones a week after the lease ended, so a seller that revoked its
-  binding should bind its node again within that week.
+- **The look reads everything that names the node, and asks by key as well.** Anyone may publish events
+  that name a node, and a relay gives only so many for one request. So the agent reads back to the oldest,
+  and also asks for what was published under the keys it knows the node was bound to, where nobody else's
+  events can stand in front (`crates/bipnip-agent/src/statements.rs`). A revocation is found most surely
+  under the key the binding was under, which is where `bipnip-agent bind --revoke --publish` puts it.
+- **When no relay answers, or one that does cannot be read to the end, the payment waits.** Paying anyway
+  would let whoever can cut the agent off from its relays, or flood one of them, hide a revocation. The
+  relays are asked again after 30 seconds, and then after twice as long each time, up to ten minutes. The
+  cost is that they can delay a payment. An upfront or bond invoice that expires meanwhile costs the lease
+  or the ring, not the money. In a lease with a bond, an upfront share that goes out a day or more late
+  may leave the channel too little time to be confirmed before the bond window ends, and then the instance
+  takes the buyer's bond. A completion share does cost its seller the money once the last invoice for it
+  expires. The seller's agent stops replacing expired ones a week after the lease ended, so a seller that
+  revoked its binding should bind its node again within that week.
 - **What it does not cover:** a node taken over whose owner has not revoked it; a relay that withholds a
   revocation; and one that is down, or refuses to be asked, while another answers, if only it holds the
   revocation. Such a relay is left out of the read, or it alone would hold every payment: one that wants a
-  login or a fee refuses every time. One that refuses part-way does hold the payment. A revocation should go to
-  every relay the binding went to. Nor does it see past a flood dated to the revocation's own second on a
-  relay that gives fewer than 100 events a page, if that relay holds nothing older that names the node: a
-  short page of repeats with nothing behind it is taken for all there is.
-- **What was read of a node is kept** for the run, until the agent restarts: whoever holds the Nostr key can
-  have its events deleted, and relays drop old ones. A revocation, or a binding on another network or (for a
-  bond) to another key, stands until the node signs a newer binding that fits. A binding that only the agent
-  remembers ends what came before it, but pays nobody by itself. A statement dated more than ten minutes ahead
-  of the agent's clock counts once the clock gets there; a node that signs over 1,000 of those is not paid in
-  that run any more. After a restart only what the relays still hold counts.
-- **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the instance's
-  is held to the bond's rule for its own shares too, and waits if the relays lost that node's binding.
-- **What the relays learn.** Each lookup names the payee's node, on the connection the agent also reads its
-  messages with. A relay can link the agent's trade keys to that node and see when a payment to it is due, also
-  one that is then held back. It does not see the invoice, the amount or whether the payment went out.
+  login or a fee refuses every time. One that refuses part-way does hold the payment. A revocation should
+  go to every relay the binding went to. A flood can also hide a revocation that was published under a key
+  the agent does not know, on a relay that gives fewer than 100 events for a request, or that leaves
+  expired ones out of an answer only after it has cut it to size: what such a relay sends looks like all
+  it has.
+- **What is out is not called back.** The upfront share is locked at the seller's node once it is paid,
+  and the buyer's agent releases it when its own node has verified the channel, whatever the relays say by
+  then.
+- **What was read of a node is kept** for the run, until the agent restarts: whoever holds the Nostr key
+  can have its events deleted, and relays drop old ones. A revocation, or a binding on another network or
+  (for a bond) to another key, stands until the node signs a newer binding that fits. A binding that only
+  the agent remembers ends what came before it, but pays nobody by itself. A statement dated more than ten
+  minutes ahead of the agent's clock counts once the clock gets there; a node that signs about 1,000 of
+  those is not paid in that run any more. After a restart only what the relays still hold counts. The key
+  a lease's seller was bound to when the order was taken is stored with the run, so that what it published
+  is asked for then too.
+- **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the
+  instance's is held to the bond's rule for its own shares too, and waits if the relays lost that node's
+  binding.
+- **What the relays learn.** Each look names the payee's node, on a connection of its own, but from the
+  same network address as the one the agent reads its messages on. By that a relay can link the agent's
+  trade keys to the node, and see when a payment to it is due, also one that is then held back. It does
+  not see the invoice, the amount or whether the payment went out.
