@@ -39,7 +39,8 @@ use crate::relay;
 /// run looks every few seconds.
 pub const HOLD_SECS: u64 = 30;
 
-/// How many statements of one node are remembered. Past that, the ones dated furthest ahead go.
+/// How many statements of one node are remembered. The oldest bindings go first. A node that
+/// signs more than this ahead of our clock is not paid any more ([`Heard::hear`]).
 const MAX_SAID: usize = 1_000;
 
 /// What a run's link keeps of its payees' nodes from one step to the next.
@@ -122,15 +123,19 @@ impl Heard {
         if let Some((against, _)) = self.against {
             self.said.retain(|(at, _)| *at > against);
         }
-        while self.said.len() > MAX_SAID {
-            self.said.pop_last();
+        // What counts now is only bindings that fit. The newest is kept, and what is still to come.
+        let bound = |(at, why): &&(u64, Option<_>)| why.is_none() && *at <= horizon;
+        let bound = self.said.iter().rfind(bound).copied();
+        while self.said.len() > MAX_SAID && self.said.first().copied() < bound {
+            self.said.pop_first();
         }
-        let bound = self
-            .said
-            .iter()
-            .any(|(at, why)| why.is_none() && *at <= horizon);
+        // Still too many: a revocation may be in what would have to go, so nothing ends this.
+        if self.said.len() > MAX_SAID {
+            self.against = Some((u64::MAX, "its node signed too many statements to follow"));
+            self.said.clear();
+        }
         if let Some((_, why)) = self.against
-            && !bound
+            && !bound.is_some_and(|bound| self.said.contains(&bound))
         {
             return Err(why);
         }
@@ -228,10 +233,14 @@ impl<'a> PayeeCheck<'a> {
     }
 
     /// The time now (unix seconds). A step waits for relays and for the node, so what it was told
-    /// when it began may be minutes old by the time it pays.
+    /// when it began may be minutes old by the time it pays, and our clock may have been set
+    /// since, also back.
     fn now(&self) -> u64 {
         let (told, began) = self.began;
-        told.saturating_add(began.elapsed().unwrap_or_default().as_secs())
+        match began.elapsed() {
+            Ok(since) => told.saturating_add(since.as_secs()),
+            Err(back) => told.saturating_sub(back.duration().as_secs()),
+        }
     }
 
     /// The payments this step held back after asking the relays, a line each.
@@ -705,7 +714,8 @@ mod tests {
         assert!(paid > 0);
     }
 
-    /// What is remembered of a node has an end. What stands against it is never what goes.
+    /// What is remembered of a node has an end. That loses neither a revocation, also one still
+    /// to come, nor the binding that counts.
     #[test]
     fn a_node_that_signs_without_end_hides_no_revocation() {
         let (_, theirs) = nodes();
@@ -715,7 +725,8 @@ mod tests {
             let event = event(&theirs, action, Network::Regtest, &key, &key, at);
             SignedStatement::from_event(&event).expect("verifies")
         };
-        let (bound, revoked) = (said(Action::Bind, NOW), said(Action::Revoke, NOW - 30));
+        let bound = said(Action::Bind, NOW);
+        // More bindings than are remembered, a second apart.
         let many = |from: u64| -> Vec<_> {
             let dates = from..from + 2 * MAX_SAID as u64;
             dates
@@ -726,21 +737,43 @@ mod tests {
                 })
                 .collect()
         };
+        let old = many(NOW - 5_000);
         let owed = Wanted {
             network: Network::Regtest,
             key: None,
             unlisted: true,
         };
+        let look = |heard: &mut Heard, statements: &[_], now| {
+            let paid = heard.hear(&node, statements, owed, now).is_ok();
+            assert!(heard.said.len() <= MAX_SAID);
+            paid
+        };
+
+        // A revocation in the same read. It ends with a newer binding, as ever.
         let mut heard = Heard::default();
-        let mut look = |statements: &[_]| heard.hear(&node, statements, owed, NOW).is_ok();
-        // Before the revocation, in the same read, and then from the future.
-        assert!(!look(&[many(NOW - 5_000), vec![revoked]].concat()));
-        assert!(!look(&many(NOW + 5_000)));
-        assert!(!look(&[]));
-        // Nor do they push out the binding that ends it.
-        assert!(look(&[said(Action::Bind, NOW - 10)]));
-        assert!(look(&[]));
-        assert_eq!(heard.said.len(), MAX_SAID);
+        let revoked = said(Action::Revoke, NOW - 30);
+        assert!(!look(&mut heard, &[&old[..], &[revoked]].concat(), NOW));
+        assert!(!look(&mut heard, &old, NOW));
+        assert!(look(&mut heard, &[said(Action::Bind, NOW - 10)], NOW));
+        assert!(look(&mut heard, &[], NOW));
+
+        // One that is still to come, and that the relays drop before it counts.
+        let mut heard = Heard::default();
+        let ahead = said(Action::Revoke, NOW + MAX_FUTURE_SKEW_SECS + 1);
+        assert!(look(&mut heard, &[&old[..], &[ahead]].concat(), NOW));
+        assert!(!look(&mut heard, &[], NOW + 31));
+
+        // The newest binding, which ends a revocation that is read only later.
+        let mut heard = Heard::default();
+        let newest = said(Action::Bind, NOW - 10);
+        assert!(look(&mut heard, &[&old[..], &[newest]].concat(), NOW));
+        assert!(look(&mut heard, &[said(Action::Revoke, NOW - 20)], NOW));
+
+        // More to come than can be followed: not paid any more, whatever is said later.
+        let mut heard = Heard::default();
+        assert!(!look(&mut heard, &many(NOW + 5_000), NOW));
+        assert!(!look(&mut heard, &[said(Action::Bind, NOW - 10)], NOW));
+        assert!(!look(&mut heard, &[], NOW + 50_000));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -874,6 +907,40 @@ mod tests {
                 .at(&theirs.id(), NOW + 1_200 + HOLD_SECS - 1)
                 .is_some()
         );
+        client.shutdown().await;
+    }
+
+    /// Our clock was ahead when the step began and is set right before it pays. A binding from
+    /// the future by the right time ends no revocation, and the wait goes by the right time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_set_back_during_a_step_is_followed() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let client = relay::connected(&relays).await.expect("connect");
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        // Under two keys: of one key's statements a relay keeps the newest.
+        let stranger = Keys::generate();
+        for (action, publisher, at) in [
+            (Action::Revoke, &stranger, NOW - 30),
+            (Action::Bind, &key, NOW + 900),
+        ] {
+            let event = event(&theirs, action, Network::Regtest, &key, publisher, at);
+            relay::publish(&event, &relays).await.expect("publish");
+        }
+        let memory = HeldBack::default();
+        let (network, ahead) = (Network::Regtest, NOW + 1_200);
+        let mut step = PayeeCheck::new(&ours, client.clone(), memory.clone(), network, ahead);
+        step.began.1 += Duration::from_secs(1_200);
+        let why = held(&step, &invoice).await;
+        assert!(why.contains("revoked"), "{why}");
+        assert_eq!(payments(&ours), 0);
+        assert!(memory.at(&theirs.id(), NOW + HOLD_SECS - 5).is_some());
+        // Had it not been set, that binding would have counted.
+        let step = PayeeCheck::new(&ours, client.clone(), HeldBack::default(), network, ahead);
+        let state = step.pay_invoice(&invoice, 10, 5).await;
+        assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         client.shutdown().await;
     }
 

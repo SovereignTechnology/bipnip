@@ -85,7 +85,8 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
   have its events deleted, and relays drop old ones. A revocation, or a binding on another network or (for a
   bond) to another key, stands until the node signs a newer binding that fits. A binding that only the agent
   remembers ends what came before it, but pays nobody by itself. A statement dated more than ten minutes ahead
-  of the agent's clock counts once the clock gets there. After a restart only what the relays still hold counts.
+  of the agent's clock counts once the clock gets there; a node that signs over 1,000 of those is not paid in
+  that run any more. After a restart only what the relays still hold counts.
 - **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the instance's
   is held to the bond's rule for its own shares too, and waits if the relays lost that node's binding.
 - **What the relays learn.** Each lookup names the payee's node, on the connection the agent also reads its
