@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use super::bond::{BondClaim, BondPayment};
-use super::bond::{check_bond_invoice, payment_hash_of};
+use super::bond::{MAX_SET_ASIDE_CLAIMS, check_bond_invoice, paid_after_refusal, payment_hash_of};
 use crate::config::Repeats;
 use crate::held::{HeldChannels, Opening};
 use crate::lease::store::StoreError;
@@ -250,6 +250,9 @@ pub struct RingRun {
     owed: bool,
     closed_at: Option<u64>,
     claim: Option<BondClaim>,
+    /// Earlier claims set aside on a refusal, still payable until they expire: the instance may
+    /// refuse the copy of a claim while it pays the first, or a refusal may cross the payment.
+    set_aside_claims: Vec<BondClaim>,
     claim_not_before: u64,
     /// Messages for the instance that no relay has taken yet, oldest first.
     unsent: Vec<Message>,
@@ -328,6 +331,8 @@ struct RingRecord {
     closed_at: Option<u64>,
     #[serde(default)]
     claim: Option<BondClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    set_aside_claims: Vec<BondClaim>,
     #[serde(default)]
     claim_not_before: u64,
     /// The messages still owed to the instance, as JSON, oldest first.
@@ -394,6 +399,7 @@ impl RingRun {
             owed: false,
             closed_at: None,
             claim: None,
+            set_aside_claims: Vec::new(),
             claim_not_before: 0,
             unsent: Vec::new(),
             sent_at: Vec::new(),
@@ -948,6 +954,7 @@ impl RingRun {
             owed: self.owed,
             closed_at: self.closed_at,
             claim: self.claim.clone(),
+            set_aside_claims: self.set_aside_claims.clone(),
             claim_not_before: self.claim_not_before,
             unsent: self
                 .unsent
@@ -1028,6 +1035,7 @@ impl RingRun {
             owed: record.owed,
             closed_at: record.closed_at,
             claim: record.claim,
+            set_aside_claims: record.set_aside_claims,
             claim_not_before: record.claim_not_before,
             unsent: record
                 .unsent
@@ -1108,17 +1116,18 @@ impl RingRun {
                 if matches!(self.state, RingState::Offering | RingState::Joining) {
                     self.state = RingState::Canceled;
                 }
-                // A claim the instance refused (it may not have settled the bond yet) is
-                // dropped; a new one goes out later. Only a refusal that names the claim's
-                // request id: a late refusal of a repeated channel report must not drop a claim
-                // the instance may be paying. A claim stored before claims had one has none.
-                let our_claim = |claim: &BondClaim| {
-                    claim.request_id.is_none() || claim.request_id == *request_id
+                // A claim the instance refused (it may not have settled the bond yet) is set
+                // aside, and a new one goes out later. Only a refusal that names the claim's
+                // request id: a late refusal of a repeated channel report leaves the claim alone.
+                // A claim stored before claims had one has none. A claim set aside may still be
+                // paid: its invoice stays watched until it is paid or expires.
+                let refused = |claim: &BondClaim| {
+                    !claim.paid && (claim.request_id.is_none() || claim.request_id == *request_id)
                 };
                 if self.state == RingState::Partial
-                    && self.claim.as_ref().is_some_and(|c| !c.paid && our_claim(c))
+                    && let Some(claim) = self.claim.take_if(|claim| refused(claim))
                 {
-                    self.claim = None;
+                    self.set_aside_claims.push(claim);
                     self.claim_not_before = now.saturating_add(CLAIM_RETRY_SECS);
                 }
                 return Err(RingRunError::Refused(reason.clone()));
@@ -1353,10 +1362,18 @@ impl RingRun {
         else {
             return Ok(Vec::new());
         };
+        if self.claim.as_ref().is_some_and(|claim| claim.paid) {
+            return Ok(Vec::new());
+        }
+        // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
+        // it were the current one.
+        if let Some(claim) = paid_after_refusal(backend, &mut self.set_aside_claims).await? {
+            self.claim = Some(claim);
+            self.set_aside_claims.clear();
+            self.waiting_on = None;
+            return Ok(Vec::new());
+        }
         if let Some(claim) = self.claim.clone() {
-            if claim.paid {
-                return Ok(Vec::new());
-            }
             // A plain invoice on our node: asked as one, which every backend can answer. It ends
             // when the node says so; `expires_at` was counted from before the node made it.
             match backend.invoice_state(&claim.invoice).await? {
@@ -1373,11 +1390,15 @@ impl RingRun {
             return Ok(Vec::new());
         }
         if now >= closed_at.saturating_add(BOND_CLAIM_WINDOW_SECS) {
-            self.owed = false;
-            self.waiting_on = Some("the time to claim the bond has passed".into());
+            // No new claim. One set aside may still be paid, until it expires.
+            if self.set_aside_claims.is_empty() {
+                self.owed = false;
+                self.waiting_on = Some("the time to claim the bond has passed".into());
+            }
             return Ok(Vec::new());
         }
-        if now < self.claim_not_before {
+        // With as many claims set aside as we watch, the next waits until one of them expires.
+        if now < self.claim_not_before || self.set_aside_claims.len() >= MAX_SET_ASIDE_CLAIMS {
             return Ok(Vec::new());
         }
         let ring = roster.validate()?;

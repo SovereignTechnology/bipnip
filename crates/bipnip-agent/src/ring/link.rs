@@ -4,8 +4,9 @@
 //!
 //! An answer no relay took is owed, not lost. It is kept with the run, in order, and the next
 //! step starts by sending what is owed. Nothing newer is sent past something still owed, so the
-//! instance gets a member's messages in the order the member made them. What is owed was, by
-//! definition, never seen by the instance, so sending it later is not sending it twice.
+//! instance gets a member's messages in the order the member made them. A relay may have taken a
+//! message all the same, when its answer was lost or came too late: the instance then sees the
+//! message twice, and may refuse the copy.
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;

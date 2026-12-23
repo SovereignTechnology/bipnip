@@ -86,9 +86,6 @@ use crate::ring::bond::{self, BondClaim, BondPayment};
 const CLAIM_INVOICE_EXPIRY_SECS: u32 = 3_600;
 /// How many looks at the node a seller waits before claiming again after a refused claim.
 const CLAIM_RETRY_TICKS: u32 = 12;
-/// Most claims set aside on a refusal and still watched; each expires within
-/// [`CLAIM_INVOICE_EXPIRY_SECS`].
-const MAX_SET_ASIDE_CLAIMS: usize = 8;
 
 /// How long a seller waits before it sends what its state owes the instance again, while the
 /// lease has not moved on: the first wait, doubled after each repeat up to
@@ -1373,29 +1370,16 @@ impl SellerRun {
         backend: &dyn LightningBackend,
     ) -> Result<Vec<Outgoing>, RunError> {
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
-        // it were the current one. One that expired can no longer be paid and is forgotten.
-        let mut index = 0;
-        while let Some(claim) = self.set_aside_claims.get(index).cloned() {
-            let seen = backend
-                .invoice_state(&claim.invoice)
-                .await
-                .map_err(LeaseStepError::from)?;
-            match seen {
-                InvoiceStatus::Paid => {
-                    lease.cancel(backend).await?;
-                    self.bond_claim = Some(BondClaim {
-                        paid: true,
-                        ..claim
-                    });
-                    self.set_aside_claims.clear();
-                    self.state = SellerState::Canceled;
-                    return Ok(Vec::new());
-                }
-                InvoiceStatus::Expired => {
-                    self.set_aside_claims.remove(index);
-                }
-                InvoiceStatus::Unpaid => index += 1,
-            }
+        // it were the current one.
+        let paid = bond::paid_after_refusal(backend, &mut self.set_aside_claims)
+            .await
+            .map_err(LeaseStepError::from)?;
+        if let Some(claim) = paid {
+            lease.cancel(backend).await?;
+            self.bond_claim = Some(claim);
+            self.set_aside_claims.clear();
+            self.state = SellerState::Canceled;
+            return Ok(Vec::new());
         }
         if let Some(claim) = self.bond_claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer.
@@ -1423,7 +1407,7 @@ impl SellerRun {
         }
         // With as many claims set aside as we watch, the next waits until one of them expires:
         // every invoice that may still be paid stays watched.
-        if self.set_aside_claims.len() >= MAX_SET_ASIDE_CLAIMS {
+        if self.set_aside_claims.len() >= bond::MAX_SET_ASIDE_CLAIMS {
             return Ok(Vec::new());
         }
         let amount_msat = payout_sat(self.offer.bond_sat).saturating_mul(1_000);
