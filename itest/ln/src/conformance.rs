@@ -57,7 +57,9 @@ fn step(name: &str) {
 /// Runs `act` (a reconnect and what follows it) while both sides' views of the channel funded at
 /// `outpoint` are read every 10 ms, and requires one of them to show it not active before
 /// `act`'s answer counts: a reconnect that dropped nothing fails here, however fast a backend
-/// dials again (CodeRabbit on #96). An `act` that fails is answered at once.
+/// dials again (CodeRabbit on #96). Each side is read on its own: the channel can be down for only
+/// 100 ms, on one side, and the other side's answer can take as long. An `act` that fails is
+/// answered at once.
 async fn drops(
     a: &dyn LightningBackend,
     a_key: &str,
@@ -68,20 +70,18 @@ async fn drops(
 ) -> Result<(), BackendError> {
     let seen = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
-    let watch = async {
-        let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let watch = async |node: &dyn LightningBackend, peer: &str| {
         while !seen.load(Ordering::Relaxed)
             && !failed.load(Ordering::Relaxed)
             && Instant::now() < deadline
         {
-            for (node, peer) in [(a, b_key), (b, a_key)] {
-                let down = node.channels_with(peer).await.is_ok_and(|c| {
-                    c.iter()
-                        .any(|c| c.funding_outpoint == outpoint && !c.active)
-                });
-                if down {
-                    seen.store(true, Ordering::Relaxed);
-                }
+            let down = node.channels_with(peer).await.is_ok_and(|c| {
+                c.iter()
+                    .any(|c| c.funding_outpoint == outpoint && !c.active)
+            });
+            if down {
+                seen.store(true, Ordering::Relaxed);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -93,7 +93,7 @@ async fn drops(
         }
         done
     };
-    let ((), done) = tokio::join!(watch, run);
+    let ((), (), done) = tokio::join!(watch(a, b_key), watch(b, a_key), run);
     if done.is_ok() {
         assert!(
             seen.load(Ordering::Relaxed),
