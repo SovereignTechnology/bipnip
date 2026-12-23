@@ -305,6 +305,9 @@ read -r SOLVER_NSEC SOLVER_PUB < <("$HELPERS/test-key")
 mkdir -p "$W/instance"
 # The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read.
 install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
+# How long a lease's buyer with a bond has: room for three times the six blocks after which the instance's graph
+# shows a channel, as the soak's rings have (soak.py, ring_window); 48 h at most, as bipnipd allows.
+BOND_WINDOW=$((18 * SOAK_BLOCK_SECS)); [ "$BOND_WINDOW" -ge 1800 ] || BOND_WINDOW=1800; [ "$BOND_WINDOW" -le 172800 ] || BOND_WINDOW=172800
 python3 - "$BIPNIPD_SRC/settings.tpl.toml" "$W/instance/settings.toml" <<PY
 import re, sys
 text = open(sys.argv[1]).read()
@@ -322,7 +325,7 @@ values = {
 for key, value in values.items():
     text, n = re.subn(rf"(?m)^{key} = .*$", f"{key} = {value}", text)
     assert n == 1, (key, n)
-text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 1800\n"
+text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = $BOND_WINDOW\n"
 open(sys.argv[2], "w").write(text)
 PY
 chmod 600 "$W/instance/settings.toml"

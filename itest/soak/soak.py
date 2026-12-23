@@ -365,11 +365,18 @@ INSTANCE_HOUSEKEEPING_SECS = 60
 RING_ANSWER_GRACE_SECS = 3600
 
 
+def ring_window():
+    """How long the members of a ring have to open their channels. An LDK member counts the one it receives only after
+    six blocks, and the instance's graph shows a channel after as many (#79): room for three times that, so
+    that a bond taken in spite of it is worth a look."""
+    return max(1800, 3 * 6 * BLOCK)
+
+
 def ring():
     members = rng.sample(AGENTS, rng.choice([2, 3, 4]))
     creator = members[0]
     create = {"capacity_sat": 250_000, "slots": len(members), "feerate_sat_vb": 2,
-              "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
+              "open_window_secs": ring_window(), "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
     answer = ask(creator, "ring.create", create)
@@ -535,6 +542,7 @@ def faults(procs):
 # confirms, and a bond for the length of a lease.
 HTLC_EXPIRY_MARGIN = 10
 htlc_reported = set()
+bonds_reported = set()
 
 
 def lnd_htlcs(node):
@@ -690,6 +698,13 @@ def audit_safely(procs, final=False):
         finding("driver-error", False, where="audit", error=repr(e)[:300])
 
 
+def check_ring_end(r, seen):
+    """A ring that was filled and has ended. Every agent here keeps its word, so each member opened its channel. Not
+    money in itself: where it costs a bond, that is a finding of its own. Run 11 had 20 and reported none (#140)."""
+    if r["kind"] == "ring" and seen.get("state") in ("success", "partial") and not seen.get("channel"):
+        finding("ring-not-opened", False, agent=r["agent"], run=r["run"], order=seen.get("order_id"))
+
+
 def audit(procs, final=False):
     now = time.time()
     # Processes: one that died outside a fault is a finding, and is started again.
@@ -734,6 +749,7 @@ def audit(procs, final=False):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"
                 stats["finished"][key] = stats["finished"].get(key, 0) + 1
+                check_ring_end(r, seen)
             elif now > r["deadline"]:
                 r["done"] = True
                 state = (seen or {}).get("state")
@@ -780,6 +796,16 @@ def audit(procs, final=False):
                                "AND preimage NOT LIKE 'sealed1:%'").fetchone()[0]
                 if n:
                     finding("preimage-unsealed", False, table=table, rows=n)
+    except sqlite3.Error as e:
+        note("audit-db-error", error=str(e)[:200])
+    # Bonds: every agent here keeps its word, so the instance took none (once per bond; #140).
+    try:
+        with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10) as db:
+            taken = "SELECT id, kind, order_id FROM liquidity_bonds WHERE slashed_at IS NOT NULL"
+            for bond, kind, order in db.execute(taken):
+                if bond not in bonds_reported:
+                    bonds_reported.add(bond)
+                    finding("bond-taken", True, bond_of=kind, order=str(order))
     except sqlite3.Error as e:
         note("audit-db-error", error=str(e)[:200])
     # Secrets in logs: no nsec in any log.

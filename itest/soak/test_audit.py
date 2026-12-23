@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -469,6 +470,70 @@ def check_a_ring_with_bonds_is_given_its_bond_grace():
         assert driver.ring_deadline({**create, "bond_sat": 20_000}) > 116 * 60
 
 
+def check_a_ring_member_that_never_opened_is_a_finding():
+    """In a ring that was filled, each member opens its channel: one that ended without is a finding, once. Run 11 had
+    20 of them, and nobody was told (#140)."""
+    opened = {"finished": True, "state": "partial", "channel": "aa:0", "order_id": "order-1"}
+    cases = [
+        (opened, 0),
+        ({**opened, "state": "success"}, 0),
+        ({**opened, "channel": None}, 1),
+        # A ring that never filled: nobody was asked to open.
+        ({**opened, "state": "canceled", "channel": None}, 0),
+        ({**opened, "state": "expired", "channel": None}, 0),
+        # Still under way.
+        ({**opened, "state": "open", "channel": None, "finished": False}, 0),
+    ]
+    for listed, expected in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = load_driver(Path(tmp))
+            driver.AGENTS = ["alice"]
+            driver.call = lambda _agent, method, *_: {"result": {"runs": [{"run": "ring-1", **listed}]
+                                                                if method == "ring.list" else []}}
+            driver.runs.append({"agent": "alice", "run": "ring-1", "kind": "ring",
+                                "started": time.time() - 100, "deadline": time.time() + 100})
+            driver.audit({})
+            driver.audit({})
+            found = [f for f in driver.findings if f["kind"] == "ring-not-opened"]
+            assert len(found) == expected, (listed, driver.findings)
+            assert all(f["order"] == "order-1" and f["agent"] == "alice" for f in found), found
+
+
+def check_a_bond_the_instance_took_is_money():
+    """Every agent of the soak keeps its word, so a bond taken, from a ring's member or a lease's buyer, is a money
+    finding, once for each. Runs 3 to 11 had 22 of them, and nobody was told (#140)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        driver.DB = str(work / "instance.db")
+        with sqlite3.connect(driver.DB) as db:
+            for table in ("orders", "bonds"):
+                db.execute(f"CREATE TABLE {table} (preimage TEXT)")
+            db.execute("CREATE TABLE liquidity_bonds "
+                       "(id TEXT, kind TEXT, order_id TEXT, preimage TEXT, slashed_at INTEGER)")
+            db.execute("INSERT INTO liquidity_bonds VALUES ('b1', 'ring', 'o1', 'sealed1:00', NULL)")
+        driver.audit({})
+        assert not [f for f in driver.findings if f["kind"] == "bond-taken"], driver.findings
+        with sqlite3.connect(driver.DB) as db:
+            db.execute("UPDATE liquidity_bonds SET slashed_at = 1")
+            db.execute("INSERT INTO liquidity_bonds VALUES ('b2', 'lease', 'o2', 'sealed1:00', 2)")
+        driver.audit({})
+        driver.audit({})
+        taken = sorted((f["bond_of"], f["order"], f["money"]) for f in driver.findings if f["kind"] == "bond-taken")
+        assert taken == [("lease", "o2", True), ("ring", "o1", True)], driver.findings
+
+
+def check_a_ring_has_time_for_six_blocks():
+    """An LDK member counts a channel after six blocks, and so does the instance's graph: the window leaves room for
+    three times as many (#79). With the fast blocks of a short run it stays at half an hour."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver, sent = ring_with_joins(Path(tmp), refused=())
+        assert sent["open_window_secs"] == 1800, sent
+        driver.BLOCK = 600
+        driver.ring()
+        assert sent["open_window_secs"] == 3 * 3600, sent
+
+
 def plant_grant(work, agent, run, ask, paid_msat, opened_sat):
     """A grant file as the agent writes it (`daemon/policy.rs` Grant, every field), where it keeps them."""
     policy = work / f"{agent}-agent" / "policy"
@@ -502,6 +567,65 @@ def check_a_planted_overspent_grant_fails_the_soak():
         assert all(f["money"] is True for f in driver.findings if f["kind"] == "over-grant"), driver.findings
 
 
+def answering(path, answer):
+    """A stand-in command at `path` that prints `answer` as JSON, whatever it is asked."""
+    path.write_text(f"#!/bin/sh\ncat <<'END'\n{json.dumps(answer)}\nEND\n")
+    path.chmod(0o755)
+    return [str(path)]
+
+
+def check_a_payment_close_to_its_expiry_is_money():
+    """A payment ten blocks from its expiry on either kind of node is a money finding, once; one block more is not."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)  # its chain is at height 100
+        close, not_yet, on_cln = ("aa" * 32, "bb" * 32, "cc" * 32)
+        driver.LNC["alice"] = answering(work / "bin" / "alice-lncli", {"channels": [{"pending_htlcs": [
+            {"hash_lock": close, "expiration_height": 110}, {"hash_lock": not_yet, "expiration_height": 111}]}]})
+        answering(work / "bin" / "lightning-cli", {"channels": [{"htlcs": [{"payment_hash": on_cln, "expiry": 109}]}]})
+        for _ in range(2):
+            driver.audit({})
+            stuck = [f for f in driver.findings if f["kind"] == "htlc-stuck"]
+            assert sorted((f["node"], f["hash"]) for f in stuck) == [("alice", close), ("chris", on_cln)], stuck
+        assert all(f["money"] is True for f in stuck), stuck
+
+
+def check_an_unsealed_preimage_is_reported():
+    """A preimage in the instance's database that is not sealed is a finding, in each table that holds any."""
+    tables = ("orders", "bonds", "liquidity_bonds")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        driver.DB = str(work / "instance.db")
+        with sqlite3.connect(driver.DB) as db:
+            for table in tables:
+                db.execute(f"CREATE TABLE {table} (preimage TEXT)")
+                db.executemany(f"INSERT INTO {table} VALUES (?)", [(None,), ("sealed1:0011",)])
+        driver.audit({})
+        assert not [f for f in driver.findings if f["kind"] == "preimage-unsealed"], driver.findings
+        with sqlite3.connect(driver.DB) as db:
+            for table in tables:
+                db.execute(f"INSERT INTO {table} VALUES ('0011')")
+        driver.audit({})
+        bare = [(f["table"], f["rows"]) for f in driver.findings if f["kind"] == "preimage-unsealed"]
+        assert bare == [(table, 1) for table in tables], driver.findings
+
+
+def check_a_secret_key_in_a_log_is_reported():
+    """The beginning of a secret key in a process's log, or in that of the instance's node, is a finding."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        (work / "soak" / "alice.log").write_text("the key npub1 is public\n")
+        driver.audit({})
+        assert not [f for f in driver.findings if f["kind"] == "secret-in-log"], driver.findings
+        (work / "soak" / "alice.log").write_text("the key nsec1 is not\n")
+        (work / "carol" / "lnd.log").write_text("nor is nsec1 here\n")
+        driver.audit({})
+        leaked = sorted(f["log"] for f in driver.findings if f["kind"] == "secret-in-log")
+        assert leaked == ["alice.log", "lnd.log"], driver.findings
+
+
 if __name__ == "__main__":
     failed = 0
     for check in (check_run_past_its_deadline, check_a_lease_stuck_offering_is_not_money,
@@ -519,7 +643,13 @@ if __name__ == "__main__":
                   check_erin_is_asked_with_her_probe_word_for_word,
                   check_a_failing_audit_does_not_end_the_soak,
                   check_a_ring_with_bonds_is_given_its_bond_grace,
-                  check_a_planted_overspent_grant_fails_the_soak):
+                  check_a_ring_member_that_never_opened_is_a_finding,
+                  check_a_bond_the_instance_took_is_money,
+                  check_a_ring_has_time_for_six_blocks,
+                  check_a_planted_overspent_grant_fails_the_soak,
+                  check_a_payment_close_to_its_expiry_is_money,
+                  check_an_unsealed_preimage_is_reported,
+                  check_a_secret_key_in_a_log_is_reported):
         try:
             check()
             print(f"ok   {check.__name__}", flush=True)

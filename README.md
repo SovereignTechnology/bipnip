@@ -36,8 +36,9 @@ Three kinds of node are supported: **LND** (everything), **Core Lightning** with
 up signed outcomes, and `bipnip record` counts a node's record from them. A web page (the `bipnip-web`
 client's Liquidity tab, served by `bipnip-webhost`) can be paired with the agent and shows the book, the
 sellers' records and the agent's runs; what it asks for waits for `bipnip approve`
-(`itest/ln/run-web.sh` runs it in a real browser against real nodes). Nothing here is ready for real
-funds.
+(`itest/ln/run-web.sh` runs it in a real browser against real nodes). In December 2026 the agents ran for a
+week on regtest by themselves, with processes killed and blocks replaced under them:
+[what that showed, and what it did not](docs/security/soak-2026-12.md). Nothing here is ready for real funds.
 
 ## Try the agent (regtest or signet only)
 
@@ -224,6 +225,7 @@ Upstream Mostro apps keep working against a `bipnipd` instance for fiat trades.
   `docs/nips/liquidity-rings.md`
 - `docs/executor-api.md`: how channel opens are handed to an executor (the node itself, or
   [vortex-ng](https://github.com/SovereignTechnology/vortex-ng) coinjoins)
+- `docs/security/soak-2026-12.md`: a week on its own, with things breaking around it, and what that found
 - `docs/upstream-watch.md` (+ `scripts/upstream-watch.sh`), `docs/upstream-pins.md`
 
 ## Roadmap
