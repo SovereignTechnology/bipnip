@@ -85,6 +85,14 @@ jobs:
       # versions of one crate are older than the nostr and arti trees.
       - name: cargo deny check advisories sources
         run: cargo deny --locked check advisories sources
+      # The integration runs have a lockfile of their own, which follows our crates' requirements. One
+      # raised in the root alone would otherwise show up only in the next integration run.
+      - name: the integration runs' own lockfile fits
+        run: |
+          cargo metadata --locked --format-version 1 --manifest-path itest/ln/Cargo.toml > /dev/null || {
+            echo "::error::stale lockfile, refresh it: cargo update --workspace --manifest-path itest/ln/Cargo.toml"
+            exit 1
+          }
 
   semgrep:
     name: semgrep p/security-audit
