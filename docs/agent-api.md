@@ -103,6 +103,10 @@ A run that finished more than 30 days ago is put away: its files move into a `do
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
 
+Go back to an older agent only when no run is under way. It refuses the file of a run that holds something
+it does not know yet: it leaves that file as it is, does not step that run, and does not know which channel
+belongs to it.
+
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels
 by default (`[policy] publish_outcomes`). A ring member writes up the edge opened to it. `record` counts a
@@ -132,9 +136,9 @@ and published nothing: an offer's node binding, which ties the node to the agent
 goes out only once the offer is allowed. An approval is spent after the node and the relays were asked,
 before the grant is saved and the run starts. A request that fails earlier (the node is down, or no relay
 answers for an offer, a take, a join or a ring with a bond) stays parked: it can be approved again, or
-denied. If the grant or the run cannot be saved after that, the approval is gone and the request must be
-asked again. A ring without a bond asks no relay first: it starts, and its offer goes out once a relay
-takes it.
+denied; an offer's node binding may be out by then. If the grant or the run cannot be saved after that,
+the approval is gone and the request must be asked again. A ring without a bond asks no relay first: it
+starts, and its offer goes out once a relay takes it.
 
 A request is weighed by what it would do with the node's money: the whole fee of a lease it takes, the
 capacity of the channel it would open (for an offer, the largest capacity offered) and the fee rate its

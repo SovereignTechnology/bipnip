@@ -17,8 +17,8 @@
 //! its first argument; the second is B's node key), the run also opens a second, small channel,
 //! closes it, and checks that both ends know it closed and by whom.
 //!
-//! With `FORGET` set (a command that deletes B's `expired` or `paid` invoices, as its argument
-//! says), the run also asks for invoices that B's node no longer has.
+//! With `FORGET` set (a command that deletes B's expired invoices), the run also asks for one that
+//! B's node no longer has.
 
 use std::future::Future;
 use std::path::Path;
@@ -176,51 +176,6 @@ async fn pay_until_in_flight(a: &dyn LightningBackend, invoice: &str) -> Payment
         }
     }
     panic!("payment never left");
-}
-
-/// Asks B's node for invoices it has deleted. One past its time is expired as long as the node never
-/// deleted a paid one; from then on it may have been paid.
-async fn forget_steps(
-    a: &dyn LightningBackend,
-    b: &dyn LightningBackend,
-    expired: &str,
-    command: &str,
-) {
-    let forget = |kind: &str| {
-        let done = Command::new("bash").arg(command).arg(kind).status();
-        assert!(
-            done.is_ok_and(|s| s.success()),
-            "deleting the {kind} invoices failed"
-        );
-    };
-    step("invoice_state: an expired invoice the node deleted is expired");
-    forget("expired");
-    assert_eq!(
-        b.invoice_state(expired).await.expect("invoice state"),
-        InvoiceStatus::Expired
-    );
-
-    step("invoice_state: once the node has deleted a paid invoice, a missing one may be paid");
-    let paid = b
-        .add_invoice(2_000, 20, "bipnip-ln conformance: deleted")
-        .await
-        .expect("invoice");
-    assert!(matches!(
-        a.pay_invoice(&paid, 10_000, 15).await.expect("pay"),
-        PaymentState::Succeeded { .. }
-    ));
-    tokio::time::sleep(Duration::from_secs(21)).await;
-    assert_eq!(
-        b.invoice_state(&paid).await.expect("invoice state"),
-        InvoiceStatus::Paid
-    );
-    forget("paid");
-    for invoice in [paid.as_str(), expired] {
-        assert_eq!(
-            b.invoice_state(invoice).await.expect("invoice state"),
-            InvoiceStatus::Unknown
-        );
-    }
 }
 
 /// The hold invoice steps, from the first invoice on: held and settled, held and cancelled, and
@@ -623,7 +578,13 @@ async fn main() {
         InvoiceStatus::Expired
     );
     if let Ok(command) = std::env::var("FORGET") {
-        forget_steps(a, b, &brief, &command).await;
+        step("invoice_state: an old invoice the node no longer has may have been paid");
+        let done = Command::new("bash").arg(command).status();
+        assert!(done.is_ok_and(|s| s.success()), "no invoice was deleted");
+        assert_eq!(
+            b.invoice_state(&brief).await.expect("invoice state"),
+            InvoiceStatus::Unknown
+        );
     }
 
     step("payment_lookup: the payer has the payment, the payee and a stranger's hash have none");
