@@ -17,7 +17,7 @@
 //! that one relay would hold every payment ([`relay::Paged::complete`]); so a revocation that only
 //! it holds is missed, as is one that a relay withholds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -38,6 +38,9 @@ use crate::relay;
 /// How long a payment that was held back waits before the relays are asked again, in seconds. A
 /// run looks every few seconds.
 pub const HOLD_SECS: u64 = 30;
+
+/// How many statements of one node are remembered. Past that, the ones dated furthest ahead go.
+const MAX_SAID: usize = 1_000;
 
 /// What a run's link keeps of its payees' nodes from one step to the next.
 #[derive(Debug, Clone, Default)]
@@ -81,15 +84,15 @@ impl HeldBack {
     }
 }
 
-/// What was read of a payee's node so far, whether the relays still hold it or not: whoever has
-/// the Nostr key can take its events back, and relays drop old ones. Both only ever get newer, so
-/// nothing that was read against a payment is forgotten.
+/// Everything that was read of a payee's node so far, whether the relays still hold it or not:
+/// whoever has the Nostr key can take its events back, and relays drop old ones. Nothing is left
+/// out for its date, since our clock may have been wrong when it was read.
 #[derive(Debug, Clone, Default)]
 struct Heard {
-    /// The newest statement that is a reason not to pay: when it was signed, and the reason.
+    /// The newest reason not to pay that has counted so far: when it was signed, and what it is.
     against: Option<(u64, &'static str)>,
-    /// When the newest binding that fits was signed.
-    bound: Option<u64>,
+    /// When each statement since then was signed, and why it is a reason not to pay, if it is one.
+    said: BTreeSet<(u64, Option<&'static str>)>,
 }
 
 impl Heard {
@@ -102,24 +105,32 @@ impl Heard {
         wanted: Wanted<'_>,
         now: u64,
     ) -> Result<(), &'static str> {
-        let horizon = now.saturating_add(MAX_FUTURE_SKEW_SECS);
-        // A binding we remember ends nothing while it is from the future: our clock was ahead
-        // when it was read, or is behind now.
-        let mut bound = self.bound.filter(|at| *at <= horizon);
         for statement in statements.iter().map(|signed| &signed.statement) {
-            let at = statement.created_at;
-            if statement.node_pubkey != *node || at > horizon {
-                continue;
-            }
-            match wanted.refuses(statement) {
-                Some(why) => self.against = self.against.max(Some((at, why))),
-                None => bound = bound.max(Some(at)),
+            if statement.node_pubkey == *node {
+                let why = wanted.refuses(statement);
+                self.said.insert((statement.created_at, why));
             }
         }
-        self.bound = self.bound.max(bound);
-        // Only a newer binding ends it. At the same second it stands, as in `latest_for_node`.
-        if let Some((at, why)) = self.against
-            && bound <= Some(at)
+        // What is from the future counts for nothing yet, as in `latest_for_node`. A reason not
+        // to pay that did count still does when our clock goes back.
+        let horizon = now.saturating_add(MAX_FUTURE_SKEW_SECS);
+        let counted = self.said.iter().filter(|(at, _)| *at <= horizon);
+        let reasons = counted.filter_map(|(at, why)| why.map(|why| (*at, why)));
+        self.against = self.against.max(reasons.max());
+        // Only a newer binding ends it, so what came before it is of no use any more. At the same
+        // second it stands, as in `latest_for_node`.
+        if let Some((against, _)) = self.against {
+            self.said.retain(|(at, _)| *at > against);
+        }
+        while self.said.len() > MAX_SAID {
+            self.said.pop_last();
+        }
+        let bound = self
+            .said
+            .iter()
+            .any(|(at, why)| why.is_none() && *at <= horizon);
+        if let Some((_, why)) = self.against
+            && !bound
         {
             return Err(why);
         }
@@ -583,9 +594,17 @@ mod tests {
         let ahead = said(Revoke, Regtest, NOW + 500);
         assert_eq!(look(&held, std::slice::from_ref(&ahead), NOW), waits);
         let earlier = NOW - 200;
-        assert_eq!(look(&HeldBack::default(), &[ahead], earlier), share_only);
         assert_eq!(look(&held, std::slice::from_ref(&bound), earlier), waits);
         assert_eq!(look(&held, &[], earlier), waits);
+        // Our clock was behind when it was read: it counts once the clock is right, whether the
+        // relays kept it or not. So does a binding.
+        let held = HeldBack::default();
+        assert_eq!(look(&held, &[ahead], earlier), share_only);
+        assert_eq!(look(&held, &[], NOW), waits);
+        let held = HeldBack::default();
+        let later = said(Bind, Regtest, NOW + 500);
+        assert_eq!(look(&held, &[revoked.clone(), later], earlier), waits);
+        assert_eq!(look(&held, &[], NOW), share_only);
 
         // Our clock was ahead when a binding was read, and is right again: that binding is from
         // the future now, and ends no revocation, also not one that the relays show no more.
@@ -595,8 +614,9 @@ mod tests {
         assert_eq!(look(&held, &[far.clone(), revoked.clone()], NOW), waits);
         assert_eq!(look(&held, std::slice::from_ref(&far), NOW), waits);
         assert_eq!(look(&held, &[], NOW), waits);
-        // Another binding does, and so does that one in its own time.
+        // Another binding does, for good. So does that one, in its own time.
         assert_eq!(look(&held, &[revoked.clone(), again], NOW), paid);
+        assert_eq!(look(&held, &[], NOW), share_only);
         let held = HeldBack::default();
         let both = [far.clone(), revoked];
         assert_eq!(look(&held, &both, NOW + 5_000), paid);
@@ -608,8 +628,9 @@ mod tests {
     }
 
     /// Every order of three reads that show up to two statements each, while our clock is right,
-    /// ahead or behind, held against the rule itself: what was read against a node stands until a
-    /// binding that fits is newer, and that binding is not from the future.
+    /// ahead or behind, held against the rule itself, over all that was read. A reason not to pay
+    /// counts for good from the first look at which it is not from the future. It stands until a
+    /// binding that fits is newer, and that binding is not from the future by our clock now.
     #[test]
     fn no_order_of_reads_loses_what_stands_against_a_payment() {
         use Action::{Bind, Revoke};
@@ -620,10 +641,11 @@ mod tests {
         let far = NOW + 5_000;
         // When each was signed, whether it is a binding that fits, and the statement.
         let said = [
-            (Bind, Regtest, NOW - 60),
+            (Bind, Regtest, NOW - 50),
             (Revoke, Regtest, NOW - 50),
             (Bind, Signet, NOW - 40),
             (Bind, Regtest, NOW - 30),
+            (Revoke, Regtest, far - 10),
             (Bind, Regtest, far),
         ]
         .map(|(action, network, at)| {
@@ -641,34 +663,38 @@ mod tests {
             key: None,
             unlisted,
         };
+        // The last one is so far behind that all signed after `NOW - 45` is from the future.
+        let clocks = [NOW, far, NOW - 645];
         let mut paid = 0;
-        let mut open = vec![(Heard::default(), vec![], 1)];
+        // What was read: when it was signed, whether it fits, and whether it has counted.
+        let mut open = vec![(Heard::default(), Vec::<(u64, bool, bool)>::new(), 1)];
         while let Some((heard, known, reads)) = open.pop() {
-            for (now, shown) in [NOW, far, NOW - 640]
+            for (now, shown) in clocks
                 .into_iter()
                 .flat_map(|now| shown.iter().map(move |shown| (now, shown)))
             {
-                let counts = |at: u64| at <= now + MAX_FUTURE_SKEW_SECS;
                 let (mut heard, mut known) = (heard.clone(), known.clone());
-                known.extend(shown.iter().filter(|(at, ..)| counts(*at)).copied());
+                let in_time = |at: u64| at <= now + MAX_FUTURE_SKEW_SECS;
+                known.extend(shown.iter().map(|(at, fits, _)| (*at, *fits, false)));
+                for (at, _, counted) in &mut known {
+                    *counted |= in_time(*at);
+                }
                 let ended = |against| {
-                    let ends = |at, fits| fits && at > against && counts(at);
+                    let ends = |at, fits| fits && at > against && in_time(at);
                     known.iter().any(|(at, fits, _)| ends(*at, *fits))
                 };
-                let stands = known.iter().any(|(at, fits, _)| !fits && !ended(*at));
+                let stands = known
+                    .iter()
+                    .any(|(at, fits, counted)| !fits && *counted && !ended(*at));
                 let statements: Vec<_> = shown.iter().map(|(.., signed)| signed.clone()).collect();
                 let owed = heard.hear(&node, &statements, wanted(true), now).is_ok();
                 let any = heard.hear(&node, &statements, wanted(false), now).is_ok();
-                assert!(!(stands && owed), "paid at {now} after {known:?}");
-                // Where no binding from the future was read, nothing waits without a reason.
-                if known.iter().all(|(at, ..)| *at != far) {
-                    assert_eq!(owed, !stands, "at {now} after {known:?}");
-                }
+                assert_eq!(owed, !stands, "at {now} after {known:?}");
                 // What is not owed asks for a binding on the relays as well.
                 let newest = shown
                     .iter()
-                    .filter(|(at, ..)| counts(*at))
-                    .max_by_key(|s| s.0);
+                    .filter(|(at, ..)| in_time(*at))
+                    .max_by_key(|(at, fits, _)| (*at, !fits));
                 assert_eq!(any, owed && newest.is_some_and(|(_, fits, _)| *fits));
                 paid += u32::from(owed);
                 if reads < 3 {
@@ -677,6 +703,44 @@ mod tests {
             }
         }
         assert!(paid > 0);
+    }
+
+    /// What is remembered of a node has an end. What stands against it is never what goes.
+    #[test]
+    fn a_node_that_signs_without_end_hides_no_revocation() {
+        let (_, theirs) = nodes();
+        let node = secp256k1::PublicKey::from_str(&theirs.id()).expect("key");
+        let key = Keys::generate();
+        let said = |action, at| {
+            let event = event(&theirs, action, Network::Regtest, &key, &key, at);
+            SignedStatement::from_event(&event).expect("verifies")
+        };
+        let (bound, revoked) = (said(Action::Bind, NOW), said(Action::Revoke, NOW - 30));
+        let many = |from: u64| -> Vec<_> {
+            let dates = from..from + 2 * MAX_SAID as u64;
+            dates
+                .map(|at| {
+                    let mut one = bound.clone();
+                    one.statement.created_at = at;
+                    one
+                })
+                .collect()
+        };
+        let owed = Wanted {
+            network: Network::Regtest,
+            key: None,
+            unlisted: true,
+        };
+        let mut heard = Heard::default();
+        let mut look = |statements: &[_]| heard.hear(&node, statements, owed, NOW).is_ok();
+        // Before the revocation, in the same read, and then from the future.
+        assert!(!look(&[many(NOW - 5_000), vec![revoked]].concat()));
+        assert!(!look(&many(NOW + 5_000)));
+        assert!(!look(&[]));
+        // Nor do they push out the binding that ends it.
+        assert!(look(&[said(Action::Bind, NOW - 10)]));
+        assert!(look(&[]));
+        assert_eq!(heard.said.len(), MAX_SAID);
     }
 
     #[tokio::test(flavor = "multi_thread")]
