@@ -28,7 +28,7 @@ use bipnip_ln::{
     InvoiceStatus, LightningBackend, NodeInfo, OpenRequest, PaymentState,
 };
 use lightning_invoice::Bolt11Invoice;
-use mostro_core::node_binding::{Action, Network, SignedStatement, latest_for_node};
+use mostro_core::node_binding::{Action, Network, SignedStatement, Statement, latest_for_node};
 use nostr_sdk::prelude::{Client, PublicKey};
 
 use crate::relay;
@@ -45,9 +45,9 @@ pub struct HeldBack(Arc<Mutex<Kept>>);
 struct Kept {
     /// The payments held back, by the payee's node: until when (unix seconds), and why.
     waits: HashMap<String, (u64, String)>,
-    /// The newest revocation read of a node. It stands until the node is bound again, also when
-    /// the relays no longer hold it: whoever has the Nostr key can take its events back.
-    revoked: HashMap<String, SignedStatement>,
+    /// The newest statement ever read of a node, whatever it says. Relays may stop showing it:
+    /// whoever has the Nostr key can take its events back, and relays drop old ones.
+    newest: HashMap<String, SignedStatement>,
 }
 
 impl HeldBack {
@@ -65,25 +65,47 @@ impl HeldBack {
             .insert(node.to_string(), (until, why.to_string()));
     }
 
-    /// Adds the revocation of `node` kept from earlier reads to the `statements` read now. If the
-    /// newest of them all is a revocation, that one is kept from here on. A newer binding ends it
-    /// for good, and is not kept itself: one the relays no longer hold pays nobody.
-    fn recall(&self, node: &str, statements: &mut Vec<SignedStatement>, now: u64) {
-        let Ok(key) = secp256k1::PublicKey::from_str(node) else {
-            return;
+    /// The last word of `node` (`key`): the newest of the `statements` read now and of the one
+    /// known from earlier reads, which counts whatever our clock says since (it was not from the
+    /// future when it was read). That one is known from here on.
+    fn last_word(
+        &self,
+        node: &str,
+        key: &secp256k1::PublicKey,
+        statements: &[SignedStatement],
+        now: u64,
+    ) -> Option<LastWord> {
+        // As `latest_for_node` orders them: at the same second, a revocation comes last.
+        let order = |s: &SignedStatement| {
+            let revokes = s.statement.action == Action::Revoke;
+            (s.statement.created_at, revokes)
         };
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        statements.extend(kept.revoked.get(node).cloned());
-        match latest_for_node(&key, statements.iter(), now) {
-            Some(newest) if newest.statement.action == Action::Revoke => {
-                kept.revoked.insert(node.to_string(), newest.clone());
-            }
-            Some(_) => {
-                kept.revoked.remove(node);
-            }
-            None => {}
-        }
+        let read = latest_for_node(key, statements, now);
+        let signed = match (read, kept.newest.get(node)) {
+            (Some(read), Some(known)) if order(read) < order(known) => known.clone(),
+            (Some(read), _) => read.clone(),
+            (None, known) => known?.clone(),
+        };
+        kept.newest.insert(node.to_string(), signed.clone());
+        let statement = signed.statement;
+        let listed = read.is_some_and(|read| {
+            let mut read = read.statement.clone();
+            read.created_at = statement.created_at;
+            read == statement
+        });
+        Some(LastWord { statement, listed })
     }
+}
+
+/// The newest statement of a node that we know of.
+#[derive(Debug, Clone)]
+struct LastWord {
+    statement: Statement,
+    /// Whether the newest one the relays hold now is this, or an older one that says the same. If
+    /// not, a revocation still stands, and a binding only ends what came before it: it is as if
+    /// the node had no statement.
+    listed: bool,
 }
 
 /// What the relays must say of a payee's node for it to be paid.
@@ -97,32 +119,24 @@ struct Wanted<'a> {
     unlisted: bool,
 }
 
-/// Why a payment to `node` must wait, at `now`, going by the statements the relays hold of it.
-fn verdict(
-    node: &str,
-    statements: &[SignedStatement],
-    wanted: Wanted<'_>,
-    now: u64,
-) -> Result<(), String> {
-    let node = secp256k1::PublicKey::from_str(node).map_err(|_| "it is not a node key")?;
-    let Some(newest) = latest_for_node(&node, statements, now) else {
-        if wanted.unlisted {
-            return Ok(());
+/// Why a payment to a node must wait, going by its last word.
+fn verdict(last: Option<&LastWord>, wanted: Wanted<'_>) -> Result<(), String> {
+    if let Some(LastWord { statement, .. }) = last {
+        if statement.action != Action::Bind {
+            return Err("its node revoked its binding".into());
         }
+        if statement.network != wanted.network {
+            return Err("its node is bound on another network now".into());
+        }
+        if wanted
+            .key
+            .is_some_and(|key| statement.nostr_pubkey != key.to_hex())
+        {
+            return Err("its node is bound to another key now".into());
+        }
+    }
+    if !last.is_some_and(|last| last.listed) && !wanted.unlisted {
         return Err("the relays hold no binding of its node".into());
-    };
-    let newest = &newest.statement;
-    if newest.action != Action::Bind {
-        return Err("its node revoked its binding".into());
-    }
-    if newest.network != wanted.network {
-        return Err("its node is bound on another network now".into());
-    }
-    if wanted
-        .key
-        .is_some_and(|key| newest.nostr_pubkey != key.to_hex())
-    {
-        return Err("its node is bound to another key now".into());
     }
     Ok(())
 }
@@ -195,17 +209,20 @@ impl<'a> PayeeCheck<'a> {
 
     /// Asks the relays whether `node` may be paid now; if not, why.
     async fn ask(&self, node: &str) -> Result<(), String> {
-        let mut read = relay::read_statements(&self.client, node)
+        let key = secp256k1::PublicKey::from_str(node).map_err(|_| "it is not a node key")?;
+        let read = relay::read_statements(&self.client, node)
             .await
             .map_err(|e| format!("its node's binding could not be looked up ({e})"))?;
-        self.held.recall(node, &mut read.statements, self.now());
+        let last = self
+            .held
+            .last_word(node, &key, &read.statements, self.now());
         let instance = self.instance.as_ref().filter(|(_, theirs)| theirs == node);
         let wanted = Wanted {
             network: self.network,
             key: instance.map(|(key, _)| key),
             unlisted: self.owed && instance.is_none(),
         };
-        verdict(node, &read.statements, wanted, self.now())?;
+        verdict(last.as_ref(), wanted)?;
         if !read.complete {
             // What was read allows it, but a revocation may be in what was not.
             return Err("its node's binding statements could not all be read".into());
@@ -373,7 +390,7 @@ mod tests {
 
     use super::*;
     use crate::lease::tests::{NOW, Node, World, secret};
-    use mostro_core::node_binding::{KIND_NODE_BINDING, Statement, sign_ln_message};
+    use mostro_core::node_binding::{KIND_NODE_BINDING, sign_ln_message};
 
     fn nodes() -> (Node, Node) {
         let world = Arc::new(Mutex::new(World::default()));
@@ -409,6 +426,17 @@ mod tests {
         .expect("sign")
     }
 
+    /// `node`'s last word after a read of `statements` at `now`.
+    fn word(
+        held: &HeldBack,
+        node: &Node,
+        statements: &[SignedStatement],
+        now: u64,
+    ) -> Option<LastWord> {
+        let key = secp256k1::PublicKey::from_str(&node.id()).expect("key");
+        held.last_word(&node.id(), &key, statements, now)
+    }
+
     fn payments(node: &Node) -> usize {
         node.world.lock().expect("world").payments.len()
     }
@@ -439,7 +467,10 @@ mod tests {
                 key: key.as_ref(),
                 unlisted,
             };
-            verdict(&theirs.id(), statements, wanted, NOW)
+            verdict(
+                word(&HeldBack::default(), &theirs, statements, NOW).as_ref(),
+                wanted,
+            )
         };
         assert_eq!(ask(std::slice::from_ref(&bound), None, false), Ok(()));
         assert_eq!(ask(std::slice::from_ref(&bound), Some(&key), false), Ok(()));
@@ -469,6 +500,67 @@ mod tests {
         // No statement at all.
         assert!(ask(&[], None, false).is_err());
         assert_eq!(ask(&[], None, true), Ok(()));
+    }
+
+    /// What a run knows of a node over several reads, each of what the relays hold by then.
+    #[test]
+    fn the_last_word_stands_whatever_the_relays_still_hold() {
+        use Action::{Bind, Revoke};
+        use Network::{Regtest, Signet};
+        let (_, theirs) = nodes();
+        let key = Keys::generate();
+        let said = |action, network, at| {
+            SignedStatement::from_event(&event(&theirs, action, network, &key, &key, at))
+                .expect("verifies")
+        };
+        // An earned share, and any other payment: whether each may go out after this read.
+        let look = |held: &HeldBack, statements: &[SignedStatement], now| {
+            let last = word(held, &theirs, statements, now);
+            [true, false].map(|unlisted| {
+                let wanted = Wanted {
+                    network: Regtest,
+                    key: None,
+                    unlisted,
+                };
+                verdict(last.as_ref(), wanted).is_ok()
+            })
+        };
+        let (paid, waits, share_only) = ([true, true], [false, false], [true, false]);
+        let bound = said(Bind, Regtest, NOW - 60);
+        let revoked = said(Revoke, Regtest, NOW - 30);
+        let again = said(Bind, Regtest, NOW - 10);
+
+        // Dropped by the relays, or behind an older binding: it still stands.
+        let held = HeldBack::default();
+        assert_eq!(look(&held, &[bound.clone(), revoked.clone()], NOW), waits);
+        assert_eq!(look(&held, &[], NOW), waits);
+        assert_eq!(look(&held, std::slice::from_ref(&bound), NOW), waits);
+        // Bound again, which ends it for good: also when the relays drop that binding, or show
+        // the old revocation alone. A binding only we remember is no reason to pay.
+        assert_eq!(look(&held, std::slice::from_ref(&again), NOW), paid);
+        assert_eq!(look(&held, &[], NOW), share_only);
+        assert_eq!(look(&held, std::slice::from_ref(&revoked), NOW), share_only);
+        // An older binding to the same key says what the newest one said.
+        assert_eq!(look(&held, std::slice::from_ref(&bound), NOW), paid);
+
+        // Bound again on another network: not for this lease, whether the relays keep it or not.
+        let held = HeldBack::default();
+        let elsewhere = said(Bind, Signet, NOW - 10);
+        assert_eq!(look(&held, std::slice::from_ref(&revoked), NOW), waits);
+        assert_eq!(look(&held, &[elsewhere], NOW), waits);
+        assert_eq!(look(&held, &[], NOW), waits);
+
+        // Our clock goes back, so that the revocation is dated too far ahead of it.
+        let held = HeldBack::default();
+        let ahead = said(Revoke, Regtest, NOW + 500);
+        assert_eq!(look(&held, std::slice::from_ref(&ahead), NOW), waits);
+        let earlier = NOW - 200;
+        assert_eq!(look(&HeldBack::default(), &[ahead], earlier), share_only);
+        assert_eq!(look(&held, std::slice::from_ref(&bound), earlier), waits);
+        assert_eq!(look(&held, &[], earlier), waits);
+
+        // A node never heard of.
+        assert_eq!(look(&HeldBack::default(), &[], NOW), share_only);
     }
 
     #[tokio::test(flavor = "multi_thread")]
