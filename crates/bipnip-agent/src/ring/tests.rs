@@ -1684,7 +1684,17 @@ async fn a_member_owed_a_bond_claims_the_exact_payout_and_sees_it_paid_on_its_ow
     let second = claimed_invoice(&out, &ring);
     assert_ne!(second, invoice);
 
-    // An invoice that expires unpaid is replaced too.
+    // Our count starts before the node makes the invoice, so it ends first. While the node still
+    // calls it payable the instance may be paying it: the claim stays, and stays watched.
+    assert!(
+        run.tick(node, NOW + 61 + 3_600)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(run.owed_status(), "claimed");
+    // An invoice the node let expire unpaid is replaced too.
+    table.world.lock().expect("world").clock = Some(NOW + 61 + 3_600);
     assert!(
         run.tick(node, NOW + 61 + 3_600)
             .await
@@ -1863,6 +1873,7 @@ async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_windo
     claimed_invoice(&out, &ring);
     // The claim expires; past the window no new one is made and the run ends.
     let end = NOW + BOND_CLAIM_WINDOW_SECS;
+    table.world.lock().expect("world").clock = Some(end);
     assert!(run.tick(node, end).await.expect("tick").is_empty());
     assert!(run.tick(node, end).await.expect("tick").is_empty());
     assert_eq!(run.owed_status(), "-");
