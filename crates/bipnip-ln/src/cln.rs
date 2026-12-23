@@ -157,6 +157,28 @@ impl ClnBackend {
         }
     }
 
+    /// What is known of an old invoice the node no longer has: it expired unpaid if the node never
+    /// deletes paid ones. `cleaned` counts those it ever did.
+    async fn deleted_invoice(&self) -> Result<InvoiceStatus, BackendError> {
+        let answer = self
+            .rpc("autoclean-status", json!({"subsystem": "paidinvoices"}))
+            .await;
+        let keeps_paid_ones = match answer {
+            Ok(status) => {
+                let paid_ones = &status["autoclean"]["paidinvoices"];
+                paid_ones["enabled"] == false && paid_ones["cleaned"] == 0
+            }
+            // A node without the plugin does not say who deleted it.
+            Err(BackendError::Rejected(_)) => false,
+            Err(e) => return Err(e),
+        };
+        Ok(if keeps_paid_ones {
+            InvoiceStatus::Expired
+        } else {
+            InvoiceStatus::Unknown
+        })
+    }
+
     /// The node's record of an outbound payment, if it has one.
     async fn pay_record(&self, payment_hash: &str) -> Result<Option<PaymentState>, BackendError> {
         let answer = self
@@ -404,17 +426,17 @@ impl LightningBackend for ClnBackend {
             .rpc("listinvoices", json!({"invstring": bolt11}))
             .await?;
         let Some(invoice) = answer["invoices"].as_array().and_then(|all| all.first()) else {
-            // The node may delete an invoice once it has expired. Past the time it names itself it
-            // can no longer be paid.
+            // The node may delete an old invoice. Past the time it names itself it can no longer be
+            // paid.
             let decoded = self.rpc("decode", json!({"string": bolt11})).await?;
             let created_at = decoded["created_at"].as_u64();
             let expires_at = created_at.zip(decoded["expiry"].as_u64());
-            if expires_at.is_some_and(|(at, for_secs)| unix_now() >= at.saturating_add(for_secs)) {
-                return Ok(InvoiceStatus::Expired);
+            if expires_at.is_none_or(|(at, for_secs)| unix_now() < at.saturating_add(for_secs)) {
+                return Err(BackendError::Rejected(
+                    "Core Lightning reported no such invoice".into(),
+                ));
             }
-            return Err(BackendError::Rejected(
-                "Core Lightning reported no such invoice".into(),
-            ));
+            return self.deleted_invoice().await;
         };
         match invoice["status"].as_str() {
             Some("paid") => Ok(InvoiceStatus::Paid),

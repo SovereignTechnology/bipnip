@@ -318,7 +318,7 @@ pub enum SellerState {
     /// The lease ran its length, and the completion share, if any, is paid.
     Complete,
     /// The channel was gone before the lease had run its length (or our node cannot tell when it
-    /// closed): nothing more is billed.
+    /// closed, or whether the completion share was paid): nothing more is billed.
     Closed,
     /// The lease ran its length and the completion share was never paid, though billed.
     Unpaid,
@@ -910,7 +910,7 @@ impl SellerRun {
 
     /// How this lease ended, as a signed outcome states it, once it has: kept (it ran its
     /// length), closed early, or unpaid. `None` while it runs, and for a lease that ended any
-    /// other way (canceled, or gone with our node unable to tell when).
+    /// other way (canceled, or closed with our node unable to tell how).
     pub fn outcome(&self) -> Option<Outcome> {
         let contract = self.contract()?;
         let result = match self.state {
@@ -1498,7 +1498,8 @@ impl SellerRun {
 
     /// Follows the completion invoice on our node: paid, the lease is complete. One that expired
     /// unpaid is replaced, up to [`MAX_COMPLETION_INVOICES`] and for
-    /// [`COMPLETION_BILLING_SECS`] after the lease ended; after that the share is unpaid.
+    /// [`COMPLETION_BILLING_SECS`] after the lease ended; after that the share is unpaid. When our
+    /// node cannot tell whether it was paid, the lease is over with nothing said about it.
     async fn collect(
         &mut self,
         lease: &SellerLease,
@@ -1520,7 +1521,13 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             InvoiceStatus::Unpaid => Ok(Vec::new()),
-            InvoiceStatus::Expired | InvoiceStatus::Unknown => {
+            // It may have been paid. Billed again, the share could be paid twice.
+            InvoiceStatus::Unknown => {
+                self.ended_at.get_or_insert(now);
+                self.state = SellerState::Closed;
+                Ok(Vec::new())
+            }
+            InvoiceStatus::Expired => {
                 let ended_at = *self.ended_at.get_or_insert(now);
                 if self.completion_issued >= MAX_COMPLETION_INVOICES
                     || now >= ended_at.saturating_add(COMPLETION_BILLING_SECS)

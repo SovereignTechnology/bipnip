@@ -95,8 +95,9 @@ A lease that is active is `watching` until it ends: the agent looks at the lease
 once a minute until the lease has run its length (then bills or pays the completion share) or the channel
 is gone. Such a run is neither `finished` nor `under_way`: it holds no slot under `max_runs`. `status`
 counts them under `runs.watching`. A lease ends `complete` (it ran its length; the completion share, if
-any, is paid), `closed` (the channel went first, or the node cannot tell when), `unpaid` (a seller billed
-and was never paid) or `unbilled` (a buyer was never billed).
+any, is paid), `closed` (the channel went first, or the node cannot tell when, or can no longer tell a
+seller whether the completion share was paid), `unpaid` (a seller billed and was never paid) or `unbilled`
+(a buyer was never billed).
 
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
@@ -128,10 +129,12 @@ min_seller_capacity_sat = 0      # in our node's graph, or less public capacity 
 Every limit defaults to 0. With the defaults every request that starts a run is parked as
 `needs-approval`; nothing above a limit happens without `approve`. A parked request has stored, sent
 and published nothing: an offer's node binding, which ties the node to the agent's identity in public,
-goes out only once the offer is allowed. An approval is spent when its run starts. A request that cannot
-start then (the node is down, or no relay answers for an offer, a take, a join or a ring with a bond)
-stays parked: it can be approved again, or denied. A ring without a bond asks no relay first: it starts,
-and its offer goes out once a relay takes it.
+goes out only once the offer is allowed. An approval is spent after the node and the relays were asked,
+before the grant is saved and the run starts. A request that fails earlier (the node is down, or no relay
+answers for an offer, a take, a join or a ring with a bond) stays parked: it can be approved again, or
+denied. If the grant or the run cannot be saved after that, the approval is gone and the request must be
+asked again. A ring without a bond asks no relay first: it starts, and its offer goes out once a relay
+takes it.
 
 A request is weighed by what it would do with the node's money: the whole fee of a lease it takes, the
 capacity of the channel it would open (for an offer, the largest capacity offered) and the fee rate its
