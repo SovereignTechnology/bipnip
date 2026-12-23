@@ -118,7 +118,7 @@ after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lea
   have its events deleted, and relays drop old ones. A revocation, or a binding on another network or (for a
   bond) to another key, stands until the node signs a newer binding that fits. A binding that only the agent
   remembers ends what came before it, but pays nobody by itself. Both hold also when the binding's event
-  has expired since it was read. A statement dated more than ten minutes
+  has expired since a look counted it. A statement dated more than ten minutes
   ahead of the agent's clock counts once the clock gets there. Until then a revocation among them only holds
   back a completion share for whose node the relays show no binding. A node that signs about 1,000 of those
   is not paid in that run any more. After a restart only what the relays still hold counts. The key a
