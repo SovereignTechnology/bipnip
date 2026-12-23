@@ -8,10 +8,11 @@
 //!
 //! - It reads **everything that names the node**, a page at a time back to the oldest, and says
 //!   whether it got there (`Walk`). This finds a revocation whoever published it. A flood can
-//!   keep a look from getting there, and then it says so.
-//! - It asks for **what the node's Nostr key published** ([`Look::by`]). Nobody else's events are
-//!   in that answer, so nothing can stand in front of it. A revocation is usually there: published
-//!   under that key, it takes the binding's place.
+//!   keep a look from getting there. Then it says so, except on a relay whose short or empty
+//!   answers look like its end (`docs/decisions/0004-node-binding-and-privacy.md`).
+//! - It asks for **what each of the node's Nostr keys published** ([`Look::by`]). Nobody else's
+//!   events are in that answer, so nothing can stand in front of it. A revocation is usually
+//!   there: published under that key, it takes the binding's place.
 //!
 //! A look has connections of its own and goes by all that comes over them. The SDK's client drops
 //! some events without a word: those that have expired, that do not parse, or that come too fast.
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use async_wsocket::Message;
 use futures_util::SinkExt;
-use futures_util::future::join_all;
 use mostro_core::node_binding::{Action, KIND_NODE_BINDING, SignedStatement, Statement};
 use nostr_sdk::prelude::{
     Client, ClientMessage, Event, Filter, Kind, PublicKey, RelayUrl, StreamExt, SubscriptionId,
@@ -34,18 +34,19 @@ use nostr_sdk::transport::websocket::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::task::JoinSet;
 
 use crate::relay::RELAY_TIMEOUT;
 
 /// How many events one request asks for, and the fewest a relay is taken to give for it when it
-/// holds that many. Relays cap their answers at this or above.
+/// holds that many: relays are taken to cap their answers at this or above.
 const PAGE: usize = 100;
 
 /// The most requests for everything that names a node, to one relay in one look.
 const MAX_PAGES: usize = 40;
 
-/// The most events that are taken for one request. More can come than it asked for: what others
-/// publish while a relay answers is sent along.
+/// The most messages that are taken for one request, whatever they are. More events can come than
+/// it asked for: what others publish while a relay answers is sent along.
 const MAX_ARRIVALS: usize = 10 * PAGE;
 
 /// The longest message that is looked into, in bytes. One with a statement takes about 1,000.
@@ -58,35 +59,34 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WALK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a look found.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Found {
     /// What the node said, binds and revocations alike, in no order. Some may be there twice.
     pub statements: Vec<SignedStatement>,
-    /// Whether every relay that answered gave all it holds. If not, a newer statement may be
-    /// among what it did not give. A relay that gives nothing at all (down, refusing, too slow)
-    /// is left out: what it holds is not known either way.
-    pub complete: bool,
+    /// Why this may not be all, if it may not: a relay that answered did not give all it holds,
+    /// and a newer statement may be in the rest. A relay that gives nothing at all (down,
+    /// refusing, too slow) is left out: what it holds is not known either way.
+    pub missing: Option<String>,
 }
 
 /// A look at what the relays hold of one node.
-pub struct Look<'a> {
-    node: &'a str,
+pub struct Look {
+    node: String,
     /// The relays that answered.
     relays: Vec<Line>,
 }
 
-impl<'a> Look<'a> {
+impl Look {
     /// Reads everything the relays of `client` hold that names `node` (66 hex), from all of them at
     /// once. An error when none of them answers.
-    pub async fn at(client: &Client, node: &'a str) -> Result<(Self, Found), String> {
+    pub async fn at(client: &Client, node: &str) -> Result<(Self, Found), String> {
         let relays = client.relays().await;
-        let reads = relays.into_keys().map(|url| async move {
-            let read = read_all(&url, node).await;
-            read.map_err(|e| format!("{url}: {e}"))
-        });
+        let reads = relays
+            .into_keys()
+            .map(|url| read_all(url, node.to_string()));
         let (mut relays, mut found) = (Vec::new(), Vec::new());
         let mut why = "no relays".to_string();
-        for read in join_all(reads).await {
+        for read in side_by_side(reads).await? {
             match read {
                 Ok((relay, given)) => {
                     relays.push(relay);
@@ -98,28 +98,28 @@ impl<'a> Look<'a> {
         if relays.is_empty() {
             return Err(why);
         }
+        let node = node.to_string();
         Ok((Self { node, relays }, Found::all(found)))
     }
 
-    /// What the relays that answered hold of the node that one of `keys` published. They keep one
-    /// event of each key, so one request is enough, whatever others publish. Without a key there
-    /// is nothing to ask for.
-    pub async fn by(mut self, keys: &[PublicKey]) -> Found {
+    /// What the relays that answered hold of the node that `keys` published. They keep one event
+    /// of each key, so one request for it is enough, whatever others publish. Each key has one of
+    /// its own, or what the holder of an old key published could stand in front of what today's
+    /// did. Without a key there is nothing to ask for.
+    pub async fn by(self, keys: &[PublicKey]) -> Found {
         if keys.is_empty() {
             return Found::all([]);
         }
-        let asked = Asked {
-            node: self.node,
-            until: None,
-            by: keys,
-        };
-        let relays = self.relays.iter_mut();
-        let pages = join_all(relays.map(|relay| relay.ask(&asked, RELAY_TIMEOUT))).await;
-        let found = pages.into_iter().map(|page| Found {
-            complete: page.cut.is_none() && !page.is_full(),
-            statements: page.said,
-        });
-        Found::all(found)
+        let Self { node, relays } = self;
+        let relays = relays.into_iter();
+        let reads = relays.map(|relay| relay.published(node.clone(), keys.to_vec()));
+        match side_by_side(reads).await {
+            Ok(found) => Found::all(found),
+            Err(why) => Found {
+                statements: Vec::new(),
+                missing: Some(why),
+            },
+        }
     }
 }
 
@@ -128,43 +128,71 @@ impl Found {
     pub fn all(parts: impl IntoIterator<Item = Found>) -> Self {
         let mut all = Found {
             statements: Vec::new(),
-            complete: true,
+            missing: None,
         };
         for part in parts {
             all.statements.extend(part.statements);
-            all.complete &= part.complete;
+            all.missing = all.missing.or(part.missing);
         }
         all
     }
 }
 
+/// What each of `reads` gives, in no order. An error when one of them breaks down.
+///
+/// Each is a task of its own. The runtime lets a task take only so much from its connections
+/// before it must make way, so in one task for all of them a relay that sends without end would
+/// keep the others from being read until their time is up.
+async fn side_by_side<T: Send + 'static>(
+    reads: impl Iterator<Item = impl Future<Output = T> + Send + 'static>,
+) -> Result<Vec<T>, String> {
+    let mut tasks: JoinSet<T> = reads.collect();
+    let mut given = Vec::new();
+    while let Some(read) = tasks.join_next().await {
+        given.push(read.map_err(|_| "the reading of a relay broke down")?);
+    }
+    Ok(given)
+}
+
 /// Everything that `url` holds and that names `node`, and the connection it came over. An error
 /// when the relay gives nothing at all.
-async fn read_all(url: &RelayUrl, node: &str) -> Result<(Line, Found), String> {
+async fn read_all(url: RelayUrl, node: String) -> Result<(Line, Found), String> {
     let mut relay = Line::to(url).await?;
-    let (mut found, mut walk) = (Found::default(), Walk::default());
+    let (mut statements, mut walk) = (Vec::new(), Walk::default());
+    // Until the walk has come to the end.
+    let mut missing = Some(relay.blame("more than can be read names the node"));
     let began = Instant::now();
     for n in 0..MAX_PAGES {
         let asked = Asked {
-            node,
+            node: &node,
             until: walk.until,
-            by: &[],
+            by: None,
         };
         let left = WALK_TIMEOUT.saturating_sub(began.elapsed());
         let page = relay.ask(&asked, left.min(RELAY_TIMEOUT)).await;
         if (n, page.came()) == (0, 0)
             && let Some(why) = page.cut
         {
-            return Err(why);
+            return Err(relay.blame(&why));
         }
         let ended = walk.step(&page);
-        found.statements.extend(page.said);
+        statements.extend(page.said);
         if let Some(complete) = ended {
-            found.complete = complete;
+            let why = page
+                .cut
+                .as_deref()
+                .unwrap_or("it did not give all it holds");
+            missing = (!complete).then(|| relay.blame(why));
             break;
         }
     }
-    Ok((relay, found))
+    Ok((
+        relay,
+        Found {
+            statements,
+            missing,
+        },
+    ))
 }
 
 /// The way back in time through what one relay holds, page by page.
@@ -173,8 +201,8 @@ async fn read_all(url: &RelayUrl, node: &str) -> Result<(Line, Found), String> {
 /// are all there is. Of a longer answer the hundredth, counted from the newest, tells how far it
 /// goes without a gap: whatever else came can only make that one newer. That is so also of what
 /// others publish while the relay answers, which it sends along under any date they gave it. An
-/// event that may not stand at its own date in the relay's index took the place of one that does,
-/// so each of those takes one off the hundred.
+/// event that may stand above its own date in the relay's index took the place of one that does
+/// not ([`Asked::stands_at`]), so each of those takes one off the hundred.
 ///
 /// There may be more in the very second that a full page reached, so the next one begins with that
 /// second and shows some of it again. If it does not, the relay leaves out the second it is asked
@@ -238,8 +266,8 @@ struct Asked<'a> {
     node: &'a str,
     /// The newest second that is asked for.
     until: Option<u64>,
-    /// The keys whose events are asked for, or none for anyone's.
-    by: &'a [PublicKey],
+    /// The key whose events are asked for, or none for anyone's.
+    by: Option<PublicKey>,
 }
 
 impl Asked<'_> {
@@ -251,23 +279,30 @@ impl Asked<'_> {
         if let Some(until) = self.until {
             filter = filter.until(Timestamp::from(until));
         }
-        if !self.by.is_empty() {
-            filter = filter.authors(self.by.iter().copied());
+        if let Some(key) = self.by {
+            filter = filter.author(key);
         }
         filter
     }
 
-    /// The date of `event`, if that is where it stands in the relay's index.
+    /// The date of `event`, if it stands there in the relay's index, or below.
     ///
-    /// It may not be for an event that was not asked for. Nor for one with a value that goes on
-    /// where the node's key ends: a store that looks for a value with the date right behind it
-    /// takes the rest of a longer value for a date (khatru's, on badger).
+    /// It may stand above it when it was not asked for. Also when it has a value that goes on
+    /// where the node's key ends, or that ends a little before the key does. khatru's store on
+    /// badger writes a value, the date and the event's number one behind the other, and looks for
+    /// what begins with the key. So it takes the rest of a longer value for a date, and the date
+    /// behind a shorter one for the rest of the key.
     fn stands_at(&self, event: &Value) -> Option<u64> {
+        /// How long a date and a number are together there, in bytes.
+        const BEHIND: usize = 4 + 4;
         let at = event["created_at"].as_u64()?;
         let tags = event["tags"].as_array()?;
-        let goes_on = |value: &Value| {
-            let value = value.as_str();
-            value.is_some_and(|value| value.len() > self.node.len() && value.starts_with(self.node))
+        let mistaken = |value: &Value| {
+            value.as_str().is_some_and(|value| {
+                value != self.node
+                    && value.len() + BEHIND >= self.node.len()
+                    && (value.starts_with(self.node) || self.node.starts_with(value))
+            })
         };
         let asked_for = event["kind"] == KIND_NODE_BINDING
             && self.until.is_none_or(|until| at <= until)
@@ -276,7 +311,7 @@ impl Asked<'_> {
             .iter()
             .filter_map(Value::as_array)
             .flatten()
-            .any(goes_on);
+            .any(mistaken);
         (asked_for && straight).then_some(at)
     }
 
@@ -310,12 +345,14 @@ impl Asked<'_> {
 /// What came for one request.
 #[derive(Debug, Default)]
 struct Page {
-    /// The dates of the events that stand at them.
+    /// The dates of the events that stand at them, or below.
     dates: Vec<u64>,
     /// How many more came. They may stand anywhere, or are not to be read.
     astray: usize,
     /// What the node said in any of them.
     said: Vec<SignedStatement>,
+    /// What the relay let us know meanwhile, the last of it.
+    notice: Option<String>,
     /// Why this is not all the relay gives for the request, if it did not say that it is.
     cut: Option<String>,
 }
@@ -331,6 +368,11 @@ impl Page {
         self.came() >= PAGE
     }
 
+    /// Whether the relay says that it holds nothing for the request.
+    fn holds_nothing(&self) -> bool {
+        self.came() == 0 && self.cut.is_none()
+    }
+
     /// Takes in one message that came while request `id` for `asked` was open. True when it says
     /// that the relay has given all it will, an error when it says that there will be nothing more.
     fn take(&mut self, message: &str, id: &str, asked: &Asked<'_>) -> Result<bool, String> {
@@ -339,78 +381,136 @@ impl Page {
             .flatten();
         let Some(read) = read else {
             // It may have been an event, and then it took a place.
-            return self.count(None);
+            self.astray += 1;
+            return Ok(false);
         };
-        // Something about no request, or about one before this.
-        if read.get(1).and_then(Value::as_str) != Some(id) {
+        let text = |n: usize| read.get(n).and_then(Value::as_str);
+        if text(0) == Some("NOTICE") {
+            self.notice = Some(format!("notice: {}", shown(text(1))));
             return Ok(false);
         }
-        let about = read.get(2).unwrap_or(&Value::Null);
-        match read[0].as_str() {
+        // Something about no request, or about one before this.
+        if text(1) != Some(id) {
+            return Ok(false);
+        }
+        match text(0) {
             Some("EVENT") => {
-                self.said.extend(asked.said_in(about));
-                self.count(asked.stands_at(about))
+                let event = read.get(2).unwrap_or(&Value::Null);
+                self.said.extend(asked.said_in(event));
+                match asked.stands_at(event) {
+                    Some(at) => self.dates.push(at),
+                    None => self.astray += 1,
+                }
+                Ok(false)
             }
             Some("EOSE") => Ok(true),
-            Some("CLOSED") => Err(format!("closed: {}", about.as_str().unwrap_or_default())),
+            Some("CLOSED") => Err(format!("closed: {}", shown(text(2)))),
             _ => Ok(false),
         }
     }
+}
 
-    /// Counts one more event, which stands at `at` if that is known.
-    fn count(&mut self, at: Option<u64>) -> Result<bool, String> {
-        match at {
-            Some(at) => self.dates.push(at),
-            None => self.astray += 1,
-        }
-        if self.came() > MAX_ARRIVALS {
-            return Err("more events than can be taken".into());
-        }
-        Ok(false)
-    }
+/// What a relay says, so far as it can be shown where the agent runs: printable, and not too long.
+fn shown(text: Option<&str>) -> String {
+    let text = text.unwrap_or_default().chars();
+    let printable = text.filter(|c| c.is_ascii_graphic() || *c == ' ');
+    printable.take(100).collect()
 }
 
 /// A connection to one relay.
 struct Line {
+    url: RelayUrl,
     sink: WebSocketSink,
     stream: WebSocketStream,
 }
 
 impl Line {
-    async fn to(url: &RelayUrl) -> Result<Self, String> {
-        let connect = DefaultWebsocketTransport.connect(url.into(), None);
-        let (sink, stream) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(|_| "no connection in time")?
-            .map_err(|e| e.to_string())?;
-        Ok(Self { sink, stream })
+    async fn to(url: RelayUrl) -> Result<Self, String> {
+        let connect = DefaultWebsocketTransport.connect((&url).into(), None);
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            Ok(Ok((sink, stream))) => Ok(Self { url, sink, stream }),
+            Ok(Err(e)) => Err(format!("{url}: {e}")),
+            Err(_) => Err(format!("{url}: no connection in time")),
+        }
+    }
+
+    /// `why` something is missing, and that it is this relay's doing.
+    fn blame(&self, why: &str) -> String {
+        format!("{}: {why}", self.url)
+    }
+
+    /// What the relay holds of `node` that each of `keys` published. Together they may take as long
+    /// as one request may elsewhere. It ends with the first that is not answered in full.
+    async fn published(mut self, node: String, keys: Vec<PublicKey>) -> Found {
+        let mut found = Found::all([]);
+        let began = Instant::now();
+        for key in keys {
+            let asked = Asked {
+                node: &node,
+                until: None,
+                by: Some(key),
+            };
+            let left = RELAY_TIMEOUT.saturating_sub(began.elapsed());
+            let page = self.ask(&asked, left).await;
+            let more = page
+                .is_full()
+                .then_some("it gives more than one key can have");
+            let short = page.cut.as_deref().or(more);
+            found.missing = short.map(|why| self.blame(why));
+            found.statements.extend(page.said);
+            if found.missing.is_some() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Asks for something and takes what comes, for as long as `limit`.
+    ///
+    /// khatru lets us know with a notice that its store failed, and then says that this was all, as
+    /// if it held nothing. So nothing with a notice is asked for once more, and the same again is
+    /// no answer.
+    async fn ask(&mut self, asked: &Asked<'_>, limit: Duration) -> Page {
+        let began = Instant::now();
+        let mut page = self.request(asked, limit).await;
+        if page.holds_nothing() && page.notice.is_some() {
+            let left = limit.saturating_sub(began.elapsed());
+            page = self.request(asked, left).await;
+            if page.holds_nothing() {
+                page.cut = page.notice.take();
+            }
+        }
+        page
     }
 
     /// Sends one request and takes what comes for it, for as long as `limit`.
-    async fn ask(&mut self, asked: &Asked<'_>, limit: Duration) -> Page {
+    async fn request(&mut self, asked: &Asked<'_>, limit: Duration) -> Page {
         let id = SubscriptionId::generate();
         let mut page = Page::default();
         let answer = async {
             let request = ClientMessage::req(id.clone(), [asked.filter()]).as_json();
             let sent = self.sink.send(Message::Text(request)).await;
             sent.map_err(|e| e.to_string())?;
-            loop {
+            for _ in 0..MAX_ARRIVALS {
                 match self.stream.next().await {
                     Some(Ok(Message::Text(text))) => {
                         if page.take(&text, id.as_str(), asked)? {
-                            break;
+                            // A relay keeps a request open for what is published later, and only
+                            // so many of them. If this does not get through, the next request does
+                            // not either.
+                            let close = ClientMessage::close(id.clone()).as_json();
+                            let _ = self.sink.send(Message::Text(close)).await;
+                            return Ok(());
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => return Err("it hung up".into()),
+                    // This counts as well: a ping is answered, and the answers to a relay that
+                    // does not take them stay with us.
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.to_string()),
                 }
             }
-            // A relay keeps a request open for what is published later, and only so many of them.
-            // If this does not get through, the next request does not either.
-            let close = ClientMessage::close(id.clone()).as_json();
-            let _ = self.sink.send(Message::Text(close)).await;
-            Ok(())
+            Err("more came than can be taken".to_string())
         };
         page.cut = match tokio::time::timeout(limit, answer).await {
             Ok(ended) => ended.err(),
@@ -423,14 +523,31 @@ impl Line {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use mostro_core::node_binding::Network;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use serde_json::json;
+    use tokio::task::coop::consume_budget;
     use tokio_tungstenite::tungstenite::Message as Frame;
 
     use crate::lease::tests::{NOW, Node, secret};
+
+    /// How a [`Fake`] answers a request.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Way {
+        /// With what fits, and says that this was all.
+        Well,
+        /// With what fits, and closes the request.
+        BreaksOff,
+        /// It closes the request.
+        Refuses,
+        /// It closes the connection.
+        HangsUp,
+        /// It gives notice that its store failed, and says that this was all, as khatru does.
+        Fails,
+    }
 
     /// A relay that answers as some do and as the SDK's own test relay does not. It takes what it
     /// is given as it is, valid or not, and has one connection at a time.
@@ -442,8 +559,9 @@ pub(crate) mod tests {
         pub(crate) cuts_first: bool,
         /// What others publish while it answers, one event for each request in turn.
         pub(crate) meanwhile: Vec<(u64, String)>,
-        /// How many requests it answers, if not all. It closes the others.
-        pub(crate) answers: Option<usize>,
+        /// How it answers each request in turn. The last way is also how it answers all that
+        /// follow; without any it answers all of them well.
+        pub(crate) ways: Vec<Way>,
         /// Everything it was sent.
         pub(crate) heard: Arc<Mutex<Vec<String>>>,
     }
@@ -471,7 +589,11 @@ pub(crate) mod tests {
                     while let Some(Ok(frame)) = ws.next().await {
                         let text = frame.to_text().unwrap_or_default();
                         self.heard.lock().expect("heard").push(text.to_string());
-                        for answer in self.answer(text) {
+                        let Some(answers) = self.answer(text) else {
+                            let _ = ws.close(None).await;
+                            break;
+                        };
+                        for answer in answers {
                             // A look may be over before it has read all of it.
                             let _ = ws.send(Frame::text(answer)).await;
                         }
@@ -481,19 +603,28 @@ pub(crate) mod tests {
             url
         }
 
-        fn answer(&mut self, message: &str) -> Vec<String> {
+        /// What it sends for `message`, or nothing when it hangs up.
+        fn answer(&mut self, message: &str) -> Option<Vec<String>> {
             let read = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
             let message = read(message);
             if message[0] != "REQ" {
-                return Vec::new();
+                return Some(Vec::new());
             }
             let (id, filter) = (&message[1], &message[2]);
-            if let Some(answers) = &mut self.answers {
-                if *answers == 0 {
-                    return vec![format!(r#"["CLOSED",{id},"error: enough"]"#)];
-                }
-                *answers -= 1;
-            }
+            let way = match self.ways[..] {
+                [] => Way::Well,
+                [last] => last,
+                _ => self.ways.remove(0),
+            };
+            let all = format!(r#"["EOSE",{id}]"#);
+            let closed = format!(r#"["CLOSED",{id},"error: enough"]"#);
+            let end = match way {
+                Way::Well => all,
+                Way::BreaksOff => closed,
+                Way::Refuses => return Some(vec![closed]),
+                Way::HangsUp => return None,
+                Way::Fails => return Some(vec![r#"["NOTICE","no disk"]"#.into(), all]),
+            };
             let until = filter["until"].as_u64().unwrap_or(u64::MAX);
             let limit = filter["limit"].as_u64().expect("a limit") as usize;
             let by = filter["authors"].as_array();
@@ -512,7 +643,7 @@ pub(crate) mod tests {
             }
             let events = given.iter();
             let events = events.map(|(_, event)| format!(r#"["EVENT",{id},{event}]"#));
-            events.chain([format!(r#"["EOSE",{id}]"#)]).collect()
+            Some(events.chain([end]).collect())
         }
     }
 
@@ -566,6 +697,16 @@ pub(crate) mod tests {
         (0..n)
             .map(|i| junk(node, from + i as u64, i, more))
             .collect()
+    }
+
+    /// The same events as if `key` had published them.
+    pub(crate) fn by(key: &Keys, mut rows: Vec<(u64, String)>) -> Vec<(u64, String)> {
+        for (_, event) in &mut rows {
+            let mut its: Value = serde_json::from_str(event).expect("json");
+            its["pubkey"] = json!(key.public_key().to_hex());
+            *event = its.to_string();
+        }
+        rows
     }
 
     /// The dates and actions of `statements`, each once, oldest first.
@@ -663,7 +804,12 @@ pub(crate) mod tests {
                 }
                 rows.sort_unstable_by_key(|row| Reverse(row.stands));
                 seen |= given.iter().any(|row| row.wanted);
-                let straight = given.iter().filter(|r| r.straight && r.says <= until);
+                // Where that second is left out, an event that bears its date and stands below it
+                // would pass for a part of it. No relay is known to have both, so none has here:
+                // such an event counts as one astray.
+                let passes = |r: &Row| leaves_out && r.says == until && r.stands.0 < until;
+                let straight = given.iter();
+                let straight = straight.filter(|r| r.straight && r.says <= until && !passes(r));
                 let dates: Vec<u64> = straight.map(|row| row.says).collect();
                 let page = Page {
                     astray: given.len() - dates.len(),
@@ -766,7 +912,7 @@ pub(crate) mod tests {
             let asked = Asked {
                 node,
                 until,
-                by: &[],
+                by: None,
             };
             asked.stands_at(&serde_json::from_str(event).expect("json"))
         };
@@ -779,10 +925,16 @@ pub(crate) mod tests {
         assert_eq!(stands(&plain, None), Some(7));
         assert_eq!(stands(&plain, Some(7)), Some(7));
         assert_eq!(stands(&plain, Some(6)), None, "newer than was asked for");
-        // A longer value is found under the node's by a store that does not look where it ends.
-        let longer = format!("{node}i");
-        for tag in ["d", "x", "anything"] {
-            assert_eq!(stands(&junk(node, 7, 0, &[[tag, &longer]]).1, None), None);
+        // A longer value is found under the node's by a store that does not look where it ends. So
+        // is a shorter one, when the date and the number behind it go on as the node's key does.
+        for value in [&format!("{node}i"), &node[..65], &node[..63], &node[..58]] {
+            for tag in ["d", "x", "anything"] {
+                let event = junk(node, 7, 0, &[[tag, value]]).1;
+                assert_eq!(stands(&event, None), None, "{tag} {value}");
+            }
+        }
+        for value in ["", &node[..57], &node[1..]] {
+            assert_eq!(stands(&junk(node, 7, 0, &[["d", value]]).1, None), Some(7));
         }
         let with = |what: &str, value: Value| {
             let mut event: Value = serde_json::from_str(&plain).expect("json");
@@ -813,7 +965,7 @@ pub(crate) mod tests {
             let asked = Asked {
                 node,
                 until: None,
-                by: &[],
+                by: None,
             };
             let said = asked.said_in(&serde_json::from_str(event).expect("json"))?;
             Some((said.statement.created_at, said.statement.action))
@@ -863,7 +1015,7 @@ pub(crate) mod tests {
         let asked = Asked {
             node,
             until: Some(NOW),
-            by: &[],
+            by: None,
         };
         let mut page = Page::default();
         let mut take = |message: &str| page.take(message, "ours", &asked);
@@ -892,16 +1044,14 @@ pub(crate) mod tests {
             assert_eq!(take(&astray), Ok(false));
         }
         assert_eq!(take(r#"["EOSE","ours"]"#), Ok(true));
-        let closed = take(r#"["CLOSED","ours","auth-required: log in"]"#);
-        assert!(closed.expect_err("over").contains("log in"));
+        // What a relay says is shown to a person.
+        let closed = take(r#"["CLOSED","ours","auth-required: \u001b[31mlog\u202e in\n"]"#);
+        assert_eq!(closed, Err("closed: auth-required: [31mlog in".into()));
+        let long = format!(r#"["NOTICE","{}"]"#, "so ".repeat(100));
+        assert_eq!(take(&long), Ok(false));
         assert_eq!((&page.dates[..], page.astray), (&[7][..], 4));
-
-        // It does not take more than it can.
-        let event = format!(r#"["EVENT","ours",{event}]"#);
-        for _ in 5..MAX_ARRIVALS {
-            assert_eq!(page.take(&event, "ours", &asked), Ok(false));
-        }
-        assert!(page.take(&event, "ours", &asked).is_err());
+        let notice = page.notice.expect("a notice");
+        assert!(notice.starts_with("notice: so so ") && notice.len() < 120);
     }
 
     /// The usual relay takes three requests, and one more for what a key published. Each is closed
@@ -918,20 +1068,17 @@ pub(crate) mod tests {
         let heard = fake.heard.clone();
         let (look, found) = Look::at(&fake.client().await, &node).await.expect("read");
         let both = [(NOW - 60, "bind"), (NOW - 30, "revoke")];
-        assert_eq!(
-            (&dates(&found.statements)[..], found.complete),
-            (&both[..], true)
-        );
-        let by_key = look.by(&[key.public_key()]).await;
-        assert_eq!(
-            (&dates(&by_key.statements)[..], by_key.complete),
-            (&both[..1], true)
-        );
+        let read = (&dates(&found.statements)[..], found.missing);
+        assert_eq!(read, (&both[..], None));
+        let keys = [&key, &stranger].map(Keys::public_key);
+        let by_key = look.by(&keys).await;
+        let read = (&dates(&by_key.statements)[..], by_key.missing);
+        assert_eq!(read, (&both[..], None));
         // The relay reads the last of it after the look is over.
         let all_of_it = async {
             loop {
                 let heard = heard.lock().expect("heard").clone();
-                if heard.len() >= 8 {
+                if heard.len() >= 10 {
                     break heard;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -939,54 +1086,124 @@ pub(crate) mod tests {
         };
         let heard = tokio::time::timeout(Duration::from_secs(20), all_of_it).await;
         let heard = heard.expect("a request was left open");
-        let asked =
-            |n: usize| heard[2 * n].contains(&format!(r#""authors":["{}"]"#, key.public_key()));
-        assert_eq!(
-            (heard.len(), [0, 1, 2, 3].map(asked)),
-            (8, [false, false, false, true])
-        );
-        assert!(
-            heard
-                .iter()
-                .skip(1)
-                .step_by(2)
-                .all(|m| m.starts_with(r#"["CLOSE""#))
-        );
+        let heard: Vec<Value> = heard
+            .iter()
+            .map(|message| serde_json::from_str(message).expect("json"))
+            .collect();
+        // One key at a time, and always for this node and this kind.
+        let [first, second] = keys.map(|key| json!([key.to_hex()]));
+        let by = [Value::Null, Value::Null, Value::Null, first, second];
+        assert_eq!(heard.len(), 2 * by.len());
+        for (pair, by) in heard.chunks(2).zip(by) {
+            let filter = &pair[0][2];
+            assert_eq!((&pair[0][0], &pair[1][0]), (&json!("REQ"), &json!("CLOSE")));
+            assert_eq!(pair[0][1], pair[1][1]);
+            assert_eq!(filter["authors"], by);
+            assert_eq!(filter["#d"], json!([node]));
+            assert_eq!(filter["kinds"], json!([KIND_NODE_BINDING]));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_gives_nothing_is_left_out_and_one_that_stops_is_not() {
+        use Way::{BreaksOff, Fails, HangsUp, Refuses, Well};
         let (node, key) = (node(2).id(), Keys::generate());
-        let answers = async |answers| {
+        let bound = [(NOW - 60, "bind")];
+        // The address of a relay that answers well `n` times, and then in these ways.
+        let relay = async |n, then: &[Way]| {
             let mut fake = Fake::holding(vec![row(2, Action::Bind, &key, &key, NOW - 60)]);
-            fake.answers = answers;
+            fake.ways = [&vec![Well; n], then].concat();
             fake.run().await
         };
         // Nothing listens there any more.
-        let down = listener().await.1;
-        let nobody = knows(&[down.clone(), answers(Some(0)).await]).await;
-        assert!(Look::at(&nobody, &node).await.is_err());
-        assert!(Look::at(&Client::default(), &node).await.is_err());
-        let one = knows(&[down, answers(Some(0)).await, answers(None).await]).await;
-        let (look, found) = Look::at(&one, &node).await.expect("read");
-        assert_eq!((look.relays.len(), found.complete), (1, true));
-        assert_eq!(dates(&found.statements), [(NOW - 60, "bind")]);
-
-        // One that has begun to answer may hold what it does not get to say.
-        for n in [1, 2] {
-            let both = knows(&[answers(Some(n)).await, answers(None).await]).await;
-            let (look, found) = Look::at(&both, &node).await.expect("read");
-            assert_eq!((look.relays.len(), found.complete), (2, false));
-            assert_eq!(dates(&found.statements), [(NOW - 60, "bind")]);
+        let mut nothing = vec![listener().await.1];
+        for way in [Refuses, HangsUp, Fails] {
+            nothing.push(relay(0, &[way]).await);
         }
-        let stops = knows(&[answers(Some(3)).await]).await;
-        let (look, found) = Look::at(&stops, &node).await.expect("read");
-        assert!(found.complete);
-        assert!(!look.by(&[key.public_key()]).await.complete);
+        let none = Look::at(&knows(&nothing).await, &node).await;
+        assert!(none.is_err());
+        assert!(Look::at(&Client::default(), &node).await.is_err());
+        nothing.push(relay(0, &[Well]).await);
+        let one = knows(&nothing).await;
+        let (look, found) = Look::at(&one, &node).await.expect("read");
+        assert_eq!((look.relays.len(), found.missing), (1, None));
+        assert_eq!(dates(&found.statements), bound);
+
+        // One that has begun to answer may hold what it does not get to say. Whoever is told of it
+        // can see which relay it is.
+        for (n, way, why) in [
+            (0, BreaksOff, "closed: error: enough"),
+            (1, Refuses, "closed: error: enough"),
+            (2, Refuses, "closed: error: enough"),
+            (1, HangsUp, "it hung up"),
+            (2, HangsUp, "it hung up"),
+            (1, Fails, "notice: no disk"),
+            (2, Fails, "notice: no disk"),
+        ] {
+            let stops = relay(n, &[way]).await;
+            let both = knows(&[stops.clone(), relay(0, &[Well]).await]).await;
+            let (look, found) = Look::at(&both, &node).await.expect("read");
+            let missing = found.missing.expect("not all of it");
+            assert_eq!(missing, format!("{stops}: {why}"));
+            assert_eq!(
+                (look.relays.len(), dates(&found.statements)),
+                (2, bound.into())
+            );
+        }
+        // The same when it is asked for what a key published.
+        for way in [BreaksOff, Refuses, HangsUp, Fails] {
+            let stops = knows(&[relay(3, &[way]).await]).await;
+            let (look, found) = Look::at(&stops, &node).await.expect("read");
+            assert_eq!(found.missing, None);
+            let by_key = look.by(&[key.public_key()]).await;
+            assert!(by_key.missing.is_some(), "{way:?}");
+        }
+        // Of two keys, the first or the second.
+        for n in [3, 4] {
+            let once = knows(&[relay(n, &[Refuses, Well]).await]).await;
+            let (look, found) = Look::at(&once, &node).await.expect("read");
+            assert_eq!(found.missing, None);
+            let keys = [key.public_key(), Keys::generate().public_key()];
+            assert!(look.by(&keys).await.missing.is_some(), "{n}");
+        }
+        // A store that failed once is asked again.
+        for n in 0..4 {
+            let recovers = knows(&[relay(n, &[Fails, Well]).await]).await;
+            let (look, found) = Look::at(&recovers, &node).await.expect("read");
+            let by_key = look.by(&[key.public_key()]).await;
+            assert_eq!((found.missing, by_key.missing), (None, None));
+            assert_eq!(dates(&found.statements), bound);
+            assert_eq!(dates(&by_key.statements), bound);
+        }
     }
 
-    /// Whatever strangers put in front of a revocation, and however a relay hands it out: a look that
-    /// does not find the revocation does not say that it read everything.
+    /// The runtime lets a task take only so much from its connections in one go. A relay that
+    /// always has more to give must not use that up for the others.
+    #[tokio::test]
+    async fn a_relay_that_never_rests_does_not_keep_the_others_waiting() {
+        let read = Arc::new(AtomicBool::new(false));
+        let reads = [true, false].map(|never_rests| {
+            let read = read.clone();
+            async move {
+                while never_rests && !read.load(Ordering::SeqCst) {
+                    consume_budget().await;
+                }
+                consume_budget().await;
+                read.store(true, Ordering::SeqCst);
+            }
+        });
+        let both = side_by_side(reads.into_iter());
+        let both = tokio::time::timeout(Duration::from_secs(5), both).await;
+        assert_eq!(both.expect("one waits for ever").expect("read").len(), 2);
+
+        // One that breaks down is not passed over: what its relay holds is not known.
+        let reads = [false, true].map(|breaks| async move { assert!(!breaks, "it breaks") });
+        assert!(side_by_side(reads.into_iter()).await.is_err());
+    }
+
+    /// Whatever strangers put in front of a revocation, on a relay that gives a hundred when it
+    /// holds them and leaves nothing out after it has cut its answer: a look that does not find the
+    /// revocation does not say that it read everything.
     #[tokio::test(flavor = "multi_thread")]
     async fn strangers_events_never_pass_for_the_end() {
         let (node, key, stranger) = (node(2).id(), Keys::generate(), Keys::generate());
@@ -1002,24 +1219,26 @@ pub(crate) mod tests {
             fake.meanwhile = meanwhile;
             let (_, found) = Look::at(&fake.client().await, &node).await.expect("read");
             let there = dates(&found.statements).contains(&(revoked, "revoke"));
-            (there, found.complete)
+            (there, found.missing.is_none())
         };
-        let longer = format!("{node}i");
+        let (longer, shorter) = (&format!("{node}i"), &node[..63]);
         let since = |n, more: &[_]| flood(&node, revoked + 1, n, more);
 
         // Many events are read past, expired or not, and some that may stand anywhere.
         assert_eq!(look(since(1_500, &[]), vec![]).await, (true, true));
         let expired = since(1_500, &[["expiration", "1"]]);
         assert_eq!(look(expired, vec![]).await, (true, true));
-        assert_eq!(
-            look(since(50, &[["x", &longer]]), vec![]).await,
-            (true, true)
-        );
+        for value in [longer, shorter] {
+            let anywhere = since(50, &[["x", value]]);
+            assert_eq!(look(anywhere, vec![]).await, (true, true));
+        }
         // One dated before the revocation comes with the first page: it stands at the top of the
         // relay's index, or is published just then.
-        let old = junk(&node, bound + 1, 5_000, &[["d", &longer]]).1;
-        let on_top = [since(1_500, &[]), vec![(u64::MAX, old)]].concat();
-        assert_eq!(look(on_top, vec![]).await, (true, true));
+        for value in [longer, shorter] {
+            let old = junk(&node, bound + 1, 5_000, &[["d", value]]).1;
+            let on_top = [since(1_500, &[]), vec![(u64::MAX, old)]].concat();
+            assert_eq!(look(on_top, vec![]).await, (true, true));
+        }
         let old = |n| junk(&node, bound + 1, n, &[]);
         let meanwhile = (5_000..5_003).map(old).collect();
         assert_eq!(look(since(1_500, &[]), meanwhile).await, (true, true));
@@ -1050,44 +1269,62 @@ pub(crate) mod tests {
     async fn a_full_answer_for_a_key_proves_nothing() {
         let (node, key) = (node(2).id(), Keys::generate());
         for (n, complete) in [(98, true), (99, false)] {
-            let mut rows = flood(&node, NOW, n, &[]);
-            for (_, event) in &mut rows {
-                let mut by_key: Value = serde_json::from_str(event).expect("json");
-                by_key["pubkey"] = json!(key.public_key().to_hex());
-                *event = by_key.to_string();
-            }
+            let mut rows = by(&key, flood(&node, NOW, n, &[]));
             rows.push(row(2, Action::Bind, &key, &key, NOW - 60));
             let client = Fake::holding(rows).client().await;
             let (look, _) = Look::at(&client, &node).await.expect("read");
-            assert_eq!(look.by(&[key.public_key()]).await.complete, complete, "{n}");
+            let by_key = look.by(&[key.public_key()]).await;
+            assert_eq!(by_key.missing.is_none(), complete, "{n}");
         }
     }
 
-    /// A relay that does not finish its answer is not waited for longer than was said.
+    /// A relay that does not finish its answer is not waited for longer than was said. Nor is more
+    /// taken from it than was said, whatever that is.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_without_an_end_is_cut() {
-        let (listener, url) = listener().await;
         let node = node(2).id();
         let (at, event) = junk(&node, NOW, 1, &[]);
-        tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
-            while let Some(Ok(frame)) = ws.next().await {
-                let request = frame.to_text().expect("text");
-                let request: Value = serde_json::from_str(request).expect("json");
-                let answer = format!(r#"["EVENT",{},{event}]"#, request[1]);
-                ws.send(Frame::text(answer)).await.expect("send");
-            }
-        });
-        let url = RelayUrl::parse(&url).expect("url");
-        let mut relay = Line::to(&url).await.expect("connect");
-        let asked = Asked {
-            node: &node,
-            until: None,
-            by: &[],
+        // What a request gets from a relay that sends `n` times `what` (an event for the request
+        // when it is none), and then says that this was all, if it `ends`.
+        let ask = async |n: usize, what: Option<Frame>, ends: bool| {
+            let (listener, url) = listener().await;
+            let event = event.clone();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+                let request = ws.next().await.expect("a request").expect("read");
+                let request = serde_json::from_str::<Value>(request.to_text().expect("text"));
+                let id = request.expect("json")[1].clone();
+                let event = Frame::text(format!(r#"["EVENT",{id},{event}]"#));
+                let mut frames = vec![what.unwrap_or(event); n];
+                frames.extend(ends.then(|| Frame::text(format!(r#"["EOSE",{id}]"#))));
+                for frame in frames {
+                    let _ = ws.send(frame).await;
+                }
+                // It stays there until the other side is gone.
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+            let url = RelayUrl::parse(&url).expect("url");
+            let mut relay = Line::to(url).await.expect("connect");
+            let asked = Asked {
+                node: &node,
+                until: None,
+                by: None,
+            };
+            relay.ask(&asked, Duration::from_secs(2)).await
         };
-        let page = relay.ask(&asked, Duration::from_millis(500)).await;
+        let page = ask(1, None, false).await;
         let cut = page.cut.as_deref();
         assert_eq!((&page.dates[..], cut), (&[at][..], Some("timed out")));
+
+        let ping = Frame::Ping(Default::default());
+        let of_another = Frame::text(r#"["EOSE","another"]"#);
+        for what in [None, Some(ping), Some(of_another)] {
+            let page = ask(MAX_ARRIVALS - 1, what.clone(), true).await;
+            assert_eq!(page.cut, None, "{what:?}");
+            let page = ask(MAX_ARRIVALS, what.clone(), true).await;
+            let cut = page.cut.expect("too many");
+            assert!(cut.contains("more came"), "{what:?}: {cut}");
+        }
     }
 }

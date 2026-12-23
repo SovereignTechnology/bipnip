@@ -112,13 +112,17 @@ cannot be read to the end, nothing is paid and the agent looks again later. (A r
 refuses to be asked at all, counts as one that does not answer; ADR 0004 lists what this look can miss.)
 The lease does not end by it: a seller that revoked its binding is paid once its node is bound again, if
 the invoice is still good then. The completion share alone is also paid while the relays hold no binding
-of the node, unless the newest statement the agent has read of it is a `revoke` or a `bind` on another
-network, also one dated ahead of the agent's clock: the share is earned by then, and a relay that dropped
-an old event revokes nothing. Not so in a lease with a bond whose seller runs on the instance's own node:
-a payment to that node keeps to the bond's rule, whatever it is for. The share can still be lost to a long
-wait: a seller may bill it eight times and bipnip's agent stops a week after the lease ended, so a share
-held back past the last invoice stays unpaid. An upfront share that is locked already is not called back:
-only the channel decides whether `P` is released (below), whatever became of the binding since.
+of the node, unless a `revoke` or a `bind` on another network is the newest statement the agent has read
+of it, with or without those dated more than ten minutes ahead of its clock: the share is earned by then,
+and a relay that dropped an old event revokes nothing. The share can still be lost to a long wait: a
+seller may bill it eight times and bipnip's agent stops a week after the lease ended, so a share held back
+past the last invoice stays unpaid. An upfront share that is locked already is not called back: only the
+channel decides whether `P` is released (below), whatever became of the binding since.
+
+In a lease with a bond every payment to the instance's node keeps to the bond's rule, whatever it is for. A
+node is bound to one key at a time, so the node on which an instance takes bonds must stay bound to the
+instance's key. A seller must not run on it: the binding in its offer would take the place of the
+instance's, and hold up every bond to that instance.
 
 A seller with no answer to its `lease-offer` sends it again while the offer can be taken: unchanged,
 from the same identity and trade key, under the same request id. An instance that was down when the

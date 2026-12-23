@@ -72,6 +72,10 @@ pub(crate) struct World {
     pub(crate) hide_channel_lists: u32,
     /// How many payment lookups to fail next, as a node that does not answer.
     pub(crate) fail_payment_lookups: u32,
+    /// What a node answers when it is asked to pay, if it does not pay.
+    pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
+    /// How often a node was asked to pay and did not.
+    pub(crate) tries: u32,
 }
 
 pub(crate) struct Node {
@@ -327,6 +331,10 @@ impl LightningBackend for Node {
         let parsed = Bolt11Invoice::from_str(bolt11).expect("invoice");
         let hash = parsed.payment_hash().to_string();
         let mut w = self.world.lock().expect("world");
+        if let Some(answer) = w.pays_nothing.clone() {
+            w.tries += 1;
+            return answer;
+        }
         if w.plain.contains(&hash) {
             let paid = PaymentState::Succeeded {
                 preimage: "00".repeat(32),
