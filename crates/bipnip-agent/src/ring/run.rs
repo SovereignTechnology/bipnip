@@ -1255,6 +1255,8 @@ impl RingRun {
                 let (ring, keys) = self.checked_roster(now)?;
                 open.check(&ring, &keys)?;
                 self.state = RingState::Open;
+                // It can only have waited on its bond, and now every bond is locked.
+                self.waiting_on = None;
                 Ok(Vec::new())
             }
             (RingIncoming::EdgeOpened { edge, .. }, RingState::Open) => {

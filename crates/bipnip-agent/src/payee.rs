@@ -204,7 +204,8 @@ impl Heard {
         // What counts now is only bindings that fit. The newest is kept, for a revocation from
         // before it that is read later; the oldest, for a clock that goes back to before the
         // newest; and what is still to come. If both happen, only one from in between may allow
-        // the payment, which then waits until a binding is read again.
+        // the payment, which then waits until such a one is read again or our clock gets to the
+        // next one kept.
         let bound = |(at, said): &&(u64, Said)| matches!(said, Said::Bound(_)) && *at <= horizon;
         let bound = self.said.iter().rfind(bound).cloned();
         while self.said.len() > MAX_SAID

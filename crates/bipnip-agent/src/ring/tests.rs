@@ -1606,6 +1606,18 @@ async fn a_bond_waits_for_the_binding_of_the_instances_node() {
     assert!(once && table.payments() == 0, "{said:?}");
     let why = run.waiting_on().expect("a reason");
     assert!(why.contains("bond") && why.contains("no answer"), "{why}");
+    // The payment may be out all the same. A ring that opens then waits on it no longer.
+    let mut opened = RingRun::from_json(&run.to_json().expect("json")).expect("the stored run");
+    assert!(opened.tick(&member.node, now).await.is_err() && opened.waiting_on().is_some());
+    let open = RingIncoming::Open {
+        order_id: table.order_id,
+        open: table.open(&[0, 1, 2], &ring),
+    };
+    table.deliver(&mut opened, 0, open).await.expect("open");
+    assert_eq!(
+        (opened.state(), opened.waiting_on()),
+        (RingState::Open, None)
+    );
     table.world.lock().expect("world").pays_nothing = None;
     now += 20;
     let report = step(run, &mut link, &member.node, &store, now).await;
