@@ -61,7 +61,7 @@ use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
-use bipnip_ln::{HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
+use bipnip_ln::{BackendError, HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::payout_sat;
 use mostro_core::lease::{LeaseContract, LeaseTerms};
@@ -186,7 +186,8 @@ pub enum RunError {
     Step(LeaseStepError),
     /// The instance refused what we sent.
     Refused(Option<CantDoReason>),
-    /// Our node could not pay the upfront invoice; the reason is the node's.
+    /// Our node could not pay the upfront invoice, or did not say whether it did; the reason is
+    /// the node's.
     PaymentFailed(String),
     /// A preimage that came after the instance gave us the buyer's bond: the bond is the lease's
     /// outcome, so the upfront payment is not settled as well.
@@ -2124,7 +2125,16 @@ impl BuyerRun {
                         self.config.max_fee_msat,
                         self.config.max_cltv_delta,
                     )
-                    .await?;
+                    .await;
+                // Whether it went out is not known. The invoice is looked at again: a payment
+                // that is out is found then, and paying again would not pay twice.
+                if let Err(LeaseStepError::Node(BackendError::Unavailable(why))) = paid {
+                    self.waiting_on = Some(format!(
+                        "our node to answer about the upfront payment ({why})"
+                    ));
+                    return Err(RunError::PaymentFailed(why));
+                }
+                let paid = paid?;
                 if let PaymentState::Failed { reason } = paid {
                     self.waiting_on = Some(format!("the upfront payment failed: {reason}"));
                     return Err(RunError::PaymentFailed(reason));

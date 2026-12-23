@@ -37,23 +37,48 @@ use crate::relay;
 /// run looks every few seconds.
 pub const HOLD_SECS: u64 = 30;
 
-/// The payments held back, by the payee's node: until when (unix seconds), and why. Kept by a
-/// run's link from one step to the next.
+/// What a run's link keeps of its payees' nodes from one step to the next.
 #[derive(Debug, Clone, Default)]
-pub struct HeldBack(Arc<Mutex<HashMap<String, (u64, String)>>>);
+pub struct HeldBack(Arc<Mutex<Kept>>);
+
+#[derive(Debug, Default)]
+struct Kept {
+    /// The payments held back, by the payee's node: until when (unix seconds), and why.
+    waits: HashMap<String, (u64, String)>,
+    /// The newest revocation read of a node. It stands until the node is bound again, also when
+    /// the relays no longer hold it: whoever has the Nostr key can take its events back.
+    revoked: HashMap<String, SignedStatement>,
+}
 
 impl HeldBack {
     /// Why a payment to `node` is still held back at `now`, if it is. A wait longer than one is
     /// ever set for (our clock went back) is over.
     fn at(&self, node: &str, now: u64) -> Option<String> {
-        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (until, why) = held.get(node)?;
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (until, why) = kept.waits.get(node)?;
         (now < *until && until.saturating_sub(now) <= HOLD_SECS).then(|| why.clone())
     }
 
     fn set(&self, node: &str, until: u64, why: &str) {
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        held.insert(node.to_string(), (until, why.to_string()));
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.waits
+            .insert(node.to_string(), (until, why.to_string()));
+    }
+
+    /// Adds the revocation of `node` kept from earlier reads to the `statements` read now, and
+    /// keeps the newest one. Only revocations: a binding the relays no longer hold is not one.
+    fn recall(&self, node: &str, statements: &mut Vec<SignedStatement>, now: u64) {
+        let Ok(key) = secp256k1::PublicKey::from_str(node) else {
+            return;
+        };
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        statements.extend(kept.revoked.get(node).cloned());
+        let revoked = statements
+            .iter()
+            .filter(|s| s.statement.action == Action::Revoke);
+        if let Some(newest) = latest_for_node(&key, revoked, now) {
+            kept.revoked.insert(node.to_string(), newest.clone());
+        }
     }
 }
 
@@ -166,9 +191,10 @@ impl<'a> PayeeCheck<'a> {
 
     /// Asks the relays whether `node` may be paid now; if not, why.
     async fn ask(&self, node: &str) -> Result<(), String> {
-        let read = relay::read_statements(&self.client, node)
+        let mut read = relay::read_statements(&self.client, node)
             .await
             .map_err(|e| format!("its node's binding could not be looked up ({e})"))?;
+        self.held.recall(node, &mut read.statements, self.now());
         let instance = self.instance.as_ref().filter(|(_, theirs)| theirs == node);
         let wanted = Wanted {
             network: self.network,
@@ -215,18 +241,21 @@ impl LightningBackend for PayeeCheck<'_> {
         };
         // An invoice paid before and asked for again is answered with where that payment stands
         // ([`LightningBackend::pay_invoice`]): "not sent" would be false. A node that cannot say
-        // is an error, not a payment that failed.
+        // is an error to ask again after, not a payment that failed.
         let hash = invoice.payment_hash().to_string();
-        match self.inner.payment_lookup(&hash).await? {
-            Some(out @ (PaymentState::InFlight | PaymentState::Succeeded { .. })) => {
-                return Ok(out);
-            }
-            None | Some(PaymentState::Failed { .. }) => {}
+        let known = self.inner.payment_lookup(&hash).await;
+        if let Ok(Some(out @ (PaymentState::InFlight | PaymentState::Succeeded { .. }))) = known {
+            return Ok(out);
         }
         self.notes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(note);
+        if let Err(e) = known {
+            return Err(BackendError::Unavailable(format!(
+                "it did not say whether the payment is out already ({e})"
+            )));
+        }
         Ok(PaymentState::Failed {
             reason: format!("not sent, {why}"),
         })
@@ -665,7 +694,10 @@ mod tests {
             // Asked for the first time, and again while the payee is held back.
             for _ in 0..2 {
                 let step = check(&memory);
-                assert_eq!(step.pay_invoice(&invoice, 10, 5).await.ok(), Some(out.clone()));
+                assert_eq!(
+                    step.pay_invoice(&invoice, 10, 5).await.ok(),
+                    Some(out.clone())
+                );
                 assert_eq!(step.notes(), Vec::<String>::new());
             }
         }
@@ -679,7 +711,59 @@ mod tests {
         // The node cannot say whether it is out: neither can we.
         ours.world.lock().expect("world").fail_payment_lookups = 1;
         let step = check(&HeldBack::default());
-        assert!(step.pay_invoice(&invoice, 10, 5).await.is_err());
+        assert!(matches!(
+            step.pay_invoice(&invoice, 10, 5).await,
+            Err(BackendError::Unavailable(_))
+        ));
+        assert_eq!(step.notes().len(), 1);
+    }
+
+    /// A lease's last share is paid to a node without any statement, but not to one whose
+    /// revocation was read before and is gone from the relays since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revocation_once_read_holds_after_the_relays_dropped_it() {
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let (first, later) = (
+            MockRelay::run().await.expect("relay"),
+            MockRelay::run().await.expect("relay"),
+        );
+        let first_urls = vec![first.url().await.to_string()];
+        let later_urls = vec![later.url().await.to_string()];
+        let publish = |action, at, relays: &[String]| {
+            let event = event(&theirs, action, Network::Regtest, &key, &key, at);
+            let relays = relays.to_vec();
+            async move { relay::publish(&event, &relays).await.expect("publish") }
+        };
+        publish(Action::Revoke, NOW - 30, &first_urls).await;
+        let before = relay::connected(&first_urls).await.expect("connect");
+        // A relay that holds nothing of the node, as the first one would after a deletion.
+        let after = relay::connected(&later_urls).await.expect("connect");
+        let memory = HeldBack::default();
+        let check = |client: &Client, held: &HeldBack, now| {
+            PayeeCheck::new(&ours, client.clone(), held.clone(), Network::Regtest, now)
+                .with_owed(true)
+        };
+        let why = held(&check(&before, &memory, NOW), &invoice).await;
+        assert!(why.contains("revoked"), "{why}");
+        let mut now = NOW + HOLD_SECS + 20;
+        let why = held(&check(&after, &memory, now), &invoice).await;
+        assert!(why.contains("revoked"), "{why}");
+        // An older binding does not bring it back; a newer one does.
+        publish(Action::Bind, NOW - 60, &later_urls).await;
+        now += HOLD_SECS + 20;
+        let why = held(&check(&after, &memory, now), &invoice).await;
+        assert!(why.contains("revoked"), "{why}");
+        assert_eq!(payments(&ours), 0);
+        publish(Action::Bind, NOW - 10, &later_urls).await;
+        now += HOLD_SECS + 20;
+        let state = check(&after, &memory, now)
+            .pay_invoice(&invoice, 10, 5)
+            .await;
+        assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
+        before.shutdown().await;
+        after.shutdown().await;
     }
 
     #[test]

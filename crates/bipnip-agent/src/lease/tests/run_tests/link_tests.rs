@@ -1529,6 +1529,9 @@ async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
     }
     assert!(wired.instance.saw.contains(&Action::LeaseInvoice));
 
+    // At the first look the node does not say whether it paid before: the invoice is not lost.
+    let world = wired.stage.world.clone();
+    world.lock().expect("world").fail_payment_lookups = 1;
     let mut problems = Vec::new();
     for now in [NOW, NOW + 10, NOW + 20] {
         let report = step_buyer(

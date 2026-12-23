@@ -81,6 +81,9 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
   every relay the binding went to. Nor does it see past a flood dated to the revocation's own second on a
   relay that gives fewer than 100 events a page, if that relay holds nothing older that names the node: a
   short page of repeats with nothing behind it is taken for all there is.
+- **A revocation that was read is kept** for the run, until the agent restarts, and stands until the node is
+  bound again: whoever holds the Nostr key can have its events deleted. After a restart only what the relays
+  still hold counts.
 - **A bond is known by the node it pays.** In a lease with a bond, a seller whose node is also the instance's
   is held to the bond's rule for its own shares too, and waits if the relays lost that node's binding.
 - **What the relays learn.** Each lookup names the payee's node, on the connection the agent also reads its
