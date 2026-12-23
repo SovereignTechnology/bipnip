@@ -1118,8 +1118,19 @@ impl Engine {
                     params: parked.params.clone(),
                     call,
                 };
-                self.start_run(&again, Some(&parked), lines, &Caller::Owner)
-                    .await
+                let started = self
+                    .start_run(&again, Some(&parked), lines, &Caller::Owner)
+                    .await;
+                match started {
+                    Err(mut e) if matches!(self.policy.parked(approval), Ok(Some(_))) => {
+                        e.message = format!(
+                            "{}; it still waits (`bipnip deny {approval}` drops it)",
+                            e.message
+                        );
+                        Err(e)
+                    }
+                    started => started,
+                }
             }
             Call::Deny(approval) => {
                 self.policy

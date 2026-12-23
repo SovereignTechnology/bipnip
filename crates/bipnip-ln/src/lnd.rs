@@ -530,7 +530,24 @@ impl LightningBackend for LndBackend {
             r_hash,
             ..Default::default()
         };
-        let invoice = call(RPC_TIMEOUT, c.lightning().lookup_invoice(req)).await?;
+        let limit = tokio::time::timeout(RPC_TIMEOUT, c.lightning().lookup_invoice(req)).await;
+        let invoice = match limit {
+            Ok(Ok(resp)) => resp.into_inner(),
+            // LND deletes an invoice that expired where its operator set `gc-canceled-invoices-…`.
+            // Past the time it names itself it can no longer be paid.
+            Ok(Err(status))
+                if status.code() == Code::NotFound
+                    && unix_now() >= decoded.timestamp.saturating_add(decoded.expiry) =>
+            {
+                return Ok(InvoiceStatus::Expired);
+            }
+            Ok(Err(status)) => return Err(status_error(status)),
+            Err(_) => {
+                return Err(BackendError::Unavailable(
+                    "LND did not answer in time".into(),
+                ));
+            }
+        };
         Ok(match InvoiceState::try_from(invoice.state) {
             Ok(InvoiceState::Settled) => InvoiceStatus::Paid,
             // LND cancels an invoice that expired unpaid.

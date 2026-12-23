@@ -128,8 +128,10 @@ min_seller_capacity_sat = 0      # in our node's graph, or less public capacity 
 Every limit defaults to 0. With the defaults every request that starts a run is parked as
 `needs-approval`; nothing above a limit happens without `approve`. A parked request has stored, sent
 and published nothing: an offer's node binding, which ties the node to the agent's identity in public,
-goes out only once the offer is allowed. An approval is spent when its run starts: if the node or every
-relay is down at that moment, the request stays parked and can be approved again.
+goes out only once the offer is allowed. An approval is spent when its run starts. A request that cannot
+start then (the node is down, or no relay answers for an offer, a take, a join or a ring with a bond)
+stays parked: it can be approved again, or denied. A ring without a bond asks no relay first: it starts,
+and its offer goes out once a relay takes it.
 
 A request is weighed by what it would do with the node's money: the whole fee of a lease it takes, the
 capacity of the channel it would open (for an offer, the largest capacity offered) and the fee rate its

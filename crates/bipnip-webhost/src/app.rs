@@ -381,7 +381,7 @@ async fn proxy_websocket(
         return plain(StatusCode::BAD_GATEWAY, "coordinator unreachable");
     };
     let url = format!("ws://{}{target}", host_header(&up));
-    // A message over the limit is refused at its header, before it takes any memory.
+    // On both sides a frame over the limit is refused at its header, before it takes any memory.
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_MESSAGE))
         .max_frame_size(Some(MAX_WS_MESSAGE));
@@ -395,6 +395,7 @@ async fn proxy_websocket(
         _ => return plain(StatusCode::BAD_GATEWAY, "coordinator websocket failed"),
     };
     ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
         .on_upgrade(move |socket| pump(socket, upstream))
 }
 

@@ -404,6 +404,14 @@ impl LightningBackend for ClnBackend {
             .rpc("listinvoices", json!({"invstring": bolt11}))
             .await?;
         let Some(invoice) = answer["invoices"].as_array().and_then(|all| all.first()) else {
+            // The node may delete an invoice once it has expired. Past the time it names itself it
+            // can no longer be paid.
+            let decoded = self.rpc("decode", json!({"string": bolt11})).await?;
+            let created_at = decoded["created_at"].as_u64();
+            let expires_at = created_at.zip(decoded["expiry"].as_u64());
+            if expires_at.is_some_and(|(at, for_secs)| unix_now() >= at.saturating_add(for_secs)) {
+                return Ok(InvoiceStatus::Expired);
+            }
             return Err(BackendError::Rejected(
                 "Core Lightning reported no such invoice".into(),
             ));
