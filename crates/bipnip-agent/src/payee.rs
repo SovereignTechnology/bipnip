@@ -65,19 +65,23 @@ impl HeldBack {
             .insert(node.to_string(), (until, why.to_string()));
     }
 
-    /// Adds the revocation of `node` kept from earlier reads to the `statements` read now, and
-    /// keeps the newest one. Only revocations: a binding the relays no longer hold is not one.
+    /// Adds the revocation of `node` kept from earlier reads to the `statements` read now. If the
+    /// newest of them all is a revocation, that one is kept from here on. A newer binding ends it
+    /// for good, and is not kept itself: one the relays no longer hold pays nobody.
     fn recall(&self, node: &str, statements: &mut Vec<SignedStatement>, now: u64) {
         let Ok(key) = secp256k1::PublicKey::from_str(node) else {
             return;
         };
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         statements.extend(kept.revoked.get(node).cloned());
-        let revoked = statements
-            .iter()
-            .filter(|s| s.statement.action == Action::Revoke);
-        if let Some(newest) = latest_for_node(&key, revoked, now) {
-            kept.revoked.insert(node.to_string(), newest.clone());
+        match latest_for_node(&key, statements.iter(), now) {
+            Some(newest) if newest.statement.action == Action::Revoke => {
+                kept.revoked.insert(node.to_string(), newest.clone());
+            }
+            Some(_) => {
+                kept.revoked.remove(node);
+            }
+            None => {}
         }
     }
 }
@@ -762,8 +766,18 @@ mod tests {
             .pay_invoice(&invoice, 10, 5)
             .await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
-        before.shutdown().await;
-        after.shutdown().await;
+        // That ended the revocation: with the newer binding gone from the relays as well, the
+        // node has no statement again, and an earned share goes out.
+        let empty = MockRelay::run().await.expect("relay");
+        let empty = relay::connected(&[empty.url().await.to_string()])
+            .await
+            .expect("connect");
+        let next = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+        let state = check(&empty, &memory, now).pay_invoice(&next, 10, 5).await;
+        assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
+        for client in [before, after, empty] {
+            client.shutdown().await;
+        }
     }
 
     #[test]

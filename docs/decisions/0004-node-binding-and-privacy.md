@@ -68,12 +68,12 @@ back after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in th
 
 - **There is no maximum age.** A binding stands until its node says otherwise. An age limit would make
   every seller sign again on a schedule, and would still pay a node revoked a minute ago.
-- **When no relay answers, the payment waits.** Paying anyway would let whoever can cut the agent off from
-  its relays hide a revocation. The cost is that they can delay a payment, and so can someone who floods a
-  relay with events that name the node. An upfront invoice that expires meanwhile costs the lease, not the money.
-  A completion share does cost its seller the money once the last invoice for it expires. The seller's agent
-  stops replacing expired ones a week after the lease ended, so a seller that revoked its binding should bind
-  its node again within that week.
+- **When no relay answers, the payment waits.** Paying anyway would let whoever can cut the agent off from its
+  relays hide a revocation. The cost is that they can delay a payment, and so can someone who floods a relay
+  with events that name the node. An upfront or bond invoice that expires meanwhile costs the lease or the
+  ring, not the money. A completion share does cost its seller the money once the last invoice for it expires.
+  The seller's agent stops replacing expired ones a week after the lease ended, so a seller that revoked its
+  binding should bind its node again within that week.
 - **What it does not cover:** a node taken over whose owner has not revoked it; a relay that withholds a
   revocation; and one that is down, or refuses to be asked, while another answers, if only it holds the
   revocation. Such a relay is left out of the read, or it alone would hold every payment: one that wants a
