@@ -10,9 +10,9 @@
 //!   whether it got there (`Walk`). This finds a revocation whoever published it. A flood can
 //!   keep a look from getting there. Then it says so, except on a relay whose short or empty
 //!   answers look like its end (`docs/decisions/0004-node-binding-and-privacy.md`).
-//! - It asks for **what each of the node's Nostr keys published** ([`Look::by`]). Nobody else's
+//! - It asks for **what each Nostr key it is given published** ([`Look::by`]). Nobody else's
 //!   events are in that answer, so nobody else can put anything in front of it. A revocation is
-//!   usually there: published under that key, it takes the binding's place.
+//!   usually there: published under the key the node was bound to, it takes the binding's place.
 //!
 //! A look has connections of its own and goes by all that comes over them. The SDK's client drops
 //! some events without a word: those that have expired, that do not parse, or that come too fast.
