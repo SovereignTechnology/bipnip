@@ -1944,31 +1944,22 @@ async fn a_member_claims_no_more_than_it_can_watch_and_waits_for_the_last_to_exp
 
 #[tokio::test]
 async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_window() {
-    let table = Table::bonded(2);
-    let (mut runs, ring) = table.opened(&[0, 1]).await;
-    let closed = RingIncoming::Closed {
-        order_id: table.order_id,
-        closed: RingClosed {
-            ring_id: ring.id(),
-            verified: vec![0],
-            slashed: vec![1],
-        },
-    };
-    table
-        .deliver(&mut runs[0], 0, closed)
-        .await
-        .expect("closed");
-    let node = &table.members[0].node;
-    let run = &mut runs[0];
-    let out = run.tick(node, NOW).await.expect("tick");
-    claimed_invoice(&out, &ring);
-    // The claim expires; past the window no new one is made and the run ends.
-    let end = NOW + BOND_CLAIM_WINDOW_SECS;
-    table.world.lock().expect("world").clock = Some(end);
-    assert!(run.tick(node, end).await.expect("tick").is_empty());
-    assert!(run.tick(node, end).await.expect("tick").is_empty());
-    assert_eq!(run.owed_status(), "-");
-    assert!(run.ended());
+    // Also on a node that deletes old invoices: no claim is watched for good.
+    for forgets_old_invoices in [false, true] {
+        let table = Table::bonded(2);
+        let (mut run, ring) = owed_run(&table).await;
+        table.world.lock().expect("world").forgets_old_invoices = forgets_old_invoices;
+        let node = &table.members[0].node;
+        let out = run.tick(node, NOW).await.expect("tick");
+        claimed_invoice(&out, &ring);
+        // The claim expires; past the window no new one is made and the run ends.
+        let end = NOW + BOND_CLAIM_WINDOW_SECS;
+        table.world.lock().expect("world").clock = Some(end);
+        assert!(run.tick(node, end).await.expect("tick").is_empty());
+        assert!(run.tick(node, end).await.expect("tick").is_empty());
+        assert_eq!(run.owed_status(), "-");
+        assert!(run.ended());
+    }
 
     // A closing report that takes a bond in a ring without bonds is refused.
     let plain = Table::new(2);

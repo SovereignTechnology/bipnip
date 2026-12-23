@@ -1396,7 +1396,7 @@ impl SellerRun {
                     });
                     self.state = SellerState::Canceled;
                 }
-                InvoiceStatus::Expired => self.bond_claim = None,
+                InvoiceStatus::Expired | InvoiceStatus::Unknown => self.bond_claim = None,
                 InvoiceStatus::Unpaid => {}
             }
             return Ok(Vec::new());
@@ -1520,7 +1520,7 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             InvoiceStatus::Unpaid => Ok(Vec::new()),
-            InvoiceStatus::Expired => {
+            InvoiceStatus::Expired | InvoiceStatus::Unknown => {
                 let ended_at = *self.ended_at.get_or_insert(now);
                 if self.completion_issued >= MAX_COMPLETION_INVOICES
                     || now >= ended_at.saturating_add(COMPLETION_BILLING_SECS)

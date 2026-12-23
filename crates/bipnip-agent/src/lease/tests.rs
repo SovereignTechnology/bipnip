@@ -47,6 +47,8 @@ pub(crate) struct World {
     /// When the nodes' invoices are dated, unix seconds; [`NOW`] unless a test sets it (one
     /// that runs on the real clock).
     pub(crate) clock: Option<u64>,
+    /// The nodes delete an invoice once its time is up, paid or not.
+    pub(crate) forgets_old_invoices: bool,
     /// Channels that closed, by funding outpoint.
     pub(crate) closed: HashMap<String, bipnip_ln::ClosedChannel>,
     /// The nodes cannot list their closed channels (the call fails).
@@ -77,9 +79,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) fn secret(n: u8) -> SecretKey {
-    let mut b = [0u8; 32];
-    b[31] = n;
-    SecretKey::from_slice(&b).expect("key")
+    SecretKey::from_slice(&[n; 32]).expect("key")
 }
 
 fn pubkey(sk: &SecretKey) -> String {
@@ -342,6 +342,7 @@ impl LightningBackend for Node {
         let now = w.clock.unwrap_or(NOW);
         let expires_at = parsed.expires_at().map_or(u64::MAX, |at| at.as_secs());
         Ok(match w.invoices.get(&hash) {
+            _ if w.forgets_old_invoices && now >= expires_at => bipnip_ln::InvoiceStatus::Unknown,
             Some(HoldState::Settled) => bipnip_ln::InvoiceStatus::Paid,
             Some(HoldState::Canceled) => bipnip_ln::InvoiceStatus::Expired,
             _ if now >= expires_at => bipnip_ln::InvoiceStatus::Expired,

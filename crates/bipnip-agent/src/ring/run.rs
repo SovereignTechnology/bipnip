@@ -1384,7 +1384,7 @@ impl RingRun {
                     });
                     self.waiting_on = None;
                 }
-                InvoiceStatus::Expired => self.claim = None,
+                InvoiceStatus::Expired | InvoiceStatus::Unknown => self.claim = None,
                 InvoiceStatus::Unpaid => {}
             }
             return Ok(Vec::new());
