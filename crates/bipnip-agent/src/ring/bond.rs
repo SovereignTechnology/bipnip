@@ -50,7 +50,8 @@ pub struct BondClaim {
     pub invoice: String,
     /// Its payment hash, 64 hex.
     pub payment_hash: String,
-    /// Unix seconds after which it can no longer be paid; 0 when the caller keeps no clock.
+    /// Unix seconds, by our count, after which it can no longer be paid; 0 when the caller keeps
+    /// no clock. For the record: a claim ends when our node says it expired.
     pub expires_at: u64,
     /// True once our node shows it paid.
     pub paid: bool,

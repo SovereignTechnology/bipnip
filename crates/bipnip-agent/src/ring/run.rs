@@ -1357,16 +1357,18 @@ impl RingRun {
             if claim.paid {
                 return Ok(Vec::new());
             }
-            // A plain invoice on our node: asked as one, which every backend can answer.
-            let paid = backend.invoice_state(&claim.invoice).await? == InvoiceStatus::Paid;
-            if paid {
-                self.claim = Some(BondClaim {
-                    paid: true,
-                    ..claim
-                });
-                self.waiting_on = None;
-            } else if now >= claim.expires_at {
-                self.claim = None;
+            // A plain invoice on our node: asked as one, which every backend can answer. It ends
+            // when the node says so; `expires_at` was counted from before the node made it.
+            match backend.invoice_state(&claim.invoice).await? {
+                InvoiceStatus::Paid => {
+                    self.claim = Some(BondClaim {
+                        paid: true,
+                        ..claim
+                    });
+                    self.waiting_on = None;
+                }
+                InvoiceStatus::Expired => self.claim = None,
+                InvoiceStatus::Unpaid => {}
             }
             return Ok(Vec::new());
         }
