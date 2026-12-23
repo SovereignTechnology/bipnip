@@ -388,9 +388,33 @@ async fn page_relay(addr: SocketAddr) -> WebSocketStream<TcpStream> {
     ws
 }
 
+/// The start of a message one byte over the limit: it says how long the message is, and no more
+/// follows. A page's messages carry a mask, a coordinator's do not.
+fn start_of_a_message_over_the_limit(from_page: bool) -> Vec<u8> {
+    let (length_byte, mask): (u8, &[u8]) = if from_page {
+        (0x80 | 127, &[0; 4])
+    } else {
+        (127, &[])
+    };
+    let mut head = vec![0x82, length_byte];
+    head.extend_from_slice(&(MAX_WS_MESSAGE as u64 + 1).to_be_bytes());
+    head.extend_from_slice(mask);
+    head
+}
+
+/// The host hangs up on the page: it does not wait for the rest of the message.
+async fn assert_the_host_hangs_up(mut page: WebSocketStream<TcpStream>) {
+    let end = tokio::time::timeout(Duration::from_secs(10), page.next())
+        .await
+        .expect("the host does not wait for the rest");
+    assert!(
+        !matches!(end, Some(Ok(TMsg::Text(_) | TMsg::Binary(_)))),
+        "{end:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_relay_message_over_the_limit_ends_the_connection_before_it_is_read() {
-    // The coordinator says how long its message is, one byte over the limit, and sends no more.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -398,21 +422,22 @@ async fn a_relay_message_over_the_limit_ends_the_connection_before_it_is_read() 
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-        let mut head = vec![0x82, 127];
-        head.extend_from_slice(&(MAX_WS_MESSAGE as u64 + 1).to_be_bytes());
+        let head = start_of_a_message_over_the_limit(false);
         ws.get_mut().write_all(&head).await.expect("write");
         // Open until the host hangs up.
         while let Some(Ok(_)) = ws.next().await {}
     });
 
-    let mut ws = page_relay(host_before(coordinator, None, true).await).await;
-    let end = tokio::time::timeout(Duration::from_secs(10), ws.next())
-        .await
-        .expect("the host does not wait for the rest");
-    assert!(
-        !matches!(end, Some(Ok(TMsg::Text(_) | TMsg::Binary(_)))),
-        "{end:?}"
-    );
+    let page = page_relay(host_before(coordinator, None, true).await).await;
+    assert_the_host_hangs_up(page).await;
+}
+
+#[tokio::test]
+async fn a_page_message_over_the_limit_ends_the_connection_before_it_is_read() {
+    let mut page = page_relay(host().await).await;
+    let head = start_of_a_message_over_the_limit(true);
+    page.get_mut().write_all(&head).await.expect("write");
+    assert_the_host_hangs_up(page).await;
 }
 
 /// A stand-in for the agent's web door: it records every line it is sent, answers `answer` (one

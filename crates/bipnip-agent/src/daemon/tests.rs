@@ -673,6 +673,8 @@ async fn an_approved_request_that_cannot_start_yet_stays_approvable() {
         relay.shutdown();
         let failed = error(&agent.socket(), "approve", approval.clone()).await;
         assert_eq!(failed["code"], json!("relay"), "{failed}");
+        let message = failed["message"].as_str().unwrap_or_default();
+        assert!(message.contains("it still waits"), "{failed}");
         assert_eq!(lease_state(&agent.socket()).await, None);
 
         // It waits as before, and can still be denied.
