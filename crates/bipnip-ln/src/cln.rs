@@ -695,7 +695,7 @@ mod tests {
     }
 
     /// A stand-in for the node: its RPC socket, which answers each call with what `answers` has
-    /// for the method, and refuses a method that is not there.
+    /// for the method.
     fn fake_node(name: &str, answers: Vec<(&'static str, Value)>) -> std::path::PathBuf {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -710,14 +710,12 @@ mod tests {
                 let mut stream = stream.expect("accept");
                 let mut requests = serde_json::Deserializer::from_reader(&stream).into_iter();
                 let request: Value = requests.next().expect("a request").expect("JSON");
-                let mut line = json!({"jsonrpc": "2.0", "id": request["id"]});
-                match answers
+                let answer = answers
                     .iter()
                     .find(|(method, _)| request["method"] == **method)
-                {
-                    Some((_, answer)) => line["result"] = answer.clone(),
-                    None => line["error"] = json!({"code": -32601, "message": "Unknown command"}),
-                }
+                    .map(|(_, answer)| answer)
+                    .expect("an answer for the method");
+                let line = json!({"jsonrpc": "2.0", "id": request["id"], "result": answer});
                 stream
                     .write_all(format!("{line}\n\n").as_bytes())
                     .expect("write");
@@ -727,47 +725,31 @@ mod tests {
     }
 
     #[test]
-    fn an_invoice_the_node_deleted_is_expired_unless_it_may_have_been_paid() {
+    fn an_old_invoice_the_node_no_longer_has_may_have_been_paid() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
-        let state = |name: &str, created_at: u64, paid_ones: Option<Value>| {
-            let mut answers = vec![
-                ("listinvoices", json!({"invoices": []})),
-                ("decode", json!({"created_at": created_at, "expiry": 3_600})),
-            ];
-            answers.extend(paid_ones.map(|paid_ones| {
-                let status = json!({"autoclean": {"paidinvoices": paid_ones}});
-                ("autoclean-status", status)
-            }));
-            let socket = fake_node(name, answers);
+        let state = |name: &str, created_at: u64| {
+            // That the node itself deletes no paid ones says little: its user can delete any.
+            let kept = json!({"paidinvoices": {"enabled": false, "cleaned": 0}});
+            let socket = fake_node(
+                name,
+                vec![
+                    ("listinvoices", json!({"invoices": []})),
+                    ("decode", json!({"created_at": created_at, "expiry": 3_600})),
+                    ("autoclean-status", json!({"autoclean": kept})),
+                ],
+            );
             runtime.block_on(ClnBackend::connect(&socket).invoice_state("lnbcrt1"))
         };
-        let past = unix_now() - 3_600;
-        let kept = Some(json!({"enabled": false, "cleaned": 0}));
         assert!(matches!(
-            state("kept", past, kept.clone()),
-            Ok(InvoiceStatus::Expired)
+            state("past", unix_now() - 3_600),
+            Ok(InvoiceStatus::Unknown)
         ));
-        // A node that deletes paid invoices, once did, or cannot tell, may have deleted this one
-        // after it was paid.
-        for (name, paid_ones) in [
-            (
-                "deletes",
-                Some(json!({"enabled": true, "age": 60, "cleaned": 0})),
-            ),
-            ("deleted", Some(json!({"enabled": false, "cleaned": 1}))),
-            ("cannot-tell", None),
-        ] {
-            assert!(matches!(
-                state(name, past, paid_ones),
-                Ok(InvoiceStatus::Unknown)
-            ));
-        }
         // One that could still be paid is not on this node: something else is wrong.
         assert!(matches!(
-            state("open", unix_now(), kept),
+            state("open", unix_now()),
             Err(BackendError::Rejected(_))
         ));
     }
