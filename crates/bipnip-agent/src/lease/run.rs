@@ -2142,11 +2142,8 @@ impl BuyerRun {
                     && let Ok(None | Some(PaymentState::Failed { .. })) =
                         backend.payment_lookup(hash).await
                 {
-                    self.waiting_on = Some(
-                        "the upfront invoice expired unpaid; waiting for the instance to cancel \
-                         the lease"
-                            .into(),
-                    );
+                    self.waiting_on =
+                        Some("the upfront invoice expired unpaid: the lease cannot go on".into());
                     return Err(LeaseStepError::Invoice("it has expired".into()).into());
                 }
                 let paid = self

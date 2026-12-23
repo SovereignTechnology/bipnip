@@ -72,6 +72,8 @@ pub(crate) struct World {
     pub(crate) hide_channel_lists: u32,
     /// How many payment lookups to fail next, as a node that does not answer.
     pub(crate) fail_payment_lookups: u32,
+    /// The same for the question where a payment stands.
+    pub(crate) fail_payment_states: u32,
     /// What a node answers when it is asked to pay, if it does not pay.
     pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
     /// How often a node was asked to pay and did not.
@@ -350,7 +352,11 @@ impl LightningBackend for Node {
         Ok(PaymentState::InFlight)
     }
     async fn payment_state(&self, hash: &str) -> Result<PaymentState, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_payment_states > 0 {
+            w.fail_payment_states -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         w.payments
             .get(hash)
             .cloned()

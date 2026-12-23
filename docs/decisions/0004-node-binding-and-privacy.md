@@ -131,4 +131,4 @@ after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lea
 - **What the relays learn.** Each look names the payee's node, on a connection of its own, but from the same
   network address as the one the agent reads its messages on. By that a relay can link the agent's trade
   keys to the node, and see when a payment to it is due, also one that is then held back. It does not see
-  the invoice or the amount. That no more looks follow tells it that the payment went out.
+  the invoice or the amount. That no more looks follow tells it that the payment went out or was given up.

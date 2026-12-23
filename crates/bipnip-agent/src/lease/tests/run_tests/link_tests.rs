@@ -1697,6 +1697,11 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     stage.age(&seller, buyer.contract().terms.duration_blocks);
     let last = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("bill"));
     stage.to_buyer(&mut buyer, &last).await.expect("bill");
+    // An error that no payment came to is told as well.
+    stage.world.lock().expect("world").fail_channel_lists = 1;
+    step(&mut buyer, false, now).await;
+    let of_the_node = |line: &String| line.starts_with("node: ");
+    assert!(told.borrow().iter().any(of_the_node), "{told:?}");
     wired.seller_says(Revoke, NOW - 30).await;
     let (why, paid) = step(&mut buyer, false, now).await;
     assert!(
@@ -1732,16 +1737,22 @@ async fn an_upfront_invoice_that_expired_is_given_up() {
     let no_route = PaymentState::Failed {
         reason: "no route".into(),
     };
-    world().pays_nothing = Some(Ok(no_route.clone()));
 
-    // What the node knows of a payment, or that it does not say, and whether the invoice goes.
+    // What the node knows of a payment, or that it does not say, and whether the invoice goes. A
+    // payment that is out is found at the second question, after the first came to nothing.
     let hash = buyer.contract().payment_hash.clone();
     let record = buyer.to_json().expect("json");
     for (known, says, now, state, gone) in [
         (None, true, expires - 1, BuyerState::Taking, false),
         (None, false, expires, BuyerState::Taking, false),
         (None, true, expires, BuyerState::Taking, true),
-        (Some(no_route), true, expires, BuyerState::Taking, true),
+        (
+            Some(no_route.clone()),
+            true,
+            expires,
+            BuyerState::Taking,
+            true,
+        ),
         (
             Some(PaymentState::InFlight),
             true,
@@ -1753,10 +1764,13 @@ async fn an_upfront_invoice_that_expired_is_given_up() {
         let case = format!("{known:?} {says} {}", now + 1 - expires);
         let mut buyer = BuyerRun::from_json(&record, stage.lease_of(&buyer)).expect("the record");
         let mut link = Wired::given_link(stage, wired.instance.client.clone());
+        let out = known == Some(PaymentState::InFlight);
+        world().pays_nothing = (!out).then(|| Ok(no_route.clone()));
         world().payments.remove(&hash);
         if let Some(known) = known {
             world().payments.insert(hash.clone(), known);
         }
+        world().fail_payment_states = u32::from(out);
         world().fail_payment_lookups = u32::from(!says);
         link.deliver(vec![to_buyer(stage, &upfront, NOW)], true);
         let mut step = async || {

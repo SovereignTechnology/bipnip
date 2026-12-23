@@ -404,7 +404,7 @@ pub struct StepReport {
 }
 
 impl StepReport {
-    /// Tells of an `error` of our node, unless it came of a payment that was told of already.
+    /// Tells of an `error` of our node, unless this step has told of it already.
     pub fn node_error(&mut self, error: &impl std::fmt::Display) {
         let error = error.to_string();
         let error = error.strip_prefix("node: ").unwrap_or(&error);

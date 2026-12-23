@@ -295,10 +295,9 @@ impl Asked<'_> {
     /// The date of `event`, if it stands there in the relay's index, or below.
     ///
     /// It may stand above it when it was not asked for. Also when it has a value that goes on
-    /// where the node's key ends, or that ends a little before the key does. khatru's store on
-    /// badger writes a value, the date and the event's number one behind the other, and looks for
-    /// what begins with the key. So it takes the rest of a longer value for a date, and the date
-    /// behind a shorter one for the rest of the key.
+    /// where the node's key ends, or that ends a little before the key does: in some indexes a
+    /// value, the date and the event's number stand one behind the other, with nothing to tell
+    /// where the value ends.
     fn stands_at(&self, event: &Value) -> Option<u64> {
         /// How long a date and a number are together there, in bytes.
         const BEHIND: usize = 4 + 4;
@@ -480,9 +479,9 @@ impl Line {
 
     /// Asks for something and takes what comes, for as long as `limit`.
     ///
-    /// khatru lets us know with a notice that its store failed, and then says that this was all, as
-    /// if it held nothing. So nothing with a notice is asked for once more, and the same again is
-    /// no answer.
+    /// Some relays let us know with a notice that their store failed, and then say that this was
+    /// all, as if they held nothing. So nothing with a notice is asked for once more, and the same
+    /// again is no answer.
     async fn ask(&mut self, asked: &Asked<'_>, limit: Duration) -> Page {
         let began = Instant::now();
         let mut page = self.request(asked, limit).await;
@@ -558,7 +557,7 @@ pub(crate) mod tests {
         Refuses,
         /// It closes the connection.
         HangsUp,
-        /// It gives notice that its store failed, and says that this was all, as khatru does.
+        /// It gives notice that its store failed, and says that this was all.
         Fails,
         /// With what fits, a notice, and says that this was all: one of several stores failed, or
         /// it lets everyone know of something.
