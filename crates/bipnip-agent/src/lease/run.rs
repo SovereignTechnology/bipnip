@@ -61,7 +61,7 @@ use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
-use bipnip_ln::{BackendError, HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
+use bipnip_ln::{HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::payout_sat;
 use mostro_core::lease::{LeaseContract, LeaseTerms};
@@ -1714,7 +1714,8 @@ struct BuyerRecord {
     max_cltv_delta: u32,
     state: BuyerState,
     seller_trade: Option<String>,
-    #[serde(default)]
+    /// Left out for a lease from before it was kept, which an agent from then can still read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     seller_key: Option<String>,
     channels_before: Vec<String>,
     outpoint: Option<String>,
@@ -2132,6 +2133,22 @@ impl BuyerRun {
                     self.waiting_on = None;
                     return Ok(Vec::new());
                 }
+                // One that has expired cannot be paid any more, and the seller makes no other. It
+                // is given up once our node says that no payment of it is out.
+                let expires = Bolt11Invoice::from_str(&invoice.invoice).ok();
+                let expires = expires.and_then(|parsed| parsed.expires_at());
+                let hash = &self.lease.contract().payment_hash;
+                if expires.is_some_and(|at| at.as_secs() <= now)
+                    && let Ok(None | Some(PaymentState::Failed { .. })) =
+                        backend.payment_lookup(hash).await
+                {
+                    self.waiting_on = Some(
+                        "the upfront invoice expired unpaid; waiting for the instance to cancel \
+                         the lease"
+                            .into(),
+                    );
+                    return Err(LeaseStepError::Invoice("it has expired".into()).into());
+                }
                 let paid = self
                     .lease
                     .pay_upfront(
@@ -2141,13 +2158,13 @@ impl BuyerRun {
                         self.config.max_cltv_delta,
                     )
                     .await;
-                // Whether it went out is not known. The invoice is looked at again: a payment
-                // that is out is found then, and paying again would not pay twice.
-                if let Err(LeaseStepError::Node(BackendError::Unavailable(why))) = paid {
-                    self.waiting_on = Some(format!(
-                        "our node to answer about the upfront payment ({why})"
-                    ));
-                    return Err(RunError::PaymentFailed(why));
+                // It could not be made now, or whether it went out is not known: a node that is
+                // starting, or that stops while it pays, may call that a refusal. The invoice is
+                // looked at again: a payment that is out is found then, and paying again would
+                // not pay twice.
+                if let Err(LeaseStepError::Node(e)) = paid {
+                    self.waiting_on = Some(format!("our node to make the upfront payment ({e})"));
+                    return Err(RunError::PaymentFailed(e.to_string()));
                 }
                 let paid = paid?;
                 if let PaymentState::Failed { reason } = paid {

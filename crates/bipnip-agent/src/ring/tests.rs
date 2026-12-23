@@ -3,7 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use bipnip_ln::{HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState};
+use bipnip_ln::{
+    BackendError, HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState,
+};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::node_binding::{
@@ -1594,6 +1596,15 @@ async fn a_bond_waits_for_the_binding_of_the_instances_node() {
         now += 2 * HOLD_SECS + 20;
     }
     says(Bind, &table.instance, NOW - 30).await;
+    // An error of our own node is told once, with when the bond is tried again.
+    let error = BackendError::Unavailable("no answer".into());
+    table.world.lock().expect("world").pays_nothing = Some(Err(error));
+    let report = step(run, &mut link, &member.node, &store, now).await;
+    let said = report.expect("step").problems;
+    let once = said.len() == 1 && said[0].contains("no answer; next try in 5 s");
+    assert!(once && table.payments() == 0, "{said:?}");
+    table.world.lock().expect("world").pays_nothing = None;
+    now += 20;
     let report = step(run, &mut link, &member.node, &store, now).await;
     assert_eq!(report.expect("step").problems, Vec::<String>::new());
     assert_eq!((run.bond_status(), table.payments()), ("sent", 1));

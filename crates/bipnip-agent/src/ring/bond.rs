@@ -105,7 +105,7 @@ pub fn check_bond_invoice(
 /// Pays a bond whose invoice passed [`check_bond_invoice`], unless a payment for it is already
 /// out: our node is asked first, so a restart, or a stop between paying and saving, never pays
 /// twice. Marks the bond sent once a payment is out. Returns why the payment failed, if it did;
-/// it is tried again on the next look.
+/// it is tried again on a later look.
 pub async fn pay_bond(
     backend: &dyn LightningBackend,
     bond: &mut BondPayment,

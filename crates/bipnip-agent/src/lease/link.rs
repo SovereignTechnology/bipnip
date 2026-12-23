@@ -404,6 +404,15 @@ pub struct StepReport {
 }
 
 impl StepReport {
+    /// Tells of an `error` of our node, unless it came of a payment that was told of already.
+    pub fn node_error(&mut self, error: &impl std::fmt::Display) {
+        let error = error.to_string();
+        let error = error.strip_prefix("node: ").unwrap_or(&error);
+        if !self.problems.iter().any(|told| told.contains(error)) {
+            self.problems.push(format!("node: {error}"));
+        }
+    }
+
     /// What to tell the operator after a launch. When the first message reached no relay: that
     /// it will be sent again, and why. Once it went out: each problem on its own, a run not saved
     /// after its message went out, say, which still runs (#93).
@@ -676,7 +685,9 @@ pub async fn step_buyer(
     }
     // Only now: a message of this step may have made the lease active, and its last share due.
     let checked = checked.with_owed(run.state() == BuyerState::Active);
-    match run.tick(&checked, now).await {
+    let ticked = run.tick(&checked, now).await;
+    report.problems.extend(checked.notes());
+    match ticked {
         Ok(outgoing) => {
             store.save_buyer(run)?;
             if !send_all(link, &outgoing, &mut report).await {
@@ -684,9 +695,8 @@ pub async fn step_buyer(
                 store.save_buyer(run)?;
             }
         }
-        Err(e) => report.problems.push(format!("node: {e}")),
+        Err(e) => report.node_error(&e),
     }
-    report.problems.extend(checked.notes());
     if run.outcome_owed() {
         let done = match (link.outcomes.allows(run.announced()), run.outcome_event()) {
             (true, Some(Ok(builder))) => publish_outcome(link, builder, &mut report).await,

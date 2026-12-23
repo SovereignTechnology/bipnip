@@ -11,8 +11,8 @@
 //!   keep a look from getting there. Then it says so, except on a relay whose short or empty
 //!   answers look like its end (`docs/decisions/0004-node-binding-and-privacy.md`).
 //! - It asks for **what each of the node's Nostr keys published** ([`Look::by`]). Nobody else's
-//!   events are in that answer, so nothing can stand in front of it. A revocation is usually
-//!   there: published under that key, it takes the binding's place.
+//!   events are in that answer, so nobody else can put anything in front of it. A revocation is
+//!   usually there: published under that key, it takes the binding's place.
 //!
 //! A look has connections of its own and goes by all that comes over them. The SDK's client drops
 //! some events without a word: those that have expired, that do not parse, or that come too fast.
@@ -42,7 +42,7 @@ use crate::relay::RELAY_TIMEOUT;
 /// holds that many: relays are taken to cap their answers at this or above.
 const PAGE: usize = 100;
 
-/// The most requests for everything that names a node, to one relay in one look.
+/// The most pages of what names a node that are read from one relay in one look.
 const MAX_PAGES: usize = 40;
 
 /// The most messages that are taken for one request, whatever they are. More events can come than
@@ -78,7 +78,7 @@ pub struct Look {
 
 impl Look {
     /// Reads everything the relays of `client` hold that names `node` (66 hex), from all of them at
-    /// once. An error when none of them answers.
+    /// once. An error when none of them answers, or when the reading of one breaks down.
     pub async fn at(client: &Client, node: &str) -> Result<(Self, Found), String> {
         let relays = client.relays().await;
         let reads = relays
@@ -102,10 +102,12 @@ impl Look {
         Ok((Self { node, relays }, Found::all(found)))
     }
 
-    /// What the relays that answered hold of the node that `keys` published. They keep one event
-    /// of each key, so one request for it is enough, whatever others publish. Each key has one of
-    /// its own, or what the holder of an old key published could stand in front of what today's
-    /// did. Without a key there is nothing to ask for.
+    /// What the relays that answered hold of the node that `keys` published. A relay keeps one
+    /// event of each key under the node's own name, so whatever others publish, that is not too
+    /// much for one answer. Only the key's holder can publish more that names the node, and then
+    /// the answer is full and does not pass for all. Each key is asked for by itself, or what the
+    /// holder of an old one published could stand in front of what today's did. Without a key
+    /// there is nothing to ask for.
     pub async fn by(self, keys: &[PublicKey]) -> Found {
         if keys.is_empty() {
             return Found::all([]);
@@ -167,6 +169,7 @@ async fn read_all(url: RelayUrl, node: String) -> Result<(Line, Found), String> 
             node: &node,
             until: walk.until,
             by: None,
+            named: true,
         };
         let left = WALK_TIMEOUT.saturating_sub(began.elapsed());
         let page = relay.ask(&asked, left.min(RELAY_TIMEOUT)).await;
@@ -261,21 +264,25 @@ impl Walk {
     }
 }
 
-/// What a request asks a relay for: events that name a node.
+/// What a request asks a relay for: events that name a node, or all that a key said of its nodes.
 struct Asked<'a> {
     node: &'a str,
     /// The newest second that is asked for.
     until: Option<u64>,
     /// The key whose events are asked for, or none for anyone's.
     by: Option<PublicKey>,
+    /// Whether the relay is told which node.
+    named: bool,
 }
 
 impl Asked<'_> {
     fn filter(&self) -> Filter {
         let mut filter = Filter::new()
             .kind(Kind::Custom(KIND_NODE_BINDING))
-            .identifier(self.node)
             .limit(PAGE);
+        if self.named {
+            filter = filter.identifier(self.node);
+        }
         if let Some(until) = self.until {
             filter = filter.until(Timestamp::from(until));
         }
@@ -441,20 +448,26 @@ impl Line {
 
     /// What the relay holds of `node` that each of `keys` published. Together they may take as long
     /// as one request may elsewhere. It ends with the first that is not answered in full.
+    ///
+    /// Each key is asked for with the node's name and without it, since either answer can miss
+    /// something. The search by name of some relays can end before it has come to all they hold.
+    /// Without the name, what the key said of other nodes comes as well, and that may be more than a
+    /// relay gives at once. That is no reason to wait: only the key's holder can bring it about, who
+    /// can as well take back what the key published.
     async fn published(mut self, node: String, keys: Vec<PublicKey>) -> Found {
         let mut found = Found::all([]);
         let began = Instant::now();
-        for key in keys {
+        for (key, named) in keys.iter().flat_map(|key| [(key, true), (key, false)]) {
             let asked = Asked {
                 node: &node,
                 until: None,
-                by: Some(key),
+                by: Some(*key),
+                named,
             };
             let left = RELAY_TIMEOUT.saturating_sub(began.elapsed());
             let page = self.ask(&asked, left).await;
-            let more = page
-                .is_full()
-                .then_some("it gives more than one key can have");
+            let more = (named && page.is_full())
+                .then_some("it may hold more of what one key published than it gave");
             let short = page.cut.as_deref().or(more);
             found.missing = short.map(|why| self.blame(why));
             found.statements.extend(page.said);
@@ -547,6 +560,21 @@ pub(crate) mod tests {
         HangsUp,
         /// It gives notice that its store failed, and says that this was all, as khatru does.
         Fails,
+        /// With what fits, a notice, and says that this was all: one of several stores failed, or
+        /// it lets everyone know of something.
+        Warns,
+    }
+
+    /// What a [`Fake`] finds for a request that names a node.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) enum Finds {
+        /// Also what names another, as a relay that does not go by all it is asked.
+        #[default]
+        Anything,
+        /// What names it.
+        Its,
+        /// Nothing, as if its search had come to the end.
+        Nothing,
     }
 
     /// A relay that answers as some do and as the SDK's own test relay does not. It takes what it
@@ -555,6 +583,7 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         /// What it holds: at what date an event stands in its index, and the event.
         pub(crate) rows: Vec<(u64, String)>,
+        pub(crate) finds: Finds,
         /// Leaves out what has expired only when it has cut its answer to the limit.
         pub(crate) cuts_first: bool,
         /// What others publish while it answers, one event for each request in turn.
@@ -618,18 +647,28 @@ pub(crate) mod tests {
             };
             let all = format!(r#"["EOSE",{id}]"#);
             let closed = format!(r#"["CLOSED",{id},"error: enough"]"#);
+            let notice = r#"["NOTICE","no disk"]"#.to_string();
             let end = match way {
-                Way::Well => all,
-                Way::BreaksOff => closed,
+                Way::Well => vec![all],
+                Way::BreaksOff => vec![closed],
                 Way::Refuses => return Some(vec![closed]),
                 Way::HangsUp => return None,
-                Way::Fails => return Some(vec![r#"["NOTICE","no disk"]"#.into(), all]),
+                Way::Fails => return Some(vec![notice, all]),
+                Way::Warns => vec![notice, all],
             };
             let until = filter["until"].as_u64().unwrap_or(u64::MAX);
             let limit = filter["limit"].as_u64().expect("a limit") as usize;
             let by = filter["authors"].as_array();
+            let named = filter["#d"].as_array();
+            let finds = self.finds;
             let fits = |(at, event): &&(u64, String)| {
-                *at <= until && by.is_none_or(|by| by.contains(&read(event)["pubkey"]))
+                let event = read(event);
+                let its = named.is_none_or(|named| match finds {
+                    Finds::Anything => true,
+                    Finds::Its => named.contains(&event["tags"][0][1]),
+                    Finds::Nothing => false,
+                });
+                *at <= until && its && by.is_none_or(|by| by.contains(&event["pubkey"]))
             };
             self.rows.sort_by_key(|(at, _)| Reverse(*at));
             let mut given: Vec<_> = self.rows.iter().filter(fits).take(limit).cloned().collect();
@@ -643,7 +682,7 @@ pub(crate) mod tests {
             }
             let events = given.iter();
             let events = events.map(|(_, event)| format!(r#"["EVENT",{id},{event}]"#));
-            Some(events.chain([end]).collect())
+            Some(events.chain(end).collect())
         }
     }
 
@@ -913,6 +952,7 @@ pub(crate) mod tests {
                 node,
                 until,
                 by: None,
+                named: true,
             };
             asked.stands_at(&serde_json::from_str(event).expect("json"))
         };
@@ -966,6 +1006,7 @@ pub(crate) mod tests {
                 node,
                 until: None,
                 by: None,
+                named: true,
             };
             let said = asked.said_in(&serde_json::from_str(event).expect("json"))?;
             Some((said.statement.created_at, said.statement.action))
@@ -1016,6 +1057,7 @@ pub(crate) mod tests {
             node,
             until: Some(NOW),
             by: None,
+            named: true,
         };
         let mut page = Page::default();
         let mut take = |message: &str| page.take(message, "ours", &asked);
@@ -1054,7 +1096,7 @@ pub(crate) mod tests {
         assert!(notice.starts_with("notice: so so ") && notice.len() < 120);
     }
 
-    /// The usual relay takes three requests, and one more for what a key published. Each is closed
+    /// The usual relay takes three requests, and two more for what a key published. Each is closed
     /// when it is answered: relays keep only so many open.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_look_reads_a_relay_to_its_end_and_asks_by_key() {
@@ -1078,7 +1120,7 @@ pub(crate) mod tests {
         let all_of_it = async {
             loop {
                 let heard = heard.lock().expect("heard").clone();
-                if heard.len() >= 10 {
+                if heard.len() >= 14 {
                     break heard;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1090,31 +1132,41 @@ pub(crate) mod tests {
             .iter()
             .map(|message| serde_json::from_str(message).expect("json"))
             .collect();
-        // One key at a time, and always for this node and this kind.
+        // One key at a time, for this node and for all it published, and always this kind.
         let [first, second] = keys.map(|key| json!([key.to_hex()]));
-        let by = [Value::Null, Value::Null, Value::Null, first, second];
-        assert_eq!(heard.len(), 2 * by.len());
-        for (pair, by) in heard.chunks(2).zip(by) {
+        let (its, any) = (json!([node]), Value::Null);
+        let asked = [
+            (&any, &its),
+            (&any, &its),
+            (&any, &its),
+            (&first, &its),
+            (&first, &any),
+            (&second, &its),
+            (&second, &any),
+        ];
+        assert_eq!(heard.len(), 2 * asked.len());
+        for (pair, asked) in heard.chunks(2).zip(asked) {
             let filter = &pair[0][2];
             assert_eq!((&pair[0][0], &pair[1][0]), (&json!("REQ"), &json!("CLOSE")));
             assert_eq!(pair[0][1], pair[1][1]);
-            assert_eq!(filter["authors"], by);
-            assert_eq!(filter["#d"], json!([node]));
+            assert_eq!((&filter["authors"], &filter["#d"]), asked);
             assert_eq!(filter["kinds"], json!([KIND_NODE_BINDING]));
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_gives_nothing_is_left_out_and_one_that_stops_is_not() {
-        use Way::{BreaksOff, Fails, HangsUp, Refuses, Well};
+        use Way::{BreaksOff, Fails, HangsUp, Refuses, Warns, Well};
         let (node, key) = (node(2).id(), Keys::generate());
         let bound = [(NOW - 60, "bind")];
+        let rows = vec![row(2, Action::Bind, &key, &key, NOW - 60)];
         // The address of a relay that answers well `n` times, and then in these ways.
-        let relay = async |n, then: &[Way]| {
-            let mut fake = Fake::holding(vec![row(2, Action::Bind, &key, &key, NOW - 60)]);
+        let holding = async |rows: &[_], n, then: &[Way]| {
+            let mut fake = Fake::holding(rows.to_vec());
             fake.ways = [&vec![Well; n], then].concat();
             fake.run().await
         };
+        let relay = async |n, then: &[Way]| holding(&rows, n, then).await;
         // Nothing listens there any more.
         let mut nothing = vec![listener().await.1];
         for way in [Refuses, HangsUp, Fails] {
@@ -1130,7 +1182,10 @@ pub(crate) mod tests {
         assert_eq!(dates(&found.statements), bound);
 
         // One that has begun to answer may hold what it does not get to say. Whoever is told of it
-        // can see which relay it is.
+        // can see which relay it is. What it did say counts, though no other relay has it.
+        let more = row(2, Action::Revoke, &key, &Keys::generate(), NOW - 30);
+        let more = [&rows[..], &[more]].concat();
+        let both_said = [(NOW - 60, "bind"), (NOW - 30, "revoke")];
         for (n, way, why) in [
             (0, BreaksOff, "closed: error: enough"),
             (1, Refuses, "closed: error: enough"),
@@ -1140,34 +1195,55 @@ pub(crate) mod tests {
             (1, Fails, "notice: no disk"),
             (2, Fails, "notice: no disk"),
         ] {
-            let stops = relay(n, &[way]).await;
+            let stops = holding(&more, n, &[way]).await;
             let both = knows(&[stops.clone(), relay(0, &[Well]).await]).await;
             let (look, found) = Look::at(&both, &node).await.expect("read");
             let missing = found.missing.expect("not all of it");
             assert_eq!(missing, format!("{stops}: {why}"));
             assert_eq!(
                 (look.relays.len(), dates(&found.statements)),
-                (2, bound.into())
+                (2, both_said.into()),
+                "{n} {way:?}"
             );
         }
-        // The same when it is asked for what a key published.
-        for way in [BreaksOff, Refuses, HangsUp, Fails] {
-            let stops = knows(&[relay(3, &[way]).await]).await;
+        // The same when it is asked for what a key published, with the node's name or without.
+        for (n, way) in [
+            (3, BreaksOff),
+            (3, Refuses),
+            (3, HangsUp),
+            (3, Fails),
+            (4, BreaksOff),
+            (4, Refuses),
+            (4, HangsUp),
+            (4, Fails),
+        ] {
+            let stops = knows(&[relay(n, &[way]).await]).await;
             let (look, found) = Look::at(&stops, &node).await.expect("read");
             assert_eq!(found.missing, None);
             let by_key = look.by(&[key.public_key()]).await;
-            assert!(by_key.missing.is_some(), "{way:?}");
+            assert!(by_key.missing.is_some(), "{n} {way:?}");
+            let said = (n, way) == (3, BreaksOff) || n == 4;
+            let said = if said { &bound[..] } else { &[] };
+            assert_eq!(dates(&by_key.statements), said, "{n} {way:?}");
         }
         // Of two keys, the first or the second.
-        for n in [3, 4] {
+        for n in 3..7 {
             let once = knows(&[relay(n, &[Refuses, Well]).await]).await;
             let (look, found) = Look::at(&once, &node).await.expect("read");
             assert_eq!(found.missing, None);
             let keys = [key.public_key(), Keys::generate().public_key()];
             assert!(look.by(&keys).await.missing.is_some(), "{n}");
         }
+        // A notice with an answer takes nothing from it. Only the end of the walk holds nothing.
+        let warns = knows(&[relay(0, &[Warns, Warns, Well, Warns]).await]).await;
+        let (look, found) = Look::at(&warns, &node).await.expect("read");
+        assert_eq!(
+            (dates(&found.statements), found.missing),
+            (bound.into(), None)
+        );
+        assert_eq!(look.by(&[key.public_key()]).await.missing, None);
         // A store that failed once is asked again.
-        for n in 0..4 {
+        for n in 0..5 {
             let recovers = knows(&[relay(n, &[Fails, Well]).await]).await;
             let (look, found) = Look::at(&recovers, &node).await.expect("read");
             let by_key = look.by(&[key.public_key()]).await;
@@ -1175,6 +1251,24 @@ pub(crate) mod tests {
             assert_eq!(dates(&found.statements), bound);
             assert_eq!(dates(&by_key.statements), bound);
         }
+    }
+
+    /// A relay whose program hangs still takes the connection, and then never says a word. That
+    /// must not keep a look waiting, and with it the daemon's round.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_never_says_a_word_is_left_out() {
+        let (node, key) = (node(2).id(), Keys::generate());
+        let (_hangs, silent) = listener().await;
+        let answers = Fake::holding(vec![row(2, Action::Bind, &key, &key, NOW - 60)]);
+        let alone = knows(std::slice::from_ref(&silent)).await;
+        let both = knows(&[silent, answers.run().await]).await;
+        let looks = async { tokio::join!(Look::at(&alone, &node), Look::at(&both, &node)) };
+        let in_time = CONNECT_TIMEOUT + Duration::from_secs(10);
+        let (alone, both) = tokio::time::timeout(in_time, looks).await.expect("in time");
+        let why = alone.err().expect("no answer");
+        assert!(why.contains("no connection in time"), "{why}");
+        let (look, found) = both.expect("read");
+        assert_eq!((look.relays.len(), found.missing), (1, None));
     }
 
     /// The runtime lets a task take only so much from its connections in one go. A relay that
@@ -1263,8 +1357,8 @@ pub(crate) mod tests {
         assert_eq!(look(too_many, vec![]).await, (false, false));
     }
 
-    /// What a key published is one event. When a relay gives as many as it may, it does not go by
-    /// what it is asked, and may hold more.
+    /// What a key published under a node's name is one event, but its holder can publish more that
+    /// names the node. When a relay gives as many as it may, it may hold more.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_full_answer_for_a_key_proves_nothing() {
         let (node, key) = (node(2).id(), Keys::generate());
@@ -1275,6 +1369,25 @@ pub(crate) mod tests {
             let (look, _) = Look::at(&client, &node).await.expect("read");
             let by_key = look.by(&[key.public_key()]).await;
             assert_eq!(by_key.missing.is_none(), complete, "{n}");
+        }
+    }
+
+    /// What a key said of a node is found on a relay whose search by the node's name ends before it
+    /// has come to anything. It is found as well on one that gives no more than what the key said of
+    /// other nodes since, unless it is told which node: that is no reason to wait for the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_key_said_is_found_with_the_nodes_name_or_without() {
+        let (its, key) = (node(2).id(), Keys::generate());
+        let revoked = row(2, Action::Revoke, &key, &key, NOW - 60);
+        let others = (0..PAGE).map(|n| junk(&format!("another {n}"), NOW, n, &[]));
+        let others = by(&key, others.collect());
+        for (finds, more) in [(Finds::Nothing, vec![]), (Finds::Its, others)] {
+            let mut fake = Fake::holding([vec![revoked.clone()], more].concat());
+            fake.finds = finds;
+            let look = Look::at(&fake.client().await, &its).await.expect("read").0;
+            let found = look.by(&[key.public_key()]).await;
+            let found = (dates(&found.statements), found.missing);
+            assert_eq!(found, (vec![(NOW - 60, "revoke")], None), "{finds:?}");
         }
     }
 
@@ -1310,8 +1423,10 @@ pub(crate) mod tests {
                 node: &node,
                 until: None,
                 by: None,
+                named: true,
             };
-            relay.ask(&asked, Duration::from_secs(2)).await
+            let limit = if ends { 20 } else { 2 };
+            relay.ask(&asked, Duration::from_secs(limit)).await
         };
         let page = ask(1, None, false).await;
         let cut = page.cut.as_deref();
