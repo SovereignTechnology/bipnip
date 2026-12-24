@@ -10,6 +10,8 @@ use bipnip_ln::{ChannelType, NodeInfo};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use lightning_invoice::{InvoiceBuilder, PaymentSecret};
+use mostro_core::node_binding::{Action, SignedStatement, Statement, sign_ln_message};
+use nostr_sdk::prelude::{EventBuilder, Keys};
 
 use super::*;
 
@@ -68,6 +70,14 @@ pub(crate) struct World {
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
+    /// How many payment lookups to fail next, as a node that does not answer.
+    pub(crate) fail_payment_lookups: u32,
+    /// The same for the question where a payment stands.
+    pub(crate) fail_payment_states: u32,
+    /// What a node answers when it is asked to pay, if it does not pay.
+    pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
+    /// How often a node was asked to pay and did not.
+    pub(crate) tries: u32,
 }
 
 pub(crate) struct Node {
@@ -77,9 +87,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) fn secret(n: u8) -> SecretKey {
-    let mut b = [0u8; 32];
-    b[31] = n;
-    SecretKey::from_slice(&b).expect("key")
+    SecretKey::from_slice(&[n; 32]).expect("key")
 }
 
 fn pubkey(sk: &SecretKey) -> String {
@@ -135,6 +143,25 @@ fn invoice_at(
 impl Node {
     pub(crate) fn id(&self) -> String {
         pubkey(&self.secret)
+    }
+
+    /// What this node says of `key` at `at`, as an event that is still to be signed.
+    pub(crate) fn says(
+        &self,
+        action: Action,
+        network: Network,
+        key: &Keys,
+        at: u64,
+    ) -> EventBuilder {
+        let secret = secp256k1::SecretKey::from_slice(&self.secret.secret_bytes()).expect("key");
+        let node = self.id().parse().expect("key");
+        let key = key.public_key().to_hex();
+        let statement = Statement::new(action, network, &key, node, at).expect("statement");
+        SignedStatement {
+            node_signature: sign_ln_message(statement.text().as_bytes(), &secret),
+            statement,
+        }
+        .to_event_builder()
     }
 }
 
@@ -306,6 +333,10 @@ impl LightningBackend for Node {
         let parsed = Bolt11Invoice::from_str(bolt11).expect("invoice");
         let hash = parsed.payment_hash().to_string();
         let mut w = self.world.lock().expect("world");
+        if let Some(answer) = w.pays_nothing.clone() {
+            w.tries += 1;
+            return answer;
+        }
         if w.plain.contains(&hash) {
             let paid = PaymentState::Succeeded {
                 preimage: "00".repeat(32),
@@ -321,14 +352,22 @@ impl LightningBackend for Node {
         Ok(PaymentState::InFlight)
     }
     async fn payment_state(&self, hash: &str) -> Result<PaymentState, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_payment_states > 0 {
+            w.fail_payment_states -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         w.payments
             .get(hash)
             .cloned()
             .ok_or(BackendError::Rejected("no such payment".into()))
     }
     async fn payment_lookup(&self, hash: &str) -> Result<Option<PaymentState>, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_payment_lookups > 0 {
+            w.fail_payment_lookups -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         Ok(w.payments.get(hash).cloned())
     }
     async fn invoice_state(&self, bolt11: &str) -> Result<bipnip_ln::InvoiceStatus, BackendError> {

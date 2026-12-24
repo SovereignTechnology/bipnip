@@ -3,14 +3,19 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::str::FromStr;
 
-use bipnip_ln::{HoldState, LightningBackend, PaymentState};
+use bipnip_ln::{BackendError, HoldState, LightningBackend, PaymentState};
+use lightning_invoice::Bolt11Invoice;
+use mostro_core::node_binding::Network;
 use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44};
 use nostr_sdk::local_relay::LocalRelay;
-use nostr_sdk::prelude::{Client, EventId, Filter, Keys, Kind, PublicKey};
+use nostr_sdk::prelude::{
+    Client, Event, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, PublicKey,
+};
 
-use super::super::NOW;
-use super::{BUYER, SELLER, Stage};
+use super::super::{NOW, Node, secret};
+use super::{BOND, BUYER, BindingAction, BondTerms, SELLER, Stage, bond_invoice, to_instance};
 use crate::config::Repeats;
 use crate::lease::SELLER_CANCEL_MARGIN_BLOCKS;
 use crate::lease::link::{Link, Received, launch_buyer, launch_seller, step_buyer, step_seller};
@@ -18,8 +23,10 @@ use crate::lease::run::{
     BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, SellerRun, SellerState,
 };
 use crate::lease::store::LeaseStore;
-use crate::lease_wire;
+use crate::lease_wire::{self, Incoming};
+use crate::payee::HOLD_SECS;
 use crate::relay::connected;
+use crate::statements::tests::{Fake, flood};
 
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("bipnip-link-{}-{name}", std::process::id()));
@@ -144,6 +151,25 @@ impl Relayer {
     }
 }
 
+/// Publishes what `node` says of `key` at `at`, under that key.
+async fn publish(relays: &[String], node: &Node, action: BindingAction, key: &Keys, at: u64) {
+    let event = node.says(action, Network::Regtest, key, at);
+    let event = event.finalize(key).expect("sign");
+    let sent = crate::relay::publish(&event, relays).await;
+    sent.expect("publish");
+}
+
+/// `message` from the instance to the buyer, dated `at`.
+fn to_buyer(stage: &Stage, message: &Message, at: u64) -> Event {
+    let event = lease_wire::seal_for_peer(message, &stage.instance, stage.buyer.trade.public_key())
+        .expect("seal");
+    EventBuilder::new(event.kind, event.content)
+        .tags(event.tags)
+        .custom_created_at(at.into())
+        .finalize(&stage.instance)
+        .expect("sign")
+}
+
 /// A stage on a relay: the instance and both agents' links and stores.
 struct Wired {
     stage: Stage,
@@ -157,10 +183,14 @@ struct Wired {
 
 impl Wired {
     async fn new(name: &str) -> Self {
-        Self::on(name, LocalRelay::builder().build()).await
+        let wired = Self::on(name, LocalRelay::builder().build()).await;
+        // A buyer pays a node only while the relays hold its binding.
+        wired.seller_says(BindingAction::Bind, NOW - 60).await;
+        wired
     }
 
-    /// The same, on a relay of the test's own making (one with a write policy).
+    /// The same without the seller's binding, on a relay of the test's own making (one with a
+    /// write policy).
     async fn on(name: &str, relay: LocalRelay) -> Self {
         relay.run().await.expect("relay");
         let relays = vec![relay.url().await.to_string()];
@@ -184,6 +214,24 @@ impl Wired {
             instance,
             started: now() - 60,
         }
+    }
+
+    /// Publishes what the seller's node says of the seller at `at`.
+    async fn seller_says(&self, action: BindingAction, at: u64) {
+        let (node, key) = (&self.stage.seller_node, &self.stage.seller.identity);
+        publish(&self.relays, node, action, key, at).await;
+    }
+
+    /// The buyer's link as the daemon has it, which reads only what it is given, asking `client`
+    /// for the rest.
+    fn given_link(stage: &Stage, client: Client) -> Link {
+        Link::shared(
+            client,
+            stage.buyer.identity.clone(),
+            stage.buyer.trade.clone(),
+            stage.instance_key(),
+            0,
+        )
     }
 
     async fn seller_link(&self) -> Link {
@@ -1409,4 +1457,403 @@ async fn a_preimage_is_found_in_the_round_that_names_the_buyer() {
     .expect("step");
     assert_eq!(seller.state(), SellerState::Active, "{:?}", report.problems);
     assert_eq!(wired.stage.hold_state(&buyer).await, HoldState::Settled);
+}
+
+/// The lease becomes active and its completion invoice comes in one step, and the relays hold no
+/// binding of the seller's node any more: what it earned is paid in that step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_payment_can_follow_activation_in_the_same_step() {
+    let wired = Wired::on("late-activation", LocalRelay::builder().build()).await;
+    let stage = &wired.stage;
+    let (mut seller, mut buyer) = stage.opened().await;
+    stage.confirm(&seller);
+    let release = buyer.tick(&stage.buyer_node, NOW).await.expect("release");
+    assert_eq!(buyer.state(), BuyerState::Released);
+    let active = to_instance(
+        stage
+            .peer_to_seller(&mut seller, &release[0])
+            .await
+            .expect("preimage"),
+    );
+    stage.age(&seller, buyer.contract().terms.duration_blocks);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("bill"));
+
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let both = [(&active, NOW - 1), (&bill, NOW)];
+    let both = both.map(|(message, at)| to_buyer(stage, message, at));
+    link.deliver(both.to_vec(), true);
+
+    let report = step_buyer(
+        &mut buyer,
+        &mut link,
+        &stage.buyer_node,
+        &wired.buyer_store,
+        NOW,
+    )
+    .await
+    .expect("step");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(buyer.state(), BuyerState::Complete);
+}
+
+/// A seller whose node revokes its binding after the take is not paid, although its invoice is
+/// all the contract asks for. The lease waits, says why, and goes on once the node is bound again
+/// and ours can pay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_revoked_its_binding_after_the_take_is_not_paid() {
+    let mut wired = Wired::new("revoked").await;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    let (mut buyer, take) = BuyerRun::take(
+        &wired.stage.buyer_node,
+        wired.stage.instance_key(),
+        wired.stage.take_request(),
+        BUYER,
+        NOW,
+    )
+    .await
+    .expect("take");
+    let mut buyer_link = wired.buyer_link().await;
+    launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
+        .await
+        .expect("launch");
+    wired.seller_says(BindingAction::Revoke, NOW - 30).await;
+
+    // Until the seller's invoice is with the instance, and so with the buyer.
+    for _ in 0..20 {
+        wired.instance.step().await;
+        step_seller(
+            &mut seller,
+            &mut seller_link,
+            &wired.stage.seller_node,
+            &wired.seller_store,
+            NOW,
+        )
+        .await
+        .expect("step");
+        if wired.instance.saw.contains(&Action::LeaseInvoice) {
+            break;
+        }
+    }
+    assert!(wired.instance.saw.contains(&Action::LeaseInvoice));
+
+    // At the first look the node does not say whether it paid before: the invoice is not lost.
+    let world = || wired.stage.world.lock().expect("world");
+    world().fail_payment_lookups = 1;
+    let mut step = async |buyer: &mut BuyerRun, now| {
+        let (node, store) = (&wired.stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(buyer, &mut buyer_link, node, store, now).await;
+        report.expect("step").problems
+    };
+    let mut problems = Vec::new();
+    for now in [NOW, NOW + 10, NOW + 20] {
+        problems.extend(step(&mut buyer, now).await);
+    }
+    assert_eq!(buyer.state(), BuyerState::Taking);
+    let why = buyer.waiting_on().expect("a reason");
+    assert!(why.contains("revoked"), "{why}");
+    assert_eq!(problems.len(), 1, "said once: {problems:?}");
+    let paid = world().payments.len();
+    assert_eq!(paid, 0, "nothing left the buyer's node");
+
+    // The same invoice, once the seller's node is bound again. Whatever our own node says when it
+    // cannot pay at the moment, the invoice is not lost by that either.
+    wired.seller_says(BindingAction::Bind, NOW - 10).await;
+    let mut now = NOW + HOLD_SECS + 20;
+    for cannot in [
+        BackendError::Unavailable("no answer".into()),
+        BackendError::Rejected("it is starting".into()),
+        BackendError::Unsupported("that"),
+    ] {
+        let why = cannot.to_string();
+        world().pays_nothing = Some(Err(cannot));
+        let problems = step(&mut buyer, now).await;
+        assert!(
+            problems.len() == 1 && problems[0].contains(&why),
+            "{problems:?}"
+        );
+        assert!(buyer.waiting_on().expect("a reason").contains(&why));
+        assert_eq!(buyer.state(), BuyerState::Taking);
+        now += 40;
+    }
+    world().pays_nothing = None;
+    assert_eq!(step(&mut buyer, now).await, Vec::<String>::new());
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    assert_eq!(buyer.waiting_on(), None);
+    assert_eq!(wired.stage.payment(&buyer).await, PaymentState::InFlight);
+}
+
+/// Each of the three payments of a lease with a bond waits while its payee's node is revoked, says
+/// why, and goes out once that node is bound again. The bond waits also while the instance's node
+/// is bound to another key.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
+    use BindingAction::{Bind, Revoke};
+
+    let mut wired = Wired::on("three-payments", LocalRelay::builder().build()).await;
+    wired.stage.offer.bond_sat = BOND;
+    let (stage, relays) = (&wired.stage, &wired.relays);
+    let house = Node {
+        world: stage.world.clone(),
+        secret: secret(99),
+        network: "regtest",
+    };
+    let mut request = stage.take_request();
+    request.bond = Some(BondTerms {
+        instance_node: house.id(),
+        bond_sat: BOND,
+    });
+    let (mut seller, mut buyer, upfront) = stage.taken_with(request).await;
+    let bond = bond_invoice(stage, &house, buyer.contract().id(), BOND, 300, 1).await;
+    stage.to_buyer(&mut buyer, &bond).await.expect("bond");
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    // One step with the seller's invoice waiting on the relays or not: what the run waits on then,
+    // and how many payments have gone out. What went wrong is told once.
+    let told = std::cell::RefCell::new(Vec::new());
+    let mut step = async |buyer: &mut BuyerRun, invoice: bool, now| {
+        let waiting = invoice.then(|| to_buyer(stage, &upfront, NOW));
+        link.deliver(waiting.into_iter().collect(), true);
+        let node = &stage.buyer_node;
+        let stepped = step_buyer(buyer, &mut link, node, &wired.buyer_store, now).await;
+        let problems = stepped.expect("step").problems;
+        assert!(problems.len() <= 1, "{problems:?}");
+        told.replace(problems);
+        let why = buyer.waiting_on().unwrap_or_default().to_string();
+        (why, stage.payments())
+    };
+    // The same while our own node cannot pay: with that, and when it is tried again. The run waits
+    // on that then, and no longer on the binding.
+    let cannot = |yes: bool| {
+        let error = BackendError::Unavailable("no answer".into());
+        stage.world.lock().expect("world").pays_nothing = yes.then_some(Err(error));
+    };
+    let told_of_it = |why: &str, what| {
+        let told = told.borrow();
+        let once = told.len() == 1 && told[0].contains("no answer; next try in 5 s");
+        once && why.contains(what) && why.contains("no answer")
+    };
+
+    // The bond.
+    let mut now = NOW;
+    publish(relays, &house, Bind, &stage.instance, NOW - 60).await;
+    publish(relays, &house, Revoke, &stage.instance, NOW - 50).await;
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(why.contains("bond") && why.contains("revoked"), "{why}");
+    assert_eq!(paid, 0);
+    publish(relays, &house, Bind, &Keys::generate(), NOW - 40).await;
+    now += HOLD_SECS + 20;
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(why.contains("another key"), "{why}");
+    assert_eq!(paid, 0);
+    publish(relays, &house, Bind, &stage.instance, NOW - 30).await;
+    now += 2 * HOLD_SECS + 20;
+    cannot(true);
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(told_of_it(&why, "bond") && paid == 0, "{why}, {told:?}");
+    cannot(false);
+    now += 20;
+    assert_eq!(step(&mut buyer, false, now).await, (String::new(), 1));
+    assert_eq!(buyer.bond_status(), "sent");
+
+    // The upfront share, which needs a binding. The bond is out, and has no say in what the run
+    // waits on.
+    let (why, paid) = step(&mut buyer, true, now).await;
+    assert!(why.contains("no binding"), "{why}");
+    assert_eq!(paid, 1);
+    wired.seller_says(Bind, NOW - 60).await;
+    wired.seller_says(Revoke, NOW - 50).await;
+    now += HOLD_SECS + 20;
+    for later in [0, 10] {
+        let (why, paid) = step(&mut buyer, true, now + later).await;
+        assert!(why.contains("upfront") && why.contains("revoked"), "{why}");
+        assert_eq!((paid, buyer.state()), (1, BuyerState::Taking));
+    }
+    wired.seller_says(Bind, NOW - 40).await;
+    now += 2 * HOLD_SECS + 20;
+    cannot(true);
+    let (why, paid) = step(&mut buyer, true, now).await;
+    assert!(told_of_it(&why, "upfront") && paid == 1, "{why}, {told:?}");
+    cannot(false);
+    now += 20;
+    assert_eq!(step(&mut buyer, true, now).await, (String::new(), 2));
+    assert_eq!(buyer.state(), BuyerState::Paid);
+
+    // The completion share.
+    let report = stage.open(&mut seller).await;
+    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    stage.confirm(&seller);
+    let release = buyer.tick(&stage.buyer_node, NOW).await.expect("release");
+    let active = stage.peer_to_seller(&mut seller, &release[0]).await;
+    let active = to_instance(active.expect("preimage"));
+    stage.to_buyer(&mut buyer, &active).await.expect("active");
+    stage.age(&seller, buyer.contract().terms.duration_blocks);
+    let last = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("bill"));
+    stage.to_buyer(&mut buyer, &last).await.expect("bill");
+    // An error that no payment came to is told as well.
+    stage.world.lock().expect("world").fail_channel_lists = 1;
+    step(&mut buyer, false, now).await;
+    let of_the_node = |line: &String| line.starts_with("node: ");
+    assert!(told.borrow().iter().any(of_the_node), "{told:?}");
+    wired.seller_says(Revoke, NOW - 30).await;
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(
+        why.contains("completion") && why.contains("revoked"),
+        "{why}"
+    );
+    assert_eq!((paid, buyer.state()), (2, BuyerState::Active));
+    wired.seller_says(Bind, NOW - 20).await;
+    now += HOLD_SECS + 20;
+    cannot(true);
+    let (why, paid) = step(&mut buyer, false, now).await;
+    assert!(
+        told_of_it(&why, "completion") && paid == 2,
+        "{why}, {told:?}"
+    );
+    cannot(false);
+    now += 20;
+    assert_eq!(step(&mut buyer, false, now).await, (String::new(), 3));
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    // The version before this one reads no record that has the seller's key. One of a lease that
+    // has ended leaves it out, so its channel is held there too.
+    assert!(buyer.seller_key().is_some());
+    assert!(!buyer.to_json().expect("json").contains("seller_key"));
+}
+
+/// An upfront invoice that our node could not pay in time is given up, and said to be, once the
+/// node says that no payment of it is out. Until then it may be.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upfront_invoice_that_expired_is_given_up() {
+    let wired = Wired::on("expired-upfront", LocalRelay::builder().build()).await;
+    let stage = &wired.stage;
+    let (_, buyer, upfront) = stage.taken().await;
+    let Ok(Incoming::UpfrontInvoice { invoice, .. }) = lease_wire::read(&upfront) else {
+        panic!("not the seller's invoice");
+    };
+    let parsed = Bolt11Invoice::from_str(&invoice.invoice).expect("invoice");
+    let expires = parsed.expires_at().expect("a time").as_secs();
+    wired.seller_says(BindingAction::Bind, NOW - 60).await;
+    let world = || stage.world.lock().expect("world");
+    let no_route = PaymentState::Failed {
+        reason: "no route".into(),
+    };
+
+    // What the node knows of a payment, or that it does not say, and whether the invoice goes. A
+    // payment that is out is found at the second question, after the first came to nothing.
+    let hash = buyer.contract().payment_hash.clone();
+    let record = buyer.to_json().expect("json");
+    for (known, says, now, state, gone) in [
+        (None, true, expires - 1, BuyerState::Taking, false),
+        (None, false, expires, BuyerState::Taking, false),
+        (None, true, expires, BuyerState::Taking, true),
+        (
+            Some(no_route.clone()),
+            true,
+            expires,
+            BuyerState::Taking,
+            true,
+        ),
+        (
+            Some(PaymentState::InFlight),
+            true,
+            expires,
+            BuyerState::Paid,
+            true,
+        ),
+    ] {
+        let case = format!("{known:?} {says} {}", now + 1 - expires);
+        let mut buyer = BuyerRun::from_json(&record, stage.lease_of(&buyer)).expect("the record");
+        let mut link = Wired::given_link(stage, wired.instance.client.clone());
+        let out = known == Some(PaymentState::InFlight);
+        world().pays_nothing = (!out).then(|| Ok(no_route.clone()));
+        world().payments.remove(&hash);
+        if let Some(known) = known {
+            world().payments.insert(hash.clone(), known);
+        }
+        world().fail_payment_states = u32::from(out);
+        world().fail_payment_lookups = u32::from(!says);
+        link.deliver(vec![to_buyer(stage, &upfront, NOW)], true);
+        let mut step = async || {
+            let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+            let stepped = step_buyer(&mut buyer, &mut link, node, store, now).await;
+            stepped.expect("step").problems
+        };
+        let told = step().await;
+        // Looked at again or not.
+        world().fail_payment_lookups = 0;
+        let again = step().await;
+        assert_eq!(buyer.state(), state, "{case}");
+        if state == BuyerState::Paid {
+            assert_eq!((told, again), (Vec::new(), Vec::new()), "{case}");
+            continue;
+        }
+        let expired = |told: &[String]| told.len() == 1 && told[0].contains("it has expired");
+        let late = now >= expires;
+        assert_eq!(
+            (expired(&told), expired(&again)),
+            (gone, late && !gone),
+            "{case}: {told:?}"
+        );
+        let why = buyer.waiting_on().expect("a reason");
+        assert_eq!(why.contains("expired unpaid"), late, "{case}: {why}");
+    }
+}
+
+/// After a restart a run knows of the seller's node only the key it was bound to at the take. That
+/// is enough to find its revocation on a relay where a flood hides it from every other request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_under_the_sellers_key_is_found_after_a_restart() {
+    let stage = Stage::new();
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, buyer.contract().terms.duration_blocks);
+    let last = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("bill"));
+    stage.to_buyer(&mut buyer, &last).await.expect("bill");
+
+    // It leaves expired events out only when it has cut its answer to the limit.
+    let (node, key) = (&stage.seller_node, &stage.seller.identity);
+    let revoked = node.says(BindingAction::Revoke, Network::Regtest, key, NOW - 600);
+    let revoked = revoked.finalize(key).expect("sign").as_json();
+    let expired = [["expiration", "1"]];
+    let mut relay = Fake::holding(flood(&node.id(), NOW - 500, 100, &expired));
+    relay.rows.push((NOW - 600, revoked));
+    relay.cuts_first = true;
+    let client = relay.client().await;
+    let store = LeaseStore::open(&dir("restarted-payer")).expect("store");
+    let step = async |record: &str| {
+        let mut buyer = BuyerRun::from_json(record, stage.lease_of(&buyer)).expect("the record");
+        let mut link = Wired::given_link(&stage, client.clone());
+        let stepped = step_buyer(&mut buyer, &mut link, &stage.buyer_node, &store, NOW).await;
+        stepped.expect("step");
+        buyer
+    };
+
+    let record = buyer.to_json().expect("json");
+    let held = step(&record).await;
+    let why = held.waiting_on().expect("a reason");
+    assert!(why.contains("revoked"), "{why}");
+    assert_eq!((held.state(), stage.payments()), (BuyerState::Active, 1));
+
+    // A run from before the key was kept is read as well, and does not see it.
+    let mut older: serde_json::Value = serde_json::from_str(&record).expect("json");
+    let kept = older
+        .as_object_mut()
+        .expect("an object")
+        .remove("seller_key");
+    assert_eq!(kept, Some(key.public_key().to_hex().into()));
+    let paid = step(&older.to_string()).await;
+    assert_eq!(
+        (paid.state(), paid.seller_key()),
+        (BuyerState::Complete, None)
+    );
+    // Nor is it written, or an agent from before that could not read the run any more.
+    assert!(!paid.to_json().expect("json").contains("seller_key"));
 }

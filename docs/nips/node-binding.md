@@ -72,12 +72,15 @@ A statement that is not byte-identical to this form for its parsed values MUST b
 }
 ```
 
-A client MUST reject the event unless all of the following hold:
+A client MUST reject the event unless all of the following hold (for a `revoke` there is an exception, at
+the end of the next section):
 1. The event id and signature are valid (NIP-01).
 2. Each of `d`, `node`, `network`, `statement`, `node_sig` appears exactly once with exactly one value.
 3. The statement parses, its `node-pubkey` equals `d` and `node`, its `network` equals `network`, its
-   `nostr-pubkey` equals the event's `pubkey`, and its `created_at` equals the event's `created_at`.
+   `created_at` equals the event's `created_at` and, for a `bind`, its `nostr-pubkey` equals the event's
+   `pubkey`.
 4. The node signature recovers to the statement's `node-pubkey`.
+5. If it was read from a relay and is a `bind`, it has not expired (NIP-40).
 
 ## Resolution and revocation
 
@@ -92,6 +95,10 @@ the node signature is checked, a party holding only a stolen Nostr key cannot pu
 different binding, and a replayed older `bind` loses to the newer `revoke`. A node that has lost its
 Nostr key can still revoke: any Nostr key may publish a revocation whose statement names the old key, and
 clients MUST accept a valid node-signed `revoke` regardless of which key published it.
+
+The exception to the rules above: a revocation is the node's word alone. A client SHOULD count it also from
+an event that fails rules 1 to 3, as long as its statement parses, names the node and carries that node's
+signature: a relay may hold nothing but a damaged copy.
 
 ## Signature malleability
 
