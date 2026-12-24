@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use bipnip_ln::{HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState};
 use lightning_invoice::Bolt11Invoice;
-use mostro_core::bond::{MAX_BOND_CLTV_DELTA, payout_sat};
+use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::lease::LeaseContract;
 use mostro_core::lease_message::{LeaseInvoice, LeaseOffer, LeasePayload};
 use mostro_core::node_binding::{Action as BindingAction, Network};
@@ -2884,6 +2884,59 @@ async fn a_seller_claims_no_more_than_it_can_watch_until_a_claim_set_aside_expir
                 .await
                 .expect("claimed once they expired");
             claimed(out, &contract.id());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_seller_stops_claiming_a_bond_after_the_claim_window() {
+    // The instance keeps a bond nobody claimed in time, and refuses every claim after that. Also on
+    // a node that deletes old invoices, which cannot say whether a claim was paid.
+    for forgets_old_invoices in [false, true] {
+        for refused in [false, true] {
+            let (stage, _house) = bonded_stage();
+            let (mut seller, _buyer) = stage.opened().await;
+            stage.world.lock().expect("world").forgets_old_invoices = forgets_old_invoices;
+            let contract = seller.contract().expect("contract").clone();
+            let node = &stage.seller_node;
+            owed_a_bond(&stage, &mut seller).await;
+
+            // The first claim expires. While there is time another one goes out.
+            let end = NOW + BOND_CLAIM_WINDOW_SECS;
+            stage.set_clock(end - 60);
+            assert!(seller.tick(node, end - 60).await.expect("tick").is_empty());
+            let out = seller.tick(node, end - 60).await.expect("tick");
+            let last = claimed(out, &contract.id());
+            if refused {
+                let _ = stage
+                    .to_seller(&mut seller, &refusal_of(&stage, &last))
+                    .await;
+            }
+
+            // The time passes while that one may still be paid: the seller waits for it, also across
+            // a restart, and makes no other.
+            stage.set_clock(end + 60);
+            let mut seller =
+                SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+            for _ in 0..100 {
+                assert!(seller.tick(node, end + 60).await.expect("tick").is_empty());
+            }
+            assert!(!seller.finished());
+            stage.set_clock(end + 3_600);
+            for _ in 0..2 {
+                let out = seller.tick(node, end + 3_600).await.expect("tick");
+                assert!(out.is_empty(), "no claim after the time for it");
+            }
+            assert_eq!(
+                (seller.state(), seller.bond_status()),
+                (SellerState::Canceled, "owed")
+            );
+            // The lease is over without its fee: the buyer's upfront payment goes back.
+            let world = stage.world.lock().expect("world");
+            assert_eq!(
+                world.invoices.get(&contract.payment_hash),
+                Some(&HoldState::Canceled)
+            );
         }
     }
 }
