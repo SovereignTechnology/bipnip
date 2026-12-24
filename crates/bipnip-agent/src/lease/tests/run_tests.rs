@@ -1364,6 +1364,60 @@ async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_bel
 }
 
 #[tokio::test]
+async fn a_reorg_first_seen_when_a_bill_comes_in_takes_back_the_end_of_the_lease() {
+    // The buyer looks at its node when a bill comes in, too. A reorganisation seen there first
+    // takes back the end the lease had, as one seen by a tick does (#137).
+    let billed_after_a_reorg = async || {
+        let stage = Stage::new(); // half the fee upfront, 4 320 blocks
+        stage.world.lock().expect("world").height = Some(10_000);
+        let (mut seller, mut buyer) = stage.active().await;
+        stage.age(&seller, 4_320);
+        buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+        stage.age(&seller, 2);
+        let early = stage.to_buyer_at(&mut buyer, &bill, NOW + 60).await;
+        assert!(matches!(early, Err(RunError::OutOfOrder(_))), "{early:?}");
+        (stage, seller, buyer)
+    };
+
+    // The channel closes before the next tick: the outcome is dated from that tick.
+    let (stage, seller, mut buyer) = billed_after_a_reorg().await;
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    buyer
+        .tick(&stage.buyer_node, NOW + 120)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Closed);
+    let event = buyer
+        .outcome_event()
+        .expect("owed")
+        .expect("valid")
+        .finalize(&stage.buyer.identity)
+        .expect("signs");
+    assert_eq!(
+        event.created_at.as_secs(),
+        NOW + 120,
+        "dated from before the reorg"
+    );
+
+    // The lease has run its length again by the next tick: the seller has two weeks to bill it
+    // from then on, not from when it first seemed to have run.
+    let (stage, seller, mut buyer) = billed_after_a_reorg().await;
+    stage.age(&seller, 4_320);
+    for (days, state) in [
+        (14, BuyerState::Active),
+        (27, BuyerState::Active),
+        (28, BuyerState::Unbilled),
+    ] {
+        buyer
+            .tick(&stage.buyer_node, NOW + days * 86_400)
+            .await
+            .expect("tick");
+        assert_eq!(buyer.state(), state, "after {days} days");
+    }
+}
+
+#[tokio::test]
 async fn a_bill_that_is_early_or_wrong_is_not_paid() {
     let stage = Stage::new();
     let (seller, mut buyer) = stage.active().await;

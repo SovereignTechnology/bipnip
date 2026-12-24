@@ -2405,7 +2405,9 @@ impl BuyerRun {
         self.completion.as_ref()
     }
 
-    /// Looks at the leased channel on our node.
+    /// Looks at the leased channel on our node. When a reorganisation has taken the lease back
+    /// below its length (#104), it has not ended: the end time it had is dropped, whichever look
+    /// finds that out (#137), and set again when it ends.
     async fn look(&mut self, backend: &dyn LightningBackend) -> Result<(), RunError> {
         let Some(outpoint) = self.outpoint.clone() else {
             return Err(RunError::OutOfOrder(
@@ -2421,6 +2423,9 @@ impl BuyerRun {
             .look(backend, &peer, &outpoint, duration)
             .await
             .map_err(LeaseStepError::from)?;
+        if !self.watch.ran(duration) && self.watch.gone.is_none() {
+            self.ended_at = None;
+        }
         Ok(())
     }
 
@@ -2498,10 +2503,6 @@ impl BuyerRun {
         let ran = self.watch.ran(terms.duration_blocks);
         if ran || self.watch.gone.is_some() {
             self.ended_at.get_or_insert(now);
-        } else {
-            // A reorganisation took the lease back below its length (#104): it has not ended,
-            // and its outcome is dated from when it ends again, not from before.
-            self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
             let paid = self.pay_completion(kept, backend, now).await;
