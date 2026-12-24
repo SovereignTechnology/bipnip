@@ -32,15 +32,17 @@
 use std::collections::{HashSet, VecDeque};
 
 use bipnip_ln::LightningBackend;
+use mostro_core::node_binding::Network;
 use mostro_core::prelude::Message;
 use nostr_sdk::prelude::{
     Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, PublicKey, Timestamp,
 };
 
-use super::run::{BuyerRun, Outgoing, RunError, SellerRun};
+use super::run::{BuyerRun, BuyerState, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
 use crate::lease_wire::{self, Incoming};
+use crate::payee::{HeldBack, PayeeCheck};
 use crate::relay::{RELAY_TIMEOUT, connected, fetch_mail};
 use crate::ring_wire::{self, RingIncoming};
 
@@ -113,6 +115,8 @@ pub struct Link {
     /// Whether the instance answers an offer or a take sent again with what its first copy
     /// made, so a run may send one again (#115).
     repeats: Repeats,
+    /// The payments held back for the payee's binding, from one step to the next.
+    held_back: HeldBack,
 }
 
 impl std::fmt::Debug for Link {
@@ -145,6 +149,7 @@ impl Link {
             outcomes: PublishOutcomes::default(),
             read_complete: false,
             repeats: Repeats::default(),
+            held_back: HeldBack::default(),
         })
     }
 
@@ -169,6 +174,7 @@ impl Link {
             outcomes: PublishOutcomes::default(),
             read_complete: false,
             repeats: Repeats::default(),
+            held_back: HeldBack::default(),
         }
     }
 
@@ -225,6 +231,23 @@ impl Link {
     /// pushed an answer back).
     pub fn read_complete(&self) -> bool {
         self.read_complete
+    }
+
+    /// `backend` as a step of this link's run at `now` is to pay with it: a payment goes out
+    /// only to a node whose binding still stands on the relays ([`PayeeCheck`]).
+    pub fn check_payees<'a>(
+        &self,
+        backend: &'a dyn LightningBackend,
+        network: Network,
+        now: u64,
+    ) -> PayeeCheck<'a> {
+        PayeeCheck::new(
+            backend,
+            self.client.clone(),
+            self.held_back.clone(),
+            network,
+            now,
+        )
     }
 
     /// The trade key this link reads for.
@@ -381,6 +404,15 @@ pub struct StepReport {
 }
 
 impl StepReport {
+    /// Tells of an `error` of our node, unless this step has told of it already.
+    pub fn node_error(&mut self, error: &impl std::fmt::Display) {
+        let error = error.to_string();
+        let error = error.strip_prefix("node: ").unwrap_or(&error);
+        if !self.problems.iter().any(|told| told.contains(error)) {
+            self.problems.push(format!("node: {error}"));
+        }
+    }
+
     /// What to tell the operator after a launch. When the first message reached no relay: that
     /// it will be sent again, and why. Once it went out: each problem on its own, a run not saved
     /// after its message went out, say, which still runs (#93).
@@ -603,8 +635,13 @@ pub async fn step_buyer(
 ) -> Result<StepReport, StoreError> {
     run.set_held(store.held().clone());
     let mut report = StepReport::default();
+    // Every payment of this step looks at its payee's binding first.
+    let checked = link
+        .check_payees(backend, run.contract().network, now)
+        .with_bond_to(run.instance(), run.instance_node())
+        .with_seller(run.seller_key(), run.contract().seller_node.to_string());
     if run.unsent() {
-        match run.pending(backend).await {
+        match run.pending(&checked).await {
             Ok(owed) => {
                 if send_all(link, &owed, &mut report).await {
                     run.set_unsent(false);
@@ -619,7 +656,7 @@ pub async fn step_buyer(
         Ok(received) => {
             for message in received {
                 match run
-                    .on_message(message.incoming, &message.sender, backend, now)
+                    .on_message(message.incoming, &message.sender, &checked, now)
                     .await
                 {
                     Ok(outgoing) => {
@@ -646,7 +683,11 @@ pub async fn step_buyer(
             }
         }
     }
-    match run.tick(backend, now).await {
+    // Only now: a message of this step may have made the lease active, and its last share due.
+    let checked = checked.with_owed(run.state() == BuyerState::Active);
+    let ticked = run.tick(&checked, now).await;
+    report.problems.extend(checked.notes());
+    match ticked {
         Ok(outgoing) => {
             store.save_buyer(run)?;
             if !send_all(link, &outgoing, &mut report).await {
@@ -654,7 +695,7 @@ pub async fn step_buyer(
                 store.save_buyer(run)?;
             }
         }
-        Err(e) => report.problems.push(format!("node: {e}")),
+        Err(e) => report.node_error(&e),
     }
     if run.outcome_owed() {
         let done = match (link.outcomes.allows(run.announced()), run.outcome_event()) {

@@ -36,6 +36,7 @@
 use crate::stall::{Dial, Stall};
 use bipnip_ln::{ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
+use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
 use mostro_core::prelude::{Action, CantDoReason, Message};
 use mostro_core::ring::{Ring, RingTerms};
@@ -766,6 +767,16 @@ impl RingRun {
         &self.slashed
     }
 
+    /// The node (66 hex) our bond is paid to, in a ring with one: the instance's.
+    pub fn instance_node(&self) -> Option<&str> {
+        self.instance_node.as_deref()
+    }
+
+    /// The network the ring is on.
+    pub fn network(&self) -> Network {
+        self.terms.network
+    }
+
     /// Our bond payment, once the instance's invoice passed our checks.
     pub fn bond(&self) -> Option<&BondPayment> {
         self.bond.as_ref()
@@ -1244,6 +1255,8 @@ impl RingRun {
                 let (ring, keys) = self.checked_roster(now)?;
                 open.check(&ring, &keys)?;
                 self.state = RingState::Open;
+                // It can only have waited on its bond, and now every bond is locked.
+                self.waiting_on = None;
                 Ok(Vec::new())
             }
             (RingIncoming::EdgeOpened { edge, .. }, RingState::Open) => {
@@ -1333,8 +1346,9 @@ impl RingRun {
         let Some(bond) = &mut self.bond else {
             return Ok(());
         };
-        let failure = super::bond::pay_bond(backend, bond, self.terms.bond_sat).await?;
-        self.waiting_on = failure.map(|reason| format!("the bond payment failed: {reason}"));
+        let paid = super::bond::pay_bond(backend, bond, self.terms.bond_sat).await;
+        self.waiting_on = super::bond::waits_on(&paid);
+        paid?;
         Ok(())
     }
 
