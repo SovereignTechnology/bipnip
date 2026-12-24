@@ -8,7 +8,7 @@
 # from sha256-pinned releases, and runs the same programs across the two kinds:
 #
 #   1. `ln-conformance`, LND pays and Core Lightning is paid (alice -> carol): every payee-side
-#      step, hold invoices through the plugin and an invoice deleted by `autoclean` included;
+#      step, hold invoices through the plugin and invoices deleted by `autoclean` included;
 #   2. `ln-conformance`, Core Lightning pays and LND is paid (frank -> bob): every payer-side step;
 #   3. `lease-e2e`, an LND buyer and a Core Lightning seller (alice, carol);
 #   4. `lease-e2e`, a Core Lightning buyer and an LND seller (frank, bob).
@@ -185,14 +185,16 @@ print(next(c["channel_id"] for c in json.load(sys.stdin)["channels"]
 lc close "\$cid" 60 >/dev/null
 CLOSE
 chmod +x "$W/close-frank.sh"
-# A forget command for the conformance run: deletes carol's expired invoices, and fails if there was
-# none.
+# A forget command for the conformance run: deletes carol's paid and expired invoices, and fails if
+# there was none of either.
 cat > "$W/forget-carol.sh" <<FORGET
 #!/usr/bin/env bash
 set -euo pipefail
-"$(command -v lightning-cli)" --network=regtest --lightning-dir="$W/carol" autoclean-once expiredinvoices 1 |
-  python3 -c 'import json,sys
-sys.exit(json.load(sys.stdin)["autoclean"]["expiredinvoices"]["cleaned"] < 1)'
+for what in paidinvoices expiredinvoices; do
+  "$(command -v lightning-cli)" --network=regtest --lightning-dir="$W/carol" autoclean-once "\$what" 1 |
+    python3 -c 'import json,sys
+sys.exit(json.load(sys.stdin)["autoclean"][sys.argv[1]]["cleaned"] < 1)' "\$what"
+done
 FORGET
 chmod +x "$W/forget-carol.sh"
 A_BACKEND=lnd A_ADDR=https://127.0.0.1:${RPC[alice]} A_CERT=$W/alice/tls.cert A_MAC=$(mac alice) \
