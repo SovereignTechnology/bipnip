@@ -28,6 +28,9 @@ updates:
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "secp256k1"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # nostr-sdk's own websocket: the version it uses, or the agent does not build.
+      - dependency-name: "async-wsocket"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       # These must be the versions fedimint-tonic-lnd uses: our chain client gives its messages to the codec
       # that crate brings, and one TLS provider serves both. arti needs the same rustls.
       - dependency-name: "hyper-rustls"
