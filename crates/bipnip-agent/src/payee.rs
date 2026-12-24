@@ -11,8 +11,9 @@
 //! upfront and completion shares, and the bonds of leases and rings.
 //!
 //! It asks twice: for everything that names the node, whoever published it, and for what was
-//! published under each key that the node was bound to since the newest reason not to pay it,
-//! which nobody else can put anything in front of ([`crate::statements`]).
+//! published under each key that the node was bound to since the newest reason not to pay it, or
+//! at the start of a lease, which nobody else can put anything in front of
+//! ([`crate::statements`]).
 //!
 //! A payment held back is reported as one that failed ([`PaymentState::Failed`]), which is what
 //! it is: nothing left the wallet, and the run tries again at a later look. The relays are asked
@@ -330,8 +331,9 @@ impl<'a> PayeeCheck<'a> {
     }
 
     /// For a lease: `node` (66 hex) is the seller's, and was bound to `key` when the lease began.
-    /// It may be bound to another by now. That key is asked for whatever else is found, so that
-    /// a revocation published under it is not missed after a restart, when nothing is remembered.
+    /// It may be bound to another by now. That key is asked for as well, so that a revocation
+    /// published under it is not missed after a restart, when nothing is remembered, nor a new
+    /// binding while a revocation holds back what is owed.
     pub fn with_seller(mut self, key: Option<PublicKey>, node: String) -> Self {
         self.seller = key.map(|key| (key, node));
         self
@@ -379,16 +381,19 @@ impl<'a> PayeeCheck<'a> {
         };
         let half =
             |why: &str| format!("its node's binding statements could not all be read ({why})");
+        let seller = self.seller.as_ref().filter(|(_, theirs)| theirs == node);
         let (look, found) = Look::at(&self.client, node)
             .await
             .map_err(|e| format!("its node's binding could not be looked up ({e})"))?;
         let mut keys = match (hear(&found), &found.missing) {
             // It may be in what was not read.
             (Err(NONE_LISTED), Some(why)) => return Err(half(why)),
+            // What is owed waits only until the node is bound again, and that may show only under
+            // the key we know.
+            (Err(_), _) if wanted.unlisted && seller.is_some() => Vec::new(),
             (heard, _) => heard?,
         };
-        if let Some((key, theirs)) = &self.seller
-            && theirs == node
+        if let Some((key, _)) = seller
             && !keys.contains(key)
         {
             keys.push(*key);
@@ -592,7 +597,7 @@ mod tests {
     use super::*;
     use crate::lease::tests::{NOW, Node, World, secret};
     use crate::relay;
-    use crate::statements::tests::{Fake, Way, by, flood, junk};
+    use crate::statements::tests::{Fake, Finds, Way, by, flood, junk};
     use mostro_core::node_binding::KIND_NODE_BINDING;
 
     fn nodes() -> (Node, Node) {
@@ -1119,6 +1124,50 @@ mod tests {
         // That is what finds it: with no key, or another node's, nothing shows that it is there.
         let state = from_the_start(ours.id()).pay_invoice(&next, 10, 5).await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
+    }
+
+    /// The search by name of some relays can miss that a node is bound again. Its seller is owed the
+    /// last share all the same, so a lease asks for what the key of the take published while a
+    /// revocation holds that share back. Nothing else is paid by it: a newer revocation could be
+    /// missing in the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seller_bound_again_under_its_key_gets_what_it_is_owed() {
+        let (ours, theirs) = nodes();
+        let key = Keys::generate();
+        let relay = |action, at, finds| {
+            let event = event(&theirs, action, Network::Regtest, &key, &key, at);
+            let mut relay = Fake::holding(vec![(at, event.as_json())]);
+            relay.finds = finds;
+            relay.client()
+        };
+        let revoked = relay(Action::Revoke, NOW - 60, Finds::Its).await;
+        let again = relay(Action::Bind, NOW - 30, Finds::Nothing).await;
+        // Two steps of a run: one reads the revocation, the next one asks a relay that has the new
+        // binding.
+        let second = async |owed, node: String| {
+            let memory = HeldBack::default();
+            let invoice = theirs.add_invoice(1_000, 600, "").await.expect("invoice");
+            let step = |client: &Client, now| {
+                let held = memory.clone();
+                PayeeCheck::new(&ours, client.clone(), held, Network::Regtest, now)
+                    .with_owed(owed)
+                    .with_seller(Some(key.public_key()), node.clone())
+            };
+            let why = held(&step(&revoked, NOW), &invoice).await;
+            assert!(why.contains("revoked"), "{why}");
+            let paid = step(&again, NOW + HOLD_SECS);
+            let paid = paid.pay_invoice(&invoice, 10, 5).await;
+            paid.expect("an answer")
+        };
+        for (owed, node) in [(false, theirs.id()), (true, ours.id())] {
+            let PaymentState::Failed { reason } = second(owed, node).await else {
+                panic!("it was paid: {owed}");
+            };
+            assert!(reason.contains("revoked"), "{reason}");
+        }
+        assert_eq!(payments(&ours), 0);
+        let paid = second(true, theirs.id()).await;
+        assert!(matches!(paid, PaymentState::Succeeded { .. }), "{paid:?}");
     }
 
     /// What was read allows the payment, or shows no binding, but the relay stopped before it had

@@ -110,7 +110,9 @@ after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lea
   The same goes for a relay whose store fails without a word, or that gives notice of it and still sends
   something; one that sends nothing but the notice is asked again. The binding itself may be missing from
   such an answer too. An upfront share or a bond then waits until another relay shows it, even if a request
-  by key would: a revocation may be missing in the same way.
+  by key would: a revocation may be missing in the same way. A completion share that a revocation holds back
+  is owed, so for that one the agent still asks by the key its seller had at the take. When the new binding is
+  under another key, the share waits as well.
 - **What is out is not called back.** The upfront share is locked at the seller's node once it is paid,
   and the buyer's agent releases it when its own node has verified the channel, whatever the relays say by
   then.

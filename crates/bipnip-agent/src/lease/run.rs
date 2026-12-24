@@ -1714,7 +1714,8 @@ struct BuyerRecord {
     max_cltv_delta: u32,
     state: BuyerState,
     seller_trade: Option<String>,
-    /// Left out for a lease from before it was kept, which an agent from then can still read.
+    /// Left out once the lease has ended, and for one from before it was kept: an agent from then
+    /// reads only a record without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seller_key: Option<String>,
     channels_before: Vec<String>,
@@ -1751,6 +1752,9 @@ impl BuyerRun {
 
     /// The run as text, to store. The preimage is not in it.
     pub fn to_json(&self) -> Result<String, StoreError> {
+        // Of use only while something may be paid. What an ended lease holds, its channel, is to
+        // be found by the version before this one as well.
+        let seller_key = self.seller_key.filter(|_| !self.ended());
         stored_json(&BuyerRecord {
             version: RECORD_VERSION,
             instance: self.instance.to_hex(),
@@ -1762,7 +1766,7 @@ impl BuyerRun {
             max_cltv_delta: self.config.max_cltv_delta,
             state: self.state,
             seller_trade: self.seller_trade.map(|key| key.to_hex()),
-            seller_key: self.seller_key.map(|key| key.to_hex()),
+            seller_key: seller_key.map(|key| key.to_hex()),
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),

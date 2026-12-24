@@ -1723,6 +1723,10 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     now += 20;
     assert_eq!(step(&mut buyer, false, now).await, (String::new(), 3));
     assert_eq!(buyer.state(), BuyerState::Complete);
+    // The version before this one reads no record that has the seller's key. One of a lease that
+    // has ended leaves it out, so its channel is held there too.
+    assert!(buyer.seller_key().is_some());
+    assert!(!buyer.to_json().expect("json").contains("seller_key"));
 }
 
 /// An upfront invoice that our node could not pay in time is given up, and said to be, once the
