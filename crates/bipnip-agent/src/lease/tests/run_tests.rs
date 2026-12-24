@@ -324,6 +324,32 @@ impl Stage {
         );
     }
 
+    /// An active lease that the buyer saw run its length at [`NOW`], and the seller's bill for it,
+    /// which reached the buyer a minute later: right after a reorganisation had taken the lease
+    /// back below its length, and before a tick of the buyer's saw that.
+    async fn billed_after_a_reorg(&self) -> (SellerRun, BuyerRun) {
+        self.world.lock().expect("world").height = Some(10_000);
+        let (mut seller, mut buyer) = self.active().await;
+        self.age(&seller, 4_320);
+        buyer.tick(&self.buyer_node, NOW).await.expect("tick");
+        let bill = to_instance(seller.tick(&self.seller_node, NOW).await.expect("tick"));
+        self.age(&seller, 2);
+        let early = self.to_buyer_at(&mut buyer, &bill, NOW + 60).await;
+        assert!(matches!(early, Err(RunError::OutOfOrder(_))), "{early:?}");
+        (seller, buyer)
+    }
+
+    /// The time the buyer's signed outcome carries.
+    fn outcome_date(&self, buyer: &BuyerRun) -> u64 {
+        let event = buyer
+            .outcome_event()
+            .expect("owed")
+            .expect("valid")
+            .finalize(&self.buyer.identity)
+            .expect("signs");
+        event.created_at.as_secs()
+    }
+
     fn close_channels(&self) {
         self.world.lock().expect("world").channels.clear();
     }
@@ -1366,43 +1392,29 @@ async fn a_kept_completion_invoice_is_not_paid_while_a_reorg_holds_the_lease_bel
 #[tokio::test]
 async fn a_reorg_first_seen_when_a_bill_comes_in_takes_back_the_end_of_the_lease() {
     // The buyer looks at its node when a bill comes in, too. A reorganisation seen there first
-    // takes back the end the lease had, as one seen by a tick does (#137).
-    let billed_after_a_reorg = async || {
-        let stage = Stage::new(); // half the fee upfront, 4 320 blocks
-        stage.world.lock().expect("world").height = Some(10_000);
-        let (mut seller, mut buyer) = stage.active().await;
-        stage.age(&seller, 4_320);
-        buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
-        let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
-        stage.age(&seller, 2);
-        let early = stage.to_buyer_at(&mut buyer, &bill, NOW + 60).await;
-        assert!(matches!(early, Err(RunError::OutOfOrder(_))), "{early:?}");
-        (stage, seller, buyer)
-    };
-
-    // The channel closes before the next tick: the outcome is dated from that tick.
-    let (stage, seller, mut buyer) = billed_after_a_reorg().await;
+    // takes back the end the lease had, as one seen by a tick does (#137): here the channel
+    // closes before the next tick, and the outcome is dated from that tick.
+    let stage = Stage::new(); // half the fee upfront, 4 320 blocks
+    let (seller, mut buyer) = stage.billed_after_a_reorg().await;
     stage.close(&seller, bipnip_ln::Closer::Remote, None);
     buyer
         .tick(&stage.buyer_node, NOW + 120)
         .await
         .expect("tick");
     assert_eq!(buyer.state(), BuyerState::Closed);
-    let event = buyer
-        .outcome_event()
-        .expect("owed")
-        .expect("valid")
-        .finalize(&stage.buyer.identity)
-        .expect("signs");
     assert_eq!(
-        event.created_at.as_secs(),
+        stage.outcome_date(&buyer),
         NOW + 120,
         "dated from before the reorg"
     );
+}
 
-    // The lease has run its length again by the next tick: the seller has two weeks to bill it
-    // from then on, not from when it first seemed to have run.
-    let (stage, seller, mut buyer) = billed_after_a_reorg().await;
+#[tokio::test]
+async fn a_seller_has_two_weeks_to_bill_a_lease_from_when_it_ran_again() {
+    // As above (#137), but the lease has run its length again by the next tick: the wait for
+    // the bill starts then, not when the lease first seemed to have run.
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.billed_after_a_reorg().await;
     stage.age(&seller, 4_320);
     for (days, state) in [
         (14, BuyerState::Active),
@@ -1415,6 +1427,43 @@ async fn a_reorg_first_seen_when_a_bill_comes_in_takes_back_the_end_of_the_lease
             .expect("tick");
         assert_eq!(buyer.state(), state, "after {days} days");
     }
+}
+
+#[tokio::test]
+async fn a_lease_that_closed_early_keeps_its_end_while_a_payment_is_under_way() {
+    // The completion payment was out when a reorganisation took the lease back below its
+    // length, and then the channel closed: the lease ended there, however long the payment
+    // takes.
+    let stage = Stage::new();
+    stage.world.lock().expect("world").height = Some(10_000);
+    let (mut seller, mut buyer) = stage.active().await;
+    stage.age(&seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, PaymentState::InFlight);
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    for after in [120, 180] {
+        buyer
+            .tick(&stage.buyer_node, NOW + after)
+            .await
+            .expect("tick");
+        assert_eq!(buyer.state(), BuyerState::Active, "the payment is out");
+    }
+    let preimage = "00".repeat(32);
+    stage.set_payment(&hash, PaymentState::Succeeded { preimage });
+    buyer
+        .tick(&stage.buyer_node, NOW + 240)
+        .await
+        .expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    assert_eq!(
+        stage.outcome_date(&buyer),
+        NOW + 120,
+        "dated from a later look"
+    );
 }
 
 #[tokio::test]
