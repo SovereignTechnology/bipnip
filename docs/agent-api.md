@@ -103,9 +103,13 @@ A run that finished more than 30 days ago is put away: its files move into a `do
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
 
-Go back to an older agent only when no run is under way. It refuses the file of a run that holds something
-it does not know yet: it leaves that file as it is, does not step that run, and does not know which channel
-belongs to it.
+Go back to an older agent only when no run is under way and no ring is still owed a bond (its `owed_bond` is
+`owed` or `claimed`; until its outcome is published such a ring counts as `watching`). An older agent refuses
+the file of a run that holds something it does not know yet: it leaves that file as it is, does not step that
+run, and does not know which channel belongs to it.
+
+A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
+them. After that the run is over: a lease ends `canceled` with its `bond` still `owed`.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels
@@ -137,8 +141,9 @@ goes out only once the offer is allowed. An approval is spent after the node and
 before the grant is saved and the run starts. A request that fails earlier (the node is down, or no relay
 answers for an offer, a take, a join or a ring with a bond) stays parked: it can be approved again, or
 denied; an offer's node binding may be out by then. If the grant or the run cannot be saved after that,
-the approval is gone and the request must be asked again. A ring without a bond asks no relay first: it
-starts, and its offer goes out once a relay takes it.
+the approval is gone and the request must be asked again; a grant that was saved counts against the day's
+limits all the same. A ring without a bond asks no relay first: it starts, and its offer goes out once a
+relay takes it.
 
 A request is weighed by what it would do with the node's money: the whole fee of a lease it takes, the
 capacity of the channel it would open (for an offer, the largest capacity offered) and the fee rate its

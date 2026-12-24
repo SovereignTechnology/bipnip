@@ -2931,6 +2931,8 @@ async fn a_seller_stops_claiming_a_bond_after_the_claim_window() {
                 (seller.state(), seller.bond_status()),
                 (SellerState::Canceled, "owed")
             );
+            // An older agent reads the finished run again.
+            assert!(!seller.to_json().expect("json").contains("bond_owed_at"));
             // The lease is over without its fee: the buyer's upfront payment goes back.
             let world = stage.world.lock().expect("world");
             assert_eq!(
