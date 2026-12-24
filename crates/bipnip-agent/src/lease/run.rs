@@ -183,7 +183,8 @@ pub enum RunError {
     Step(LeaseStepError),
     /// The instance refused what we sent.
     Refused(Option<CantDoReason>),
-    /// Our node could not pay the upfront invoice; the reason is the node's.
+    /// Our node could not pay the upfront invoice, or did not say whether it did; the reason is
+    /// the node's.
     PaymentFailed(String),
     /// A preimage that came after the instance gave us the buyer's bond: the bond is the lease's
     /// outcome, so the upfront payment is not settled as well.
@@ -1624,6 +1625,8 @@ pub struct TakeRequest {
     /// The seller's node key (66 hex), from the order. The caller has checked the seller's
     /// binding.
     pub seller_node: String,
+    /// The Nostr key that binding is for.
+    pub seller_key: PublicKey,
     /// The network, from the order.
     pub network: Network,
     /// The terms, from the order at the capacity we want.
@@ -1658,6 +1661,9 @@ pub struct BuyerRun {
     lease: BuyerLease,
     state: BuyerState,
     seller_trade: Option<PublicKey>,
+    /// The Nostr key the seller's node was bound to at the take. A run stored before this was
+    /// kept has none.
+    seller_key: Option<PublicKey>,
     /// Funding outpoints of the channels our node already had with the seller at the take.
     channels_before: Vec<String>,
     outpoint: Option<String>,
@@ -1699,6 +1705,10 @@ struct BuyerRecord {
     max_cltv_delta: u32,
     state: BuyerState,
     seller_trade: Option<String>,
+    /// Left out once the lease has ended, and for one from before it was kept: an agent from then
+    /// reads only a record without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seller_key: Option<String>,
     channels_before: Vec<String>,
     outpoint: Option<String>,
     binding: String,
@@ -1733,6 +1743,9 @@ impl BuyerRun {
 
     /// The run as text, to store. The preimage is not in it.
     pub fn to_json(&self) -> Result<String, StoreError> {
+        // Of use only while something may be paid. What an ended lease holds, its channel, is to
+        // be found by the version before this one as well.
+        let seller_key = self.seller_key.filter(|_| !self.ended());
         stored_json(&BuyerRecord {
             version: RECORD_VERSION,
             instance: self.instance.to_hex(),
@@ -1744,6 +1757,7 @@ impl BuyerRun {
             max_cltv_delta: self.config.max_cltv_delta,
             state: self.state,
             seller_trade: self.seller_trade.map(|key| key.to_hex()),
+            seller_key: seller_key.map(|key| key.to_hex()),
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),
@@ -1797,6 +1811,7 @@ impl BuyerRun {
             lease,
             state,
             seller_trade,
+            seller_key: record.seller_key.as_deref().map(stored_key).transpose()?,
             channels_before: record.channels_before,
             outpoint: record.outpoint,
             waiting_on: None,
@@ -1855,6 +1870,7 @@ impl BuyerRun {
             lease,
             state: BuyerState::Taking,
             seller_trade: None,
+            seller_key: Some(request.seller_key),
             channels_before,
             outpoint: None,
             waiting_on: None,
@@ -1921,6 +1937,18 @@ impl BuyerRun {
         }
     }
 
+    /// The Nostr key the seller's node was bound to when we took the order, if that was kept.
+    pub fn seller_key(&self) -> Option<PublicKey> {
+        self.seller_key
+    }
+
+    /// The node (66 hex) our bond is paid to, when the order asks for one: the instance's.
+    pub fn instance_node(&self) -> Option<&str> {
+        self.bond_terms
+            .as_ref()
+            .map(|terms| terms.instance_node.as_str())
+    }
+
     /// The bond the order asks of us, in satoshi; 0 for none.
     pub fn bond_sat(&self) -> u64 {
         self.bond_terms.as_ref().map_or(0, |terms| terms.bond_sat)
@@ -1951,7 +1979,8 @@ impl BuyerRun {
         self.lease.contract()
     }
 
-    /// Why the channel the seller reported has not passed our node's check yet, if it has not.
+    /// What the run waits on, as it last looked: why a payment did not go out, or why the channel
+    /// the seller reported has not passed our node's check yet.
     pub fn waiting_on(&self) -> Option<&str> {
         self.waiting_on.as_deref()
     }
@@ -2096,7 +2125,21 @@ impl BuyerRun {
                     Ok(PaymentState::InFlight)
                 ) {
                     self.state = BuyerState::Paid;
+                    self.waiting_on = None;
                     return Ok(Vec::new());
+                }
+                // One that has expired cannot be paid any more, and the seller makes no other. It
+                // is given up once our node says that no payment of it is out.
+                let expires = Bolt11Invoice::from_str(&invoice.invoice).ok();
+                let expires = expires.and_then(|parsed| parsed.expires_at());
+                let hash = &self.lease.contract().payment_hash;
+                if expires.is_some_and(|at| at.as_secs() <= now)
+                    && let Ok(None | Some(PaymentState::Failed { .. })) =
+                        backend.payment_lookup(hash).await
+                {
+                    self.waiting_on =
+                        Some("the upfront invoice expired unpaid: the lease cannot go on".into());
+                    return Err(LeaseStepError::Invoice("it has expired".into()).into());
                 }
                 let paid = self
                     .lease
@@ -2106,11 +2149,23 @@ impl BuyerRun {
                         self.config.max_fee_msat,
                         self.config.max_cltv_delta,
                     )
-                    .await?;
+                    .await;
+                // It could not be made now, or whether it went out is not known: a node that is
+                // starting, or that stops while it pays, may call that a refusal. The invoice is
+                // looked at again: a payment that is out is found then, and paying again would
+                // not pay twice.
+                if let Err(LeaseStepError::Node(e)) = paid {
+                    let why = format!("our node gave an error for the upfront payment: {e}");
+                    self.waiting_on = Some(why);
+                    return Err(RunError::PaymentFailed(e.to_string()));
+                }
+                let paid = paid?;
                 if let PaymentState::Failed { reason } = paid {
+                    self.waiting_on = Some(format!("the upfront payment failed: {reason}"));
                     return Err(RunError::PaymentFailed(reason));
                 }
                 self.state = BuyerState::Paid;
+                self.waiting_on = None;
                 Ok(Vec::new())
             }
             (Incoming::ChannelOpened { channel, .. }, BuyerState::Paid) => {
@@ -2176,11 +2231,13 @@ impl BuyerRun {
             return Ok(Vec::new());
         }
         if self.state == BuyerState::Taking {
-            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms) {
-                let failure = bond::pay_bond(backend, bond, terms.bond_sat)
-                    .await
-                    .map_err(LeaseStepError::from)?;
-                self.waiting_on = failure.map(|why| format!("the bond payment failed: {why}"));
+            // Once it is out, what we wait on is no longer the bond's to say.
+            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms)
+                && !bond.sent
+            {
+                let paid = bond::pay_bond(backend, bond, terms.bond_sat).await;
+                self.waiting_on = bond::waits_on(&paid);
+                paid.map_err(LeaseStepError::from)?;
             }
             return Ok(Vec::new());
         }
@@ -2438,7 +2495,12 @@ impl BuyerRun {
             self.ended_at = None;
         }
         if let Some(kept) = self.completion.clone() {
-            return self.pay_completion(kept, backend, now).await;
+            let paid = self.pay_completion(kept, backend, now).await;
+            if let Err(RunError::Step(LeaseStepError::Node(e))) = &paid {
+                let why = format!("our node gave an error for the completion payment: {e}");
+                self.waiting_on = Some(why);
+            }
+            return paid;
         }
         if terms.completion_sat().map_err(LeaseStepError::from)? == 0 {
             if ran {

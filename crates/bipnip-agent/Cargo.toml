@@ -49,14 +49,19 @@ nostr = { version = "0.45.1", features = ["nip06"] }
 # Order ids in Mostro messages, and in the daemon's requests.
 uuid = { version = "1", features = ["serde"] }
 zeroize = "1"
-# `join_all`, to step every run of a round at once (#118). Already built for nostr-sdk.
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# `join_all`, to step every run of a round at once (#118), and to write to a websocket. Already
+# built for nostr-sdk.
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
+# nostr-sdk's websocket, for the name of its message type. The version it uses, or it does not build.
+async-wsocket = { version = "0.17", default-features = false }
 secp256k1 = "0.30"
 
 [dev-dependencies]
 # To sign test invoices.
 bitcoin = { version = "0.32", default-features = false, features = ["std", "secp-recovery"] }
 nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
+# A relay for the tests that answers as nostr-sdk's own does not. Already built for bipnip-webhost.
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true

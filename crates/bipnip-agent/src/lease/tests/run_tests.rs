@@ -9,9 +9,7 @@ use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::lease::LeaseContract;
 use mostro_core::lease_message::{LeaseInvoice, LeaseOffer, LeasePayload};
-use mostro_core::node_binding::{
-    Action as BindingAction, Network, SignedStatement, Statement, sign_ln_message,
-};
+use mostro_core::node_binding::{Action as BindingAction, Network};
 use mostro_core::prelude::{Action, CantDoReason, Message, Payload, Peer};
 use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
@@ -59,26 +57,10 @@ impl Agent {
 
 /// `node`'s binding of `identity`.
 fn binding(node: &Node, identity: &Keys) -> String {
-    let secret = secp256k1::SecretKey::from_slice(&node.secret.secret_bytes()).expect("key");
-    let node_key =
-        secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::signing_only(), &secret);
-    let statement = Statement::new(
-        BindingAction::Bind,
-        Network::Regtest,
-        &identity.public_key().to_hex(),
-        node_key,
-        NOW - 60,
-    )
-    .expect("statement");
-    let node_signature = sign_ln_message(statement.text().as_bytes(), &secret);
-    SignedStatement {
-        statement,
-        node_signature,
-    }
-    .to_event_builder()
-    .finalize(identity)
-    .expect("event")
-    .as_json()
+    node.says(BindingAction::Bind, Network::Regtest, identity, NOW - 60)
+        .finalize(identity)
+        .expect("event")
+        .as_json()
 }
 
 /// The one message an answer holds, which must be for the instance.
@@ -243,6 +225,7 @@ impl Stage {
             request_id: 2,
             trade_index: 8,
             seller_node: self.offer.seller_node.clone(),
+            seller_key: self.seller.identity.public_key(),
             network: Network::Regtest,
             terms: self.offer.terms_for(2_000_000).expect("terms"),
             binding: binding(&self.buyer_node, &self.buyer.identity),

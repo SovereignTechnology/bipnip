@@ -3,7 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use bipnip_ln::{HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState};
+use bipnip_ln::{
+    BackendError, HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState,
+};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::node_binding::{
@@ -1540,6 +1542,89 @@ async fn a_bond_is_paid_once_and_only_to_the_instances_node_for_the_rings_amount
             .is_empty()
     );
     assert_eq!(run.state(), RingState::Open);
+}
+
+/// A ring's bond waits while the instance's node is revoked or bound to another key, says why, and
+/// goes out once that node is bound to the instance again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bond_waits_for_the_binding_of_the_instances_node() {
+    use BindingAction::{Bind, Revoke};
+    use nostr_sdk::local_relay::MockRelay;
+
+    use crate::lease::link::Link;
+    use crate::payee::HOLD_SECS;
+    use crate::relay::{connected, publish};
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-payee-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let (run, member) = (&mut runs[0], &table.members[0]);
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 1).await;
+    table.deliver(run, 0, invoice).await.expect("bond invoice");
+    let mut link = Link::shared(
+        connected(&relays).await.expect("connect"),
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    let says = async |action, key: &Keys, at| {
+        let event = table.house.says(action, Network::Regtest, key, at);
+        let event = event.finalize(key).expect("sign");
+        publish(&event, &relays).await.expect("publish");
+    };
+
+    let another = Keys::generate();
+    says(Bind, &table.instance, NOW - 60).await;
+    let mut now = NOW;
+    for (action, key, at, why) in [
+        (Revoke, &table.instance, NOW - 50, "revoked"),
+        (Bind, &another, NOW - 40, "another key"),
+    ] {
+        says(action, key, at).await;
+        let report = step(run, &mut link, &member.node, &store, now).await;
+        let said = report.expect("step").problems;
+        assert!(said.iter().any(|line| line.contains(why)), "{said:?}");
+        assert!(run.waiting_on().is_some_and(|line| line.contains(why)));
+        assert_eq!((run.bond_status(), table.payments()), ("checked", 0));
+        now += 2 * HOLD_SECS + 20;
+    }
+    says(Bind, &table.instance, NOW - 30).await;
+    // An error of our own node is told once, with when the bond is tried again. The ring waits on
+    // that then, and no longer on the binding.
+    let error = BackendError::Unavailable("no answer".into());
+    table.world.lock().expect("world").pays_nothing = Some(Err(error));
+    let report = step(run, &mut link, &member.node, &store, now).await;
+    let said = report.expect("step").problems;
+    let once = said.len() == 1 && said[0].contains("no answer; next try in 5 s");
+    assert!(once && table.payments() == 0, "{said:?}");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("bond") && why.contains("no answer"), "{why}");
+    // The payment may be out all the same. A ring that opens then waits on it no longer.
+    let mut opened = RingRun::from_json(&run.to_json().expect("json")).expect("the stored run");
+    assert!(opened.tick(&member.node, now).await.is_err() && opened.waiting_on().is_some());
+    let open = RingIncoming::Open {
+        order_id: table.order_id,
+        open: table.open(&[0, 1, 2], &ring),
+    };
+    table.deliver(&mut opened, 0, open).await.expect("open");
+    assert_eq!(
+        (opened.state(), opened.waiting_on()),
+        (RingState::Open, None)
+    );
+    table.world.lock().expect("world").pays_nothing = None;
+    now += 20;
+    let report = step(run, &mut link, &member.node, &store, now).await;
+    assert_eq!(report.expect("step").problems, Vec::<String>::new());
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 1));
+    assert_eq!(run.waiting_on(), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

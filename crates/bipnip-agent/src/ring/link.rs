@@ -92,6 +92,10 @@ pub async fn step(
 ) -> Result<StepReport, StoreError> {
     run.set_held(store.held().clone());
     let mut report = StepReport::default();
+    // The bond, a ring's one payment, looks at the instance's binding first.
+    let checked = link
+        .check_payees(backend, run.network(), now)
+        .with_bond_to(run.instance(), run.instance_node());
     if !run.unsent().is_empty() {
         let owed = run.unsent().to_vec();
         let left = send_in_order(link, &owed, &mut report).await;
@@ -107,7 +111,7 @@ pub async fn step(
             for (id, incoming, sender) in received {
                 let identity = link.identity().clone();
                 match run
-                    .on_message(incoming, &sender, &identity, backend, now)
+                    .on_message(incoming, &sender, &identity, &checked, now)
                     .await
                 {
                     Ok(messages) => {
@@ -157,12 +161,14 @@ pub async fn step(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
-    match run.tick(backend, now).await {
+    let ticked = run.tick(&checked, now).await;
+    report.problems.extend(checked.notes());
+    match ticked {
         Ok(messages) => {
             store.save(run)?;
             send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
-        Err(e) => report.problems.push(format!("node: {e}")),
+        Err(e) => report.node_error(&e),
     }
     if run.outcome_owed() {
         let done = match (link.outcomes().allows(run.announced()), run.outcome_event()) {

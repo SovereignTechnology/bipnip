@@ -197,6 +197,7 @@ name = "bipnip-agent"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "async-wsocket",
  "bip39",
  "bipnip-ln",
  "futures-util",

@@ -622,10 +622,8 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert!(!relaying.is_finished(), "the stand-in instance stopped");
     relaying.abort();
 
-    // What each run did with its node is what it was granted, to the satoshi.
-    let grants = |agent: &Agent, prefix: &str| {
-        let store = PolicyStore::open(&agent.config.policy_dir()).expect("store");
-        let run = std::fs::read_dir(agent.config.leases_dir())
+    let stored = |agent: &Agent, prefix: &str| {
+        std::fs::read_dir(agent.config.leases_dir())
             .expect("leases")
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .find_map(|name| {
@@ -633,7 +631,26 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
                     .filter(|stem| stem.starts_with(prefix))
                     .map(str::to_string)
             })
-            .expect("the stored run");
+            .expect("the stored run")
+    };
+    // The buyer keeps the key that the seller's node was bound to when it took the order.
+    let taken = format!("{}.json", stored(&buyer, "buyer-"));
+    let taken = std::fs::read_to_string(buyer.config.leases_dir().join(taken)).expect("read");
+    let taken: Value = serde_json::from_str(&taken).expect("json");
+    let identity = Wallet::from_mnemonic(seller.mnemonic.clone())
+        .expect("wallet")
+        .liquidity()
+        .expect("identity");
+    assert_eq!(
+        taken["seller_key"],
+        json!(identity.public_key().to_hex()),
+        "the run's record"
+    );
+
+    // What each run did with its node is what it was granted, to the satoshi.
+    let grants = |agent: &Agent, prefix: &str| {
+        let store = PolicyStore::open(&agent.config.policy_dir()).expect("store");
+        let run = stored(agent, prefix);
         store.grant(&run).expect("read").expect("the run's grant")
     };
     let sold = grants(&seller, "seller-");
