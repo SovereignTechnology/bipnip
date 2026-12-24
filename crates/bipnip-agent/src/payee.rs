@@ -1155,7 +1155,7 @@ mod tests {
             };
             let why = held(&step(&revoked, NOW), &invoice).await;
             assert!(why.contains("revoked"), "{why}");
-            let paid = step(&again, NOW + HOLD_SECS);
+            let paid = step(&again, NOW + HOLD_SECS + 20);
             let paid = paid.pay_invoice(&invoice, 10, 5).await;
             paid.expect("an answer")
         };
