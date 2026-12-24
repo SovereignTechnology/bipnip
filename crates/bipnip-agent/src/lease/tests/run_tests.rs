@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use bipnip_ln::{HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState};
 use lightning_invoice::Bolt11Invoice;
-use mostro_core::bond::{MAX_BOND_CLTV_DELTA, payout_sat};
+use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::lease::LeaseContract;
 use mostro_core::lease_message::{LeaseInvoice, LeaseOffer, LeasePayload};
 use mostro_core::node_binding::{Action as BindingAction, Network};
@@ -1592,6 +1592,28 @@ async fn an_expired_completion_invoice_is_billed_again_until_the_seller_gives_up
 }
 
 #[tokio::test]
+async fn a_completion_invoice_our_node_may_have_deleted_as_paid_ends_the_lease_unsaid() {
+    // Billed again, the buyer could pay the share twice; called unpaid, a buyer who paid would be
+    // blamed in public.
+    let stage = Stage::new();
+    let (mut seller, _buyer) = stage.active().await;
+    let node = &stage.seller_node;
+    stage.age(&seller, 4_320);
+    let bill = seller.tick(node, NOW).await.expect("tick");
+    assert!(!bill.is_empty());
+    stage.world.lock().expect("world").forgets_old_invoices = true;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Completing, "still payable");
+
+    let later = NOW + 86_401;
+    stage.set_clock(later);
+    assert!(seller.tick(node, later).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Closed);
+    assert!(seller.outcome().is_none());
+    assert!(seller.finished());
+}
+
+#[tokio::test]
 async fn a_buyer_never_billed_ends_unbilled() {
     let stage = Stage::new();
     let (seller, mut buyer) = stage.active().await;
@@ -2832,30 +2854,93 @@ async fn a_preimage_after_the_bond_was_taken_is_not_settled_and_the_bond_ends_th
 
 #[tokio::test]
 async fn a_seller_claims_no_more_than_it_can_watch_until_a_claim_set_aside_expires() {
-    let (stage, _house) = bonded_stage();
-    let (mut seller, _buyer) = stage.opened().await;
-    let contract = seller.contract().expect("contract").clone();
-    let node = &stage.seller_node;
-    let (mut latest, _) = owed_a_bond(&stage, &mut seller).await;
-    // Eight claims refused one after another: each is set aside, and a new one goes out.
-    for _ in 0..7 {
+    // An old claim our node deleted may have been paid. Claimed again, it is for the instance to
+    // refuse: it pays a bond once.
+    for forgets_old_invoices in [false, true] {
+        let (stage, _house) = bonded_stage();
+        let (mut seller, _buyer) = stage.opened().await;
+        stage.world.lock().expect("world").forgets_old_invoices = forgets_old_invoices;
+        let contract = seller.contract().expect("contract").clone();
+        let node = &stage.seller_node;
+        let (mut latest, _) = owed_a_bond(&stage, &mut seller).await;
+        // Eight claims refused one after another: each is set aside, and a new one goes out.
+        for _ in 0..7 {
+            let _ = stage
+                .to_seller(&mut seller, &refusal_of(&stage, &latest))
+                .await;
+            let out = next_claim(&mut seller, node).await.expect("claimed again");
+            latest = claimed(out, &contract.id());
+        }
         let _ = stage
             .to_seller(&mut seller, &refusal_of(&stage, &latest))
             .await;
-        let out = next_claim(&mut seller, node).await.expect("claimed again");
-        latest = claimed(out, &contract.id());
+        // Eight set aside, each still payable: no ninth claim, however long the seller waits.
+        assert!(next_claim(&mut seller, node).await.is_none());
+        // Once they expire, they are forgotten and the seller claims again; and again once that
+        // claim expired.
+        for hours in 1..3 {
+            stage.set_clock(NOW + hours * 3_601);
+            let out = next_claim(&mut seller, node)
+                .await
+                .expect("claimed once they expired");
+            claimed(out, &contract.id());
+        }
     }
-    let _ = stage
-        .to_seller(&mut seller, &refusal_of(&stage, &latest))
-        .await;
-    // Eight set aside, each still payable: no ninth claim, however long the seller waits.
-    assert!(next_claim(&mut seller, node).await.is_none());
-    // Once they expire, they are forgotten and the seller claims again.
-    stage.set_clock(NOW + 3_601);
-    let out = next_claim(&mut seller, node)
-        .await
-        .expect("claimed once they expired");
-    claimed(out, &contract.id());
+}
+
+#[tokio::test]
+async fn a_seller_stops_claiming_a_bond_after_the_claim_window() {
+    // The instance keeps a bond nobody claimed in time, and refuses every claim after that. Also on
+    // a node that deletes old invoices, which cannot say whether a claim was paid.
+    for forgets_old_invoices in [false, true] {
+        for refused in [false, true] {
+            let (stage, _house) = bonded_stage();
+            let (mut seller, _buyer) = stage.opened().await;
+            stage.world.lock().expect("world").forgets_old_invoices = forgets_old_invoices;
+            let contract = seller.contract().expect("contract").clone();
+            let node = &stage.seller_node;
+            owed_a_bond(&stage, &mut seller).await;
+
+            // The first claim expires. While there is time another one goes out.
+            let end = NOW + BOND_CLAIM_WINDOW_SECS;
+            stage.set_clock(end - 60);
+            assert!(seller.tick(node, end - 60).await.expect("tick").is_empty());
+            let out = seller.tick(node, end - 60).await.expect("tick");
+            let last = claimed(out, &contract.id());
+            if refused {
+                let _ = stage
+                    .to_seller(&mut seller, &refusal_of(&stage, &last))
+                    .await;
+            }
+
+            // The time passes while that one may still be paid: the seller waits for it, also across
+            // a restart, and makes no other.
+            stage.set_clock(end + 60);
+            let mut seller =
+                SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+            for _ in 0..100 {
+                assert!(seller.tick(node, end + 60).await.expect("tick").is_empty());
+            }
+            assert!(!seller.finished());
+            stage.set_clock(end + 3_600);
+            for _ in 0..2 {
+                let out = seller.tick(node, end + 3_600).await.expect("tick");
+                assert!(out.is_empty(), "no claim after the time for it");
+            }
+            assert_eq!(
+                (seller.state(), seller.bond_status()),
+                (SellerState::Canceled, "owed")
+            );
+            // An older agent reads the finished run again.
+            assert!(!seller.to_json().expect("json").contains("bond_owed_at"));
+            // The lease is over without its fee: the buyer's upfront payment goes back.
+            let world = stage.world.lock().expect("world");
+            assert_eq!(
+                world.invoices.get(&contract.payment_hash),
+                Some(&HoldState::Canceled)
+            );
+        }
+    }
 }
 
 /// The seller's next bond claim within a hundred looks at its node, if it makes one.

@@ -63,7 +63,7 @@ use std::str::FromStr;
 
 use bipnip_ln::{HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
 use lightning_invoice::Bolt11Invoice;
-use mostro_core::bond::payout_sat;
+use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::lease::{LeaseContract, LeaseTerms};
 use mostro_core::lease_message::{LeaseInvoice, LeaseOffer};
 use mostro_core::node_binding::Network;
@@ -86,9 +86,6 @@ use crate::ring::bond::{self, BondClaim, BondPayment};
 const CLAIM_INVOICE_EXPIRY_SECS: u32 = 3_600;
 /// How many looks at the node a seller waits before claiming again after a refused claim.
 const CLAIM_RETRY_TICKS: u32 = 12;
-/// Most claims set aside on a refusal and still watched; each expires within
-/// [`CLAIM_INVOICE_EXPIRY_SECS`].
-const MAX_SET_ASIDE_CLAIMS: usize = 8;
 
 /// How long a seller waits before it sends what its state owes the instance again, while the
 /// lease has not moved on: the first wait, doubled after each repeat up to
@@ -322,7 +319,7 @@ pub enum SellerState {
     /// The lease ran its length, and the completion share, if any, is paid.
     Complete,
     /// The channel was gone before the lease had run its length (or our node cannot tell when it
-    /// closed): nothing more is billed.
+    /// closed, or whether the completion share was paid): nothing more is billed.
     Closed,
     /// The lease ran its length and the completion share was never paid, though billed.
     Unpaid,
@@ -364,6 +361,9 @@ pub struct SellerRun {
     completion_invoice: Option<String>,
     /// True once the instance said the buyer's bond was taken and is owed to us.
     bond_owed: bool,
+    /// When we first looked at our node knowing that, unix seconds: we claim for
+    /// [`BOND_CLAIM_WINDOW_SECS`] from then.
+    bond_owed_at: Option<u64>,
     /// Our invoice for that bond.
     bond_claim: Option<BondClaim>,
     /// Earlier claims set aside on a refusal, still payable until they expire: the instance may
@@ -419,6 +419,8 @@ struct SellerRecord {
     completion_invoice: Option<String>,
     #[serde(default)]
     bond_owed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bond_owed_at: Option<u64>,
     #[serde(default)]
     bond_claim: Option<BondClaim>,
     #[serde(default)]
@@ -497,6 +499,7 @@ impl SellerRun {
             invoice: None,
             completion_invoice: None,
             bond_owed: false,
+            bond_owed_at: None,
             bond_claim: None,
             set_aside_claims: Vec::new(),
             claim_wait_ticks: 0,
@@ -544,6 +547,8 @@ impl SellerRun {
             invoice: self.invoice.clone(),
             completion_invoice: self.completion_invoice.clone(),
             bond_owed: self.bond_owed,
+            // A run that is over does not need it, and an older agent does not know it.
+            bond_owed_at: self.bond_owed_at.filter(|_| !self.ended()),
             bond_claim: self.bond_claim.clone(),
             set_aside_claims: self.set_aside_claims.clone(),
             claim_wait_ticks: self.claim_wait_ticks,
@@ -630,6 +635,7 @@ impl SellerRun {
             invoice: record.invoice,
             completion_invoice: record.completion_invoice,
             bond_owed: record.bond_owed,
+            bond_owed_at: record.bond_owed_at,
             bond_claim: record.bond_claim,
             set_aside_claims: record.set_aside_claims,
             claim_wait_ticks: record.claim_wait_ticks,
@@ -914,7 +920,7 @@ impl SellerRun {
 
     /// How this lease ended, as a signed outcome states it, once it has: kept (it ran its
     /// length), closed early, or unpaid. `None` while it runs, and for a lease that ended any
-    /// other way (canceled, or gone with our node unable to tell when).
+    /// other way (canceled, or closed with our node unable to tell how).
     pub fn outcome(&self) -> Option<Outcome> {
         let contract = self.contract()?;
         let result = match self.state {
@@ -1345,7 +1351,7 @@ impl SellerRun {
                     }
                 }
                 if self.bond_owed {
-                    return self.claim_bond(&lease, order_id, backend).await;
+                    return self.claim_bond(&lease, order_id, backend, now).await;
                 }
                 // The buyer's node may drop the connection to set a stalled channel up again, and
                 // only we know where to dial (#92).
@@ -1366,37 +1372,28 @@ impl SellerRun {
     /// Claims the buyer's bond the instance said we are owed: an invoice on our own node for
     /// exactly the payout, sent to the instance and watched on our node. Once it is paid, the
     /// buyer's upfront payment, still locked at our node, is given back and the lease is over:
-    /// we are paid the bond or the fee, never both. An invoice our node let expire is replaced.
+    /// we are paid the bond or the fee, never both. An invoice our node let expire is replaced, for
+    /// [`BOND_CLAIM_WINDOW_SECS`]: after that the instance keeps the bond and refuses every claim, so
+    /// the lease is over without it.
     async fn claim_bond(
         &mut self,
         lease: &SellerLease,
         order_id: Uuid,
         backend: &dyn LightningBackend,
+        now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
+        let owed_at = *self.bond_owed_at.get_or_insert(now);
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
-        // it were the current one. One that expired can no longer be paid and is forgotten.
-        let mut index = 0;
-        while let Some(claim) = self.set_aside_claims.get(index).cloned() {
-            let seen = backend
-                .invoice_state(&claim.invoice)
-                .await
-                .map_err(LeaseStepError::from)?;
-            match seen {
-                InvoiceStatus::Paid => {
-                    lease.cancel(backend).await?;
-                    self.bond_claim = Some(BondClaim {
-                        paid: true,
-                        ..claim
-                    });
-                    self.set_aside_claims.clear();
-                    self.state = SellerState::Canceled;
-                    return Ok(Vec::new());
-                }
-                InvoiceStatus::Expired => {
-                    self.set_aside_claims.remove(index);
-                }
-                InvoiceStatus::Unpaid => index += 1,
-            }
+        // it were the current one.
+        let paid = bond::paid_after_refusal(backend, &mut self.set_aside_claims)
+            .await
+            .map_err(LeaseStepError::from)?;
+        if let Some(claim) = paid {
+            lease.cancel(backend).await?;
+            self.bond_claim = Some(claim);
+            self.set_aside_claims.clear();
+            self.state = SellerState::Canceled;
+            return Ok(Vec::new());
         }
         if let Some(claim) = self.bond_claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer.
@@ -1413,8 +1410,16 @@ impl SellerRun {
                     });
                     self.state = SellerState::Canceled;
                 }
-                InvoiceStatus::Expired => self.bond_claim = None,
+                InvoiceStatus::Expired | InvoiceStatus::Unknown => self.bond_claim = None,
                 InvoiceStatus::Unpaid => {}
+            }
+            return Ok(Vec::new());
+        }
+        if now >= owed_at.saturating_add(BOND_CLAIM_WINDOW_SECS) {
+            // No new claim. One set aside may still be paid, until it expires.
+            if self.set_aside_claims.is_empty() {
+                lease.cancel(backend).await?;
+                self.state = SellerState::Canceled;
             }
             return Ok(Vec::new());
         }
@@ -1424,7 +1429,7 @@ impl SellerRun {
         }
         // With as many claims set aside as we watch, the next waits until one of them expires:
         // every invoice that may still be paid stays watched.
-        if self.set_aside_claims.len() >= MAX_SET_ASIDE_CLAIMS {
+        if self.set_aside_claims.len() >= bond::MAX_SET_ASIDE_CLAIMS {
             return Ok(Vec::new());
         }
         let amount_msat = payout_sat(self.offer.bond_sat).saturating_mul(1_000);
@@ -1515,7 +1520,8 @@ impl SellerRun {
 
     /// Follows the completion invoice on our node: paid, the lease is complete. One that expired
     /// unpaid is replaced, up to [`MAX_COMPLETION_INVOICES`] and for
-    /// [`COMPLETION_BILLING_SECS`] after the lease ended; after that the share is unpaid.
+    /// [`COMPLETION_BILLING_SECS`] after the lease ended; after that the share is unpaid. When our
+    /// node cannot tell whether it was paid, the lease is over with nothing said about it.
     async fn collect(
         &mut self,
         lease: &SellerLease,
@@ -1537,6 +1543,12 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             InvoiceStatus::Unpaid => Ok(Vec::new()),
+            // It may have been paid. Billed again, the share could be paid twice.
+            InvoiceStatus::Unknown => {
+                self.ended_at.get_or_insert(now);
+                self.state = SellerState::Closed;
+                Ok(Vec::new())
+            }
             InvoiceStatus::Expired => {
                 let ended_at = *self.ended_at.get_or_insert(now);
                 if self.completion_issued >= MAX_COMPLETION_INVOICES

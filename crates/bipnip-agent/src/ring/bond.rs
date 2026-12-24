@@ -19,7 +19,7 @@
 
 use std::str::FromStr;
 
-use bipnip_ln::{BackendError, LightningBackend, PaymentState};
+use bipnip_ln::{BackendError, InvoiceStatus, LightningBackend, PaymentState};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{MAX_BOND_CLTV_DELTA, routing_reserve_sat};
 use mostro_core::node_binding::Network;
@@ -50,7 +50,8 @@ pub struct BondClaim {
     pub invoice: String,
     /// Its payment hash, 64 hex.
     pub payment_hash: String,
-    /// Unix seconds after which it can no longer be paid; 0 when the caller keeps no clock.
+    /// Unix seconds, by our count, after which it can no longer be paid; 0 when the caller keeps
+    /// no clock. For the record: a claim ends when our node says it was paid or expired.
     pub expires_at: u64,
     /// True once our node shows it paid.
     pub paid: bool,
@@ -58,6 +59,36 @@ pub struct BondClaim {
     /// None for a claim stored before claims had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<u64>,
+}
+
+/// Most claims set aside on a refusal and still watched: each expires within the hour its invoice
+/// is good for.
+pub(crate) const MAX_SET_ASIDE_CLAIMS: usize = 8;
+
+/// Looks on our node at the claims set aside on a refusal. The instance may refuse a claim and pay
+/// it all the same, or a refusal may cross the payment (#75): the one that was paid is returned,
+/// marked so. One that expired can no longer be paid and is forgotten, also when our node cannot
+/// say whether it was paid: the instance pays a bond once.
+pub(crate) async fn paid_after_refusal(
+    backend: &dyn LightningBackend,
+    set_aside: &mut Vec<BondClaim>,
+) -> Result<Option<BondClaim>, BackendError> {
+    let mut index = 0;
+    while let Some(claim) = set_aside.get(index) {
+        match backend.invoice_state(&claim.invoice).await? {
+            InvoiceStatus::Paid => {
+                return Ok(Some(BondClaim {
+                    paid: true,
+                    ..claim.clone()
+                }));
+            }
+            InvoiceStatus::Expired | InvoiceStatus::Unknown => {
+                set_aside.remove(index);
+            }
+            InvoiceStatus::Unpaid => index += 1,
+        }
+    }
+    Ok(None)
 }
 
 /// Checks the instance's invoice for a bond of `bond_sat` on `network`. `instance_node` is the

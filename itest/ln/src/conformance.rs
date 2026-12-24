@@ -16,6 +16,9 @@
 //! With `CLOSE` set (a command that closes, from A's side, the channel whose funding outpoint is
 //! its first argument; the second is B's node key), the run also opens a second, small channel,
 //! closes it, and checks that both ends know it closed and by whom.
+//!
+//! With `FORGET` set (a command that deletes B's paid and expired invoices), the run also asks for
+//! two that B's node no longer has, one of them paid.
 
 use std::future::Future;
 use std::path::Path;
@@ -54,7 +57,9 @@ fn step(name: &str) {
 /// Runs `act` (a reconnect and what follows it) while both sides' views of the channel funded at
 /// `outpoint` are read every 10 ms, and requires one of them to show it not active before
 /// `act`'s answer counts: a reconnect that dropped nothing fails here, however fast a backend
-/// dials again (CodeRabbit on #96). An `act` that fails is answered at once.
+/// dials again (CodeRabbit on #96). Each side is read on its own: the channel can be down for only
+/// 100 ms, on one side, and the other side's answer can take as long. An `act` that fails is
+/// answered at once.
 async fn drops(
     a: &dyn LightningBackend,
     a_key: &str,
@@ -65,20 +70,18 @@ async fn drops(
 ) -> Result<(), BackendError> {
     let seen = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
-    let watch = async {
-        let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let watch = async |node: &dyn LightningBackend, peer: &str| {
         while !seen.load(Ordering::Relaxed)
             && !failed.load(Ordering::Relaxed)
             && Instant::now() < deadline
         {
-            for (node, peer) in [(a, b_key), (b, a_key)] {
-                let down = node.channels_with(peer).await.is_ok_and(|c| {
-                    c.iter()
-                        .any(|c| c.funding_outpoint == outpoint && !c.active)
-                });
-                if down {
-                    seen.store(true, Ordering::Relaxed);
-                }
+            let down = node.channels_with(peer).await.is_ok_and(|c| {
+                c.iter()
+                    .any(|c| c.funding_outpoint == outpoint && !c.active)
+            });
+            if down {
+                seen.store(true, Ordering::Relaxed);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -90,7 +93,7 @@ async fn drops(
         }
         done
     };
-    let ((), done) = tokio::join!(watch, run);
+    let ((), (), done) = tokio::join!(watch(a, b_key), watch(b, a_key), run);
     if done.is_ok() {
         assert!(
             seen.load(Ordering::Relaxed),
@@ -574,6 +577,37 @@ async fn main() {
         b.invoice_state(&brief).await.expect("invoice state"),
         InvoiceStatus::Expired
     );
+    if let Ok(command) = std::env::var("FORGET") {
+        step("invoice_state: an old invoice the node no longer has may have been paid");
+        let settled = b
+            .add_invoice(1_000, 45, "bipnip-ln conformance: paid, then deleted")
+            .await
+            .expect("invoice");
+        let paid = a.pay_invoice(&settled, 10_000, 30).await.expect("pay");
+        assert!(matches!(paid, PaymentState::Succeeded { .. }), "{paid:?}");
+        until("the payee sees that invoice paid", 30, || async {
+            b.invoice_state(&settled).await == Ok(InvoiceStatus::Paid)
+        })
+        .await;
+        // The command deletes what is more than a second old.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let done = Command::new("bash").arg(command).status();
+        assert!(done.is_ok_and(|s| s.success()), "no invoice was deleted");
+        assert_eq!(
+            b.invoice_state(&brief).await.expect("invoice state"),
+            InvoiceStatus::Unknown
+        );
+        // The paid one is gone before its own expiry, when it could still be open: an error, never
+        // "unpaid". After that nobody can say.
+        let early = b.invoice_state(&settled).await;
+        assert!(matches!(early, Err(BackendError::Rejected(_))), "{early:?}");
+        until(
+            "the deleted paid invoice is past its expiry",
+            60,
+            || async { b.invoice_state(&settled).await == Ok(InvoiceStatus::Unknown) },
+        )
+        .await;
+    }
 
     step("payment_lookup: the payer has the payment, the payee and a stranger's hash have none");
     let hash = payment_hash_of(&invoice).expect("payment hash");
