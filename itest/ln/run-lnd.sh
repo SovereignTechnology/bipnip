@@ -83,7 +83,7 @@ synced() { [ "$(lnc "$1" getinfo | jget synced_to_chain)" = "True" ]; }
 for n in alice bob; do wait_until 120 synced "$n" || { log "$n did not sync"; tail -20 "$W/$n/lnd.log"; exit 1; }; done
 
 log "fund the payer"
-$BCLI -rpcwallet=miner sendtoaddress "$(lnc alice newaddress p2wkh | jget address)" 5 >/dev/null
+for sum in 5 1; do $BCLI -rpcwallet=miner sendtoaddress "$(lnc alice newaddress p2wkh | jget address)" "$sum" >/dev/null; done  # two coins: it opens a second channel beside an unconfirmed one
 $BCLI generatetoaddress 6 "$MADDR" >/dev/null
 funded() { [ "$(lnc alice walletbalance | jget confirmed_balance)" -gt 0 ]; }
 wait_until 60 funded
