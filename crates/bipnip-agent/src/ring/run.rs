@@ -1396,6 +1396,8 @@ impl RingRun {
                         paid: true,
                         ..claim
                     });
+                    // The instance pays a bond once.
+                    self.set_aside_claims.clear();
                     self.waiting_on = None;
                 }
                 InvoiceStatus::Expired | InvoiceStatus::Unknown => self.claim = None,

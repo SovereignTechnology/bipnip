@@ -109,7 +109,8 @@ the file of a run that holds something it does not know yet: it leaves that file
 run, and does not know which channel belongs to it.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
-them. After that the run is over: a lease ends `canceled` with its `bond` still `owed`.
+them. After that no new claim goes out. One that may still be paid is watched until its invoice expires,
+within the hour, and then the run is over: a lease ends `canceled` with its `bond` still `owed`.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels

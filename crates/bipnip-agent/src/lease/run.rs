@@ -1383,17 +1383,19 @@ impl SellerRun {
         now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
         let owed_at = *self.bond_owed_at.get_or_insert(now);
+        // Paid already, and only giving the upfront payment back failed. Our node is not asked for
+        // that claim again: it may have deleted the paid invoice since.
+        if self.bond_claim.as_ref().is_some_and(|claim| claim.paid) {
+            return self.end_paid(lease, backend).await;
+        }
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
         // it were the current one.
         let paid = bond::paid_after_refusal(backend, &mut self.set_aside_claims)
             .await
             .map_err(LeaseStepError::from)?;
         if let Some(claim) = paid {
-            lease.cancel(backend).await?;
             self.bond_claim = Some(claim);
-            self.set_aside_claims.clear();
-            self.state = SellerState::Canceled;
-            return Ok(Vec::new());
+            return self.end_paid(lease, backend).await;
         }
         if let Some(claim) = self.bond_claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer.
@@ -1403,12 +1405,11 @@ impl SellerRun {
                 .map_err(LeaseStepError::from)?;
             match seen {
                 InvoiceStatus::Paid => {
-                    lease.cancel(backend).await?;
                     self.bond_claim = Some(BondClaim {
                         paid: true,
                         ..claim
                     });
-                    self.state = SellerState::Canceled;
+                    return self.end_paid(lease, backend).await;
                 }
                 InvoiceStatus::Expired | InvoiceStatus::Unknown => self.bond_claim = None,
                 InvoiceStatus::Unpaid => {}
@@ -1454,6 +1455,19 @@ impl SellerRun {
             bolt11,
             request_id,
         ))])
+    }
+
+    /// The bond is paid, and the claim says so: gives the buyer's upfront payment back, which ends
+    /// the lease. The instance pays a bond once, so the claims set aside are over too.
+    async fn end_paid(
+        &mut self,
+        lease: &SellerLease,
+        backend: &dyn LightningBackend,
+    ) -> Result<Vec<Outgoing>, RunError> {
+        self.set_aside_claims.clear();
+        lease.cancel(backend).await?;
+        self.state = SellerState::Canceled;
+        Ok(Vec::new())
     }
 
     /// Watches the leased channel on our node. Once the lease has run its length: bills the

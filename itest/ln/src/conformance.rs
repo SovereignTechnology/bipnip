@@ -580,7 +580,7 @@ async fn main() {
     if let Ok(command) = std::env::var("FORGET") {
         step("invoice_state: an old invoice the node no longer has may have been paid");
         let settled = b
-            .add_invoice(1_000, 45, "bipnip-ln conformance: paid, then deleted")
+            .add_invoice(1_000, 90, "bipnip-ln conformance: paid, then deleted")
             .await
             .expect("invoice");
         let paid = a.pay_invoice(&settled, 10_000, 30).await.expect("pay");
@@ -603,7 +603,7 @@ async fn main() {
         assert!(matches!(early, Err(BackendError::Rejected(_))), "{early:?}");
         until(
             "the deleted paid invoice is past its expiry",
-            60,
+            120,
             || async { b.invoice_state(&settled).await == Ok(InvoiceStatus::Unknown) },
         )
         .await;
