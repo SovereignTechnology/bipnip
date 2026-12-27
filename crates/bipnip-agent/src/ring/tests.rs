@@ -3443,18 +3443,12 @@ async fn the_wait_after_a_refused_ring_open_starts_at_the_refusal() {
     let table = Table::new(3);
     let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
     let node = &table.members[1].node;
+    let takes = |time| table.world.lock().expect("world").channel_lists_take = time;
     table.world.lock().expect("world").refuse_opens = 1;
-    let (taken, wait_taken) = std::sync::mpsc::channel();
-    let world = table.world.clone();
-    let slow = std::thread::spawn(move || {
-        let _busy = world.lock().expect("world");
-        taken.send(()).expect("taken");
-        std::thread::sleep(std::time::Duration::from_millis(1_100));
-    });
-    wait_taken.recv().expect("taken");
+    takes(std::time::Duration::from_secs(1));
     let start = NOW + 10;
     assert!(runs[1].tick(node, start).await.is_err(), "refused");
-    slow.join().expect("slow");
+    takes(std::time::Duration::ZERO);
 
     let out = runs[1].tick(node, start + 30).await.expect("waiting");
     assert!(out.is_empty(), "{out:?}");
