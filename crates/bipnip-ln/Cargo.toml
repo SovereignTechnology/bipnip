@@ -35,7 +35,7 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = ["http
 rustls-pemfile = { version = "1.0.4", optional = true }
 bitcoin = { version = "0.32", default-features = false, features = ["std"], optional = true }
 # Core Lightning's own JSON-RPC client (the socket lightning-cli uses).
-cln-rpc = { version = "0.7", optional = true }
+cln-rpc = { version = "0.8", optional = true }
 serde_json = { version = "1", optional = true }
 # LDK Server's own client, at the revision the harness builds the server from. Not on crates.io.
 ldk-server-client = { git = "https://github.com/lightningdevkit/ldk-server", rev = "d7e7a2e708664af922c53c786ad6a5df622f5dd8", optional = true }
