@@ -2841,6 +2841,19 @@ async fn a_claim_the_node_gives_no_answer_about_does_not_hold_up_the_others() {
         }
         assert!(seller.tick(node, NOW).await.is_err());
         assert!(seller.to_json().expect("json").contains(&first));
+        if refused_again {
+            // After its wait a third claim goes out, for an invoice and under a request id of its
+            // own.
+            let mut out = Vec::new();
+            for _ in 0..100 {
+                if let Ok(claim) = seller.tick(node, NOW).await {
+                    out = claim;
+                    break;
+                }
+            }
+            let third = claimed(out, &contract.id());
+            assert!(third != first && third != payout);
+        }
 
         house.pay_invoice(&payout, 0, 0).await.expect("the payout");
         assert!(seller.tick(node, NOW).await.expect("tick").is_empty());

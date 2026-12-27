@@ -2040,7 +2040,16 @@ async fn a_refused_claim_the_node_gives_no_answer_about_does_not_hold_up_the_oth
         // While the second is out there is nothing to send, and the owner hears that the node gave
         // no answer. Once it is refused, a third goes out.
         let look = run.tick(node, NOW + 70).await;
-        assert_eq!(look.is_err(), !refused_again);
+        if refused_again {
+            let third = look.expect("the third claim");
+            let invoice = claimed_invoice(&third, &ring);
+            assert!(invoice != lost && invoice != payout);
+            let request_id = |claim: &[Message]| claim[0].get_inner_message_kind().request_id;
+            assert_ne!(request_id(&third), request_id(&first));
+            assert_ne!(request_id(&third), request_id(&second));
+        } else {
+            assert!(look.is_err());
+        }
         assert!(run.to_json().expect("json").contains(&lost));
 
         let paid = table.house.pay_invoice(&payout, 0, 0).await;
@@ -2049,6 +2058,56 @@ async fn a_refused_claim_the_node_gives_no_answer_about_does_not_hold_up_the_oth
         assert_eq!(run.owed_status(), "paid");
         assert!(run.ended());
     }
+}
+
+/// A look that ends with an error may have learned something first, here that the current claim
+/// expired: that is stored, so a restart does not begin again before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_ring_learned_before_its_node_failed_is_stored() {
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+    use nostr_sdk::local_relay::MockRelay;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-learned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
+    let member = &table.members[0];
+    let first = run.tick(&member.node, NOW).await.expect("tick");
+    let _ = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+    let second = run.tick(&member.node, NOW + 61).await.expect("tick");
+    let second = claimed_invoice(&second, &ring);
+    assert_eq!(run.claim().expect("a claim").invoice, second);
+    store.save(&run).expect("save");
+
+    let relay = MockRelay::run().await.expect("relay");
+    let mut link = Link::connect(
+        &[relay.url().await.to_string()],
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    {
+        let mut world = table.world.lock().expect("world");
+        let lost = claimed_invoice(&first, &ring);
+        world.unanswered_invoices.insert(lost);
+        world.clock = Some(NOW + 4_000);
+    }
+    let report = step(&mut run, &mut link, &member.node, &store, NOW + 4_000).await;
+    let problems = report.expect("step").problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let stored = store.load().expect("load").runs.remove(0);
+    assert!(
+        stored.claim().is_none(),
+        "the expired claim is still stored"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
