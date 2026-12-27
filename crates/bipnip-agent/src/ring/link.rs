@@ -172,7 +172,7 @@ pub async fn step(
             // What it learned before the node failed is kept: that a bond claim expired, say. A
             // channel report such a look made and did not send is not on record as sent, so the
             // next step sends it.
-            store.save(run)?;
+            store.save(run).map_err(|save| save.after_node_error(&e))?;
             report.node_error(&e);
         }
     }

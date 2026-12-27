@@ -103,19 +103,24 @@ A run that finished more than 30 days ago is put away: its files move into a `do
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
 
-Go back to an older agent only when no run is under way or `halted` and no ring is still owed a bond (its
-`owed_bond` is `owed` or `claimed`; until its outcome is published such a ring counts as `watching`). An older
-agent refuses the file of a run that holds something it does not know yet: it leaves that file as it is, does
-not step that run, and does not know which channel belongs to it.
+Go back to an older agent only when every run that `lease.list` and `ring.list` show is `finished` or
+`watching`, none is `halted`, and no ring is still owed a bond (its `owed_bond` is `owed` or `claimed`; until
+its outcome is published such a ring counts as `watching`). `under_way` alone does not tell: it is also false
+for a run whose instance is not in the configuration any more, or could not be read yet. An older agent refuses
+the file of a run that holds something it does not know yet: it leaves that file as it is, does not step that
+run, and does not know which channel belongs to it.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
 may refuse it. Every claim that may still be paid is watched, also a refused one with later claims after it,
 until the node says that its invoice expired (they last an hour) or no longer has it. Once the seven days have
-passed and no claim is left to watch, the run is over: a lease ends `canceled` with its `bond` still `owed`, and
-the buyer's upfront payment is given back. If the node shows one of the claims as paid first, the `bond` is
-`paid`. An invoice that was paid and then deleted from the node before the agent looked is like an expired one to
-it, so the `bond` can read `owed` although it was paid.
+passed and no claim is left to watch, a ring member's run is over, and a seller gives the buyer's upfront payment
+back. The lease ends `canceled` once the node has done that; until then the run stays open and tries again.
+
+A lease's seller sees in `bond` how its claim stands, a ring member in `owed_bond` (its `bond` is the one it paid
+itself): `owed`, `claimed`, or `paid` once the node shows one of the claims as paid. A seller that is paid gives
+the upfront payment back at its next look. An invoice that was paid and then deleted from the node before the
+agent looked is like an expired one to it, so the field can stay `owed` although the bond was paid.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels

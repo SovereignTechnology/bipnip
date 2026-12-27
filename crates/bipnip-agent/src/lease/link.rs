@@ -608,7 +608,9 @@ pub async fn step_seller(
         Err(e) => {
             // What it learned before the node failed is kept: that a bond claim was paid, say, or
             // when the time to claim one began.
-            store.save_seller(run)?;
+            store
+                .save_seller(run)
+                .map_err(|save| save.after_node_error(&e))?;
             report.problems.push(format!("node: {e}"));
         }
     }

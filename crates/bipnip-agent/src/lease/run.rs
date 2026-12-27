@@ -1388,7 +1388,7 @@ impl SellerRun {
         now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
         let owed_at = *self.bond_owed_at.get_or_insert(now);
-        // Paid already, and only giving the upfront payment back failed. Our node is not asked for
+        // Paid, and that is on file: now the upfront payment goes back. Our node is not asked for
         // that claim again: it may have deleted the paid invoice since.
         if self.bond_claim.as_ref().is_some_and(|claim| claim.paid) {
             return self.end_paid(lease, backend).await;
@@ -1396,10 +1396,12 @@ impl SellerRun {
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
         // it were the current one. One our node gives no answer about does not hold up the
         // current claim, or the next: it is reported when there is nothing to send.
+        // A paid claim ends this look, so that it is saved before anything else is asked of our
+        // node; the next look gives the upfront payment back.
         let nothing = match bond::paid_after_refusal(backend, &mut self.set_aside_claims).await {
             Ok(Some(claim)) => {
                 self.bond_claim = Some(claim);
-                return self.end_paid(lease, backend).await;
+                return Ok(Vec::new());
             }
             Ok(None) => Ok(Vec::new()),
             Err(e) => Err(LeaseStepError::from(e).into()),
@@ -1416,7 +1418,7 @@ impl SellerRun {
                         paid: true,
                         ..claim
                     });
-                    return self.end_paid(lease, backend).await;
+                    return Ok(Vec::new());
                 }
                 InvoiceStatus::Expired | InvoiceStatus::Unknown => self.bond_claim = None,
                 InvoiceStatus::Unpaid => {}
@@ -1464,8 +1466,8 @@ impl SellerRun {
         ))])
     }
 
-    /// The bond is paid, and the claim says so: gives the buyer's upfront payment back, which ends
-    /// the lease. The instance pays a bond once, so the claims set aside are over too.
+    /// The bond is paid, and the stored claim says so: gives the buyer's upfront payment back, which
+    /// ends the lease. The instance pays a bond once, so the claims set aside are over too.
     async fn end_paid(
         &mut self,
         lease: &SellerLease,
