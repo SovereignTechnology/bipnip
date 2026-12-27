@@ -17,7 +17,7 @@ lnd = [
 # The Core Lightning backend: lightningd's JSON-RPC socket, with the `hold` plugin for hold invoices.
 cln = ["dep:cln-rpc", "dep:serde_json", "dep:tokio", "tokio/rt"]
 # The LDK backend: an LDK Server (ldk-server) over its gRPC API. Its client is a git dependency.
-ldk = ["dep:ldk-server-client", "dep:tokio", "tokio/macros"]
+ldk = ["dep:ldk-server-client", "dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true

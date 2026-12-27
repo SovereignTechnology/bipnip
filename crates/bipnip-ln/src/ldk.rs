@@ -27,9 +27,10 @@
 //! - **`graph_channels` is not supported**: the server's graph names channels by short channel
 //!   id, never by funding outpoint. Only an instance needs it.
 //! - **Channel opens** take the node's own fee estimate; the request's fee rate is not used.
-//!   The peer's address is required. That the other node refused a channel is told only by the
-//!   event stream, so the macaroon needs `events:read`. Without it a refused channel counts as
-//!   one that may have been opened, and is not asked for again (#140).
+//!   The peer's address is required. Whether a channel got its funding or the other node refused
+//!   it is told only by the event stream, so the macaroon needs `events:read`. Without it a
+//!   refused channel counts as one that may have been opened, which uses up what the owner allowed
+//!   the run to open (#140).
 //!
 //! Every RPC has a deadline. Errors carry the server's own text only; the macaroon and
 //! invoices are never put in one.
@@ -126,70 +127,70 @@ fn told_by(event: &EventEnvelope, user_channel_id: &str) -> Option<Told> {
         .then_some(Told::Gone)
 }
 
-/// The first thing `events` tell of the channel `user_channel_id`. Never ready if the stream was
-/// not there or ends before that: a missing event says nothing about the channel.
-async fn told(events: Option<EventStream>, user_channel_id: &str) -> Told {
-    if let Some(mut events) = events {
-        while let Some(Ok(event)) = events.next_message().await {
-            if let Some(told) = told_by(&event, user_channel_id) {
-                return told;
-            }
+/// The first thing `events` tell of the channel `user_channel_id`. `None` if the stream was not
+/// there or ends before that: a missing event says nothing about the channel.
+async fn told(events: Option<EventStream>, user_channel_id: &str) -> Option<Told> {
+    let mut events = events?;
+    while let Some(Ok(event)) = events.next_message().await {
+        if let Some(told) = told_by(&event, user_channel_id) {
+            return Some(told);
         }
     }
-    std::future::pending().await
+    None
 }
 
-/// The funding outpoint of a channel the node was just asked to open: from one `look` at its
-/// channel list after another (the outpoint, once the list has it), or from what its events have
-/// `told` first of the channel.
+/// The funding outpoint of a channel the node was just asked to open, from what its events have
+/// `told` first of the channel. Only where they tell nothing any more (`None`), from one `look` at
+/// its channel list after another (the outpoint, once the list has it).
 ///
 /// The server answers an open before the other node does. If that node refuses the channel (LND
 /// does while another one with the same peer waits for its first confirmation), or the connection
 /// to it is lost, the channel is gone without ever having had a funding. Nothing was opened then,
 /// and the answer is [`BackendError::Rejected`], on which a caller may ask again (#140).
 ///
-/// That the channel is missing from the list does not show it: a node that takes the channel,
-/// lets us pay for its funding and drops it at once is gone from the list as well, between two
-/// looks, and would be paid for again and again. The events do show it: the node tells of a
-/// funding when it sends the transaction, and of the end of the channel after that.
+/// The list shows neither for sure. A node that takes the channel, lets us pay for its funding and
+/// drops it at once is missing from it just as well, and would be paid for again and again. And the
+/// list has an outpoint as soon as ours is sent to the other node, before that node has signed: if
+/// it never does, nothing is broadcast, and a caller that took it for a channel would not ask
+/// again. The events do show both: the node tells of a funding when it sends the transaction, and
+/// of the end of the channel after that.
 ///
-/// Without them it stays open whether there is a channel: [`BackendError::Unavailable`].
+/// With no word of either it stays open whether there is a channel: [`BackendError::Unavailable`].
 async fn funding_outpoint<F, Fut>(
     mut look: F,
-    told: impl Future<Output = Told>,
+    told: impl Future<Output = Option<Told>>,
 ) -> Result<String, BackendError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<String>, BackendError>>,
 {
-    let looking = async {
-        let deadline = tokio::time::Instant::now() + FUNDING_WAIT;
-        loop {
-            // A look that fails says nothing about the channel.
-            if let Ok(Some(outpoint)) = look().await {
-                return Ok(outpoint);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(BackendError::Unavailable(
-                    "the channel was asked for, but its funding outpoint did not show in time"
-                        .into(),
-                ));
-            }
-            tokio::time::sleep(POLL).await;
-        }
+    let deadline = tokio::time::Instant::now() + FUNDING_WAIT;
+    let late = || {
+        BackendError::Unavailable(
+            "the channel was asked for, but its funding outpoint did not show in time".into(),
+        )
     };
-    // Both at once: the server drops events for a listener that lags behind.
-    tokio::select! {
-        biased;
-        told = told => match told {
-            Told::Funded(outpoint) => Ok(outpoint),
-            Told::Gone => Err(BackendError::Rejected(
+    match tokio::time::timeout_at(deadline, told).await {
+        Ok(Some(Told::Funded(outpoint))) => return Ok(outpoint),
+        Ok(Some(Told::Gone)) => {
+            return Err(BackendError::Rejected(
                 "the channel ended before it was funded: the other node refused it, or the \
                  connection to it was lost"
                     .into(),
-            )),
-        },
-        looked = looking => looked,
+            ));
+        }
+        Ok(None) => {}
+        Err(_) => return Err(late()),
+    }
+    loop {
+        // A look that fails says nothing about the channel.
+        if let Ok(Some(outpoint)) = look().await {
+            return Ok(outpoint);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(late());
+        }
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -668,7 +669,7 @@ impl LightningBackend for LdkBackend {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::future::pending;
+    use std::future::{pending, ready};
 
     use ldk_server_client::ldk_server_grpc::events::ChannelStateChanged;
 
@@ -681,7 +682,7 @@ mod tests {
     /// last of them from then on, and the node's events have `told`; and how long it took.
     async fn asked(
         looks: Vec<Look>,
-        told: impl Future<Output = Told>,
+        told: impl Future<Output = Option<Told>>,
     ) -> (Result<String, BackendError>, Duration) {
         let left = RefCell::new(looks.into_iter());
         let last = RefCell::new(None);
@@ -726,7 +727,7 @@ mod tests {
         for after in [Duration::ZERO, Duration::from_secs(3)] {
             let (answer, took) = asked(vec![unfunded], async {
                 tokio::time::sleep(after).await;
-                Told::Gone
+                Some(Told::Gone)
             })
             .await;
             assert!(
@@ -746,32 +747,56 @@ mod tests {
         ];
         let first = events.iter().find_map(|e| told_by(e, "7")).expect("told");
         assert_eq!(first, Told::Funded(OUTPOINT.into()));
-        let (answer, _) = asked(vec![unfunded], async { first }).await;
+        let (answer, _) = asked(vec![unfunded], ready(Some(first))).await;
+        assert_eq!(answer.expect("funded"), OUTPOINT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outpoint_in_the_list_is_no_funding_while_the_node_tells() {
+        // The list has the outpoint before the other node has signed for it. Here that node never
+        // does: nothing was broadcast, and the caller may ask again.
+        let (answer, _) = asked(vec![funded], async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Some(Told::Gone)
+        })
+        .await;
+        assert!(
+            matches!(answer, Err(BackendError::Rejected(_))),
+            "{answer:?}"
+        );
+        // It keeps us waiting for its signature: there may be a channel yet.
+        let (answer, took) = asked(vec![funded], pending()).await;
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert_eq!(took, FUNDING_WAIT);
+        // The events break off: the list is all there is.
+        let (answer, _) = asked(vec![unfunded, funded], ready(None)).await;
         assert_eq!(answer.expect("funded"), OUTPOINT);
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_word_from_the_node_a_channel_may_still_open() {
         // Not in the list with a funding, and no event: refused, or funded and dropped.
-        let (answer, took) = asked(vec![unfunded], pending()).await;
+        let (answer, took) = asked(vec![unfunded], ready(None)).await;
         assert!(
             matches!(answer, Err(BackendError::Unavailable(_))),
             "{answer:?}"
         );
         assert!(took >= FUNDING_WAIT, "{took:?}");
         // Nor does a server without events tell anything.
-        let nothing = tokio::time::timeout(FUNDING_WAIT, told(None, "7")).await;
-        assert!(nothing.is_err(), "{nothing:?}");
+        assert_eq!(told(None, "7").await, None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_look_that_fails_says_nothing_about_the_channel() {
         // It shows up after all.
         let looks: Vec<Look> = vec![unfunded, refused_look, refused_look, funded];
-        let (answer, _) = asked(looks, pending()).await;
+        let (answer, _) = asked(looks, ready(None)).await;
         assert_eq!(answer.expect("funded"), OUTPOINT);
         // It never does: there may be a channel, so this is no refusal, though each look was one.
-        let (answer, took) = asked(vec![refused_look], pending()).await;
+        let (answer, took) = asked(vec![refused_look], ready(None)).await;
         assert!(
             matches!(answer, Err(BackendError::Unavailable(_))),
             "{answer:?}"
