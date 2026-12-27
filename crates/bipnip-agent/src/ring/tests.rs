@@ -2080,6 +2080,8 @@ async fn what_a_ring_learned_before_its_node_failed_is_stored() {
     let second = run.tick(&member.node, NOW + 61).await.expect("tick");
     let second = claimed_invoice(&second, &ring);
     assert_eq!(run.claim().expect("a claim").invoice, second);
+    // The outcome is out already: sending it would store the run as well.
+    run.set_outcome_sent();
     store.save(&run).expect("save");
 
     let relay = MockRelay::run().await.expect("relay");
