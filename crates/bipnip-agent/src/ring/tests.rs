@@ -2101,6 +2101,16 @@ async fn what_a_ring_learned_before_its_node_failed_is_stored() {
         world.unanswered_invoices.insert(lost);
         world.clock = Some(NOW + 4_000);
     }
+    // Where it cannot be stored either, the run stops, and both reasons are told.
+    let gone = dir.join("gone");
+    let nowhere = RingStore::open(&gone).expect("store");
+    std::fs::remove_dir_all(&gone).expect("remove");
+    let mut lost = RingRun::from_json(&run.to_json().expect("json")).expect("a stored run");
+    let stopped = step(&mut lost, &mut link, &member.node, &nowhere, NOW + 4_000).await;
+    let why = stopped.expect_err("not saved").to_string();
+    assert!(why.contains("the node does not answer"), "{why}");
+    assert!(why.contains("No such file"), "{why}");
+
     let report = step(&mut run, &mut link, &member.node, &store, NOW + 4_000).await;
     let problems = report.expect("step").problems;
     assert_eq!(problems.len(), 1, "{problems:?}");

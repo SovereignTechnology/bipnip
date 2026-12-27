@@ -2706,7 +2706,9 @@ async fn a_seller_owed_the_buyers_bond_claims_it_and_then_gives_the_upfront_paym
     house.pay_invoice(&second, 0, 0).await.expect("the payout");
     assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
     assert_eq!(seller.bond_status(), "paid");
-    // Paid the bond: the upfront payment goes back, and the lease is over.
+    assert_eq!(locked(&stage.world), Some(HoldState::Accepted));
+    // Paid the bond, and that is on file: the upfront payment goes back, and the lease is over.
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
     assert_eq!(locked(&stage.world), Some(HoldState::Canceled));
     assert_eq!(seller.state(), SellerState::Canceled);
     assert!(seller.ended());
@@ -2798,8 +2800,10 @@ async fn a_claim_set_aside_on_a_refusal_is_still_watched_and_its_payment_ends_th
             .is_empty()
     );
     assert_eq!(seller.bond_status(), "paid");
-    assert_eq!(seller.state(), SellerState::Canceled);
     // Paid the bond: the buyer's upfront payment goes back.
+    let out = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+    assert!(out.is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
     let held = stage
         .world
         .lock()
@@ -2858,6 +2862,7 @@ async fn a_claim_the_node_gives_no_answer_about_does_not_hold_up_the_others() {
         house.pay_invoice(&payout, 0, 0).await.expect("the payout");
         assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
         assert_eq!(seller.bond_status(), "paid");
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
         assert_eq!(seller.state(), SellerState::Canceled);
     }
 }
@@ -2890,13 +2895,10 @@ async fn a_preimage_after_the_bond_was_taken_is_not_settled_and_the_bond_ends_th
 
     // The instance pays the claim: the lease ends with the bond, and the payment goes back.
     house.pay_invoice(&first, 0, 0).await.expect("the payout");
-    assert!(
-        seller
-            .tick(&stage.seller_node, NOW)
-            .await
-            .expect("tick")
-            .is_empty()
-    );
+    for _ in 0..2 {
+        let out = seller.tick(&stage.seller_node, NOW).await.expect("tick");
+        assert!(out.is_empty());
+    }
     assert_eq!(
         (seller.state(), seller.bond_status()),
         (SellerState::Canceled, "paid")

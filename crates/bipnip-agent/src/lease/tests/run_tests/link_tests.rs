@@ -837,13 +837,15 @@ impl Wired {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_paid_claim_is_kept_when_giving_the_upfront_payment_back_fails() {
-    // The instance pays the bond, and the seller's node fails at the next call. Until that works
-    // the node may delete the paid invoice, so the run must not have to ask for it again.
+async fn a_paid_claim_is_on_file_before_the_upfront_payment_is_given_back() {
+    // The instance pays the bond. The agent may stop, or its node fail, at the next call, and until
+    // that call worked the node may delete the paid invoice: the run must not have to ask for it
+    // again.
     let mut wired = Wired::new("paid").await;
     wired.stage.offer.bond_sat = BOND;
     let mut link = wired.seller_link().await;
     let (mut seller, _buyer) = wired.stage.opened().await;
+    let hash = seller.contract().expect("contract").payment_hash.clone();
     let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
     wired.seller_store.save_seller(&seller).expect("save");
     let payer = Node {
@@ -852,24 +854,51 @@ async fn a_paid_claim_is_kept_when_giving_the_upfront_payment_back_fails() {
         network: "regtest",
     };
     payer.pay_invoice(&claim, 0, 0).await.expect("the payout");
-    wired.stage.world.lock().expect("world").fail_cancels = 1;
+    let world = wired.stage.world.clone();
+    let upfront = || world.lock().expect("world").invoices.get(&hash).copied();
 
     let (seller, problems) = wired.step_stored_seller(&mut link, NOW).await;
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(!seller.finished());
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.bond_status(), "paid");
+    assert_eq!(upfront(), Some(HoldState::Accepted));
 
     // Past its expiry the node no longer has that invoice.
-    let world = wired.stage.world.clone();
-    world.lock().expect("world").forgets_old_invoices = true;
+    {
+        let mut world = world.lock().expect("world");
+        world.forgets_old_invoices = true;
+        world.fail_cancels = 1;
+    }
     let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 3_601).await;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(!seller.finished());
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 3_602).await;
     assert_eq!(problems, Vec::<String>::new());
     assert_eq!(
         (seller.state(), seller.bond_status()),
         (SellerState::Canceled, "paid")
     );
-    let hash = &seller.contract().expect("contract").payment_hash;
-    let given_back = world.lock().expect("world").invoices.get(hash).copied();
-    assert_eq!(given_back, Some(HoldState::Canceled));
+    assert_eq!(upfront(), Some(HoldState::Canceled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_cannot_be_saved_after_its_node_failed_tells_both() {
+    let mut wired = Wired::new("both").await;
+    wired.stage.offer.bond_sat = BOND;
+    let mut link = wired.seller_link().await;
+    let (mut seller, _buyer) = wired.stage.opened().await;
+    let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
+    {
+        let mut world = wired.stage.world.lock().expect("world");
+        world.unanswered_invoices.insert(claim);
+    }
+    let gone = dir("both-gone");
+    let store = LeaseStore::open(&gone).expect("store");
+    std::fs::remove_dir_all(&gone).expect("remove");
+    let node = &wired.stage.seller_node;
+    let stopped = step_seller(&mut seller, &mut link, node, &store, NOW).await;
+    let why = stopped.expect_err("not saved").to_string();
+    assert!(why.contains("the node does not answer"), "{why}");
+    assert!(why.contains("No such file"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
