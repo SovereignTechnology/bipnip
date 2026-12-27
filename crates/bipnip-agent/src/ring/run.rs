@@ -1380,13 +1380,18 @@ impl RingRun {
             return Ok(Vec::new());
         }
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
-        // it were the current one.
-        if let Some(claim) = paid_after_refusal(backend, &mut self.set_aside_claims).await? {
-            self.claim = Some(claim);
-            self.set_aside_claims.clear();
-            self.waiting_on = None;
-            return Ok(Vec::new());
-        }
+        // it were the current one. One our node gives no answer about does not hold up the
+        // current claim, or the next: it is reported when there is nothing to send.
+        let nothing = match paid_after_refusal(backend, &mut self.set_aside_claims).await {
+            Ok(Some(claim)) => {
+                self.claim = Some(claim);
+                self.set_aside_claims.clear();
+                self.waiting_on = None;
+                return Ok(Vec::new());
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(RingRunError::from(e)),
+        };
         if let Some(claim) = self.claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer. It ends
             // when the node says so; `expires_at` was counted from before the node made it.
@@ -1399,11 +1404,12 @@ impl RingRun {
                     // The instance pays a bond once.
                     self.set_aside_claims.clear();
                     self.waiting_on = None;
+                    return Ok(Vec::new());
                 }
                 InvoiceStatus::Expired | InvoiceStatus::Unknown => self.claim = None,
                 InvoiceStatus::Unpaid => {}
             }
-            return Ok(Vec::new());
+            return nothing;
         }
         if now >= closed_at.saturating_add(BOND_CLAIM_WINDOW_SECS) {
             // No new claim. One set aside may still be paid, until it expires.
@@ -1411,11 +1417,11 @@ impl RingRun {
                 self.owed = false;
                 self.waiting_on = Some("the time to claim the bond has passed".into());
             }
-            return Ok(Vec::new());
+            return nothing;
         }
         // With as many claims set aside as we watch, the next waits until one of them expires.
         if now < self.claim_not_before || self.set_aside_claims.len() >= MAX_SET_ASIDE_CLAIMS {
-            return Ok(Vec::new());
+            return nothing;
         }
         let ring = roster.validate()?;
         let amount_msat = payout_sat(ring.terms.bond_sat).saturating_mul(1_000);

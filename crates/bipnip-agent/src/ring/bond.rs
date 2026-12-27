@@ -68,14 +68,24 @@ pub(crate) const MAX_SET_ASIDE_CLAIMS: usize = 8;
 /// Looks on our node at the claims set aside on a refusal. The instance may refuse a claim and pay
 /// it all the same, or a refusal may cross the payment (#75): the one that was paid is returned,
 /// marked so. One that expired can no longer be paid and is forgotten, also when our node cannot
-/// say whether it was paid: the instance pays a bond once.
+/// say whether it was paid: the instance pays a bond once. One our node gives no answer about stays,
+/// and does not keep us from asking about the others: its error is returned if none was paid.
 pub(crate) async fn paid_after_refusal(
     backend: &dyn LightningBackend,
     set_aside: &mut Vec<BondClaim>,
 ) -> Result<Option<BondClaim>, BackendError> {
     let mut index = 0;
+    let mut unanswered = None;
     while let Some(claim) = set_aside.get(index) {
-        match backend.invoice_state(&claim.invoice).await? {
+        let seen = match backend.invoice_state(&claim.invoice).await {
+            Ok(seen) => seen,
+            Err(e) => {
+                unanswered = unanswered.or(Some(e));
+                index += 1;
+                continue;
+            }
+        };
+        match seen {
             InvoiceStatus::Paid => {
                 return Ok(Some(BondClaim {
                     paid: true,
@@ -88,7 +98,7 @@ pub(crate) async fn paid_after_refusal(
             InvoiceStatus::Unpaid => index += 1,
         }
     }
-    Ok(None)
+    unanswered.map_or(Ok(None), Err)
 }
 
 /// Checks the instance's invoice for a bond of `bond_sat` on `network`. `instance_node` is the

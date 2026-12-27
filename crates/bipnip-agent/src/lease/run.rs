@@ -1389,14 +1389,16 @@ impl SellerRun {
             return self.end_paid(lease, backend).await;
         }
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
-        // it were the current one.
-        let paid = bond::paid_after_refusal(backend, &mut self.set_aside_claims)
-            .await
-            .map_err(LeaseStepError::from)?;
-        if let Some(claim) = paid {
-            self.bond_claim = Some(claim);
-            return self.end_paid(lease, backend).await;
-        }
+        // it were the current one. One our node gives no answer about does not hold up the
+        // current claim, or the next: it is reported when there is nothing to send.
+        let nothing = match bond::paid_after_refusal(backend, &mut self.set_aside_claims).await {
+            Ok(Some(claim)) => {
+                self.bond_claim = Some(claim);
+                return self.end_paid(lease, backend).await;
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(LeaseStepError::from(e).into()),
+        };
         if let Some(claim) = self.bond_claim.clone() {
             // A plain invoice on our node: asked as one, which every backend can answer.
             let seen = backend
@@ -1414,7 +1416,7 @@ impl SellerRun {
                 InvoiceStatus::Expired | InvoiceStatus::Unknown => self.bond_claim = None,
                 InvoiceStatus::Unpaid => {}
             }
-            return Ok(Vec::new());
+            return nothing;
         }
         if now >= owed_at.saturating_add(BOND_CLAIM_WINDOW_SECS) {
             // No new claim. One set aside may still be paid, until it expires.
@@ -1422,16 +1424,16 @@ impl SellerRun {
                 lease.cancel(backend).await?;
                 self.state = SellerState::Canceled;
             }
-            return Ok(Vec::new());
+            return nothing;
         }
         if self.claim_wait_ticks > 0 {
             self.claim_wait_ticks -= 1;
-            return Ok(Vec::new());
+            return nothing;
         }
         // With as many claims set aside as we watch, the next waits until one of them expires:
         // every invoice that may still be paid stays watched.
         if self.set_aside_claims.len() >= bond::MAX_SET_ASIDE_CLAIMS {
-            return Ok(Vec::new());
+            return nothing;
         }
         let amount_msat = payout_sat(self.offer.bond_sat).saturating_mul(1_000);
         let bolt11 = backend
