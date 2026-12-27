@@ -168,7 +168,13 @@ pub async fn step(
             store.save(run)?;
             send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
-        Err(e) => report.node_error(&e),
+        Err(e) => {
+            // What it learned before the node failed is kept: that a bond claim expired, say. A
+            // channel report such a look made and did not send is not on record as sent, so the
+            // next step sends it.
+            store.save(run)?;
+            report.node_error(&e);
+        }
     }
     if run.outcome_owed() {
         let done = match (link.outcomes().allows(run.announced()), run.outcome_event()) {

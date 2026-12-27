@@ -1330,6 +1330,11 @@ impl SellerRun {
                 )?)])
             }
             SellerState::Opened => {
+                // The time to claim the bond counts from this look, even if our node fails before
+                // it comes to the claim.
+                if self.bond_owed {
+                    self.bond_owed_at.get_or_insert(now);
+                }
                 // The buyer's payment is locked here only until its HTLC expires. With no
                 // preimage by then (the funding never confirmed, say), waiting longer is waiting
                 // for nothing, and makes the hop before us go on chain to take it back: we give

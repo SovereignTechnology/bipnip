@@ -110,9 +110,12 @@ not step that run, and does not know which channel belongs to it.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
-may refuse it. A claim that may still be paid is watched until the node says that its invoice expired (they
-last an hour) or no longer has it. Then the run is over: a lease ends `canceled` with its `bond` still `owed`
-once the buyer's upfront payment is given back. If the claim is paid first, the `bond` is `paid`.
+may refuse it. Every claim that may still be paid is watched, also a refused one with later claims after it,
+until the node says that its invoice expired (they last an hour) or no longer has it. Once the seven days have
+passed and no claim is left to watch, the run is over: a lease ends `canceled` with its `bond` still `owed`, and
+the buyer's upfront payment is given back. If the node shows one of the claims as paid first, the `bond` is
+`paid`. An invoice that was paid and then deleted from the node before the agent looked is like an expired one to
+it, so the `bond` can read `owed` although it was paid.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels
