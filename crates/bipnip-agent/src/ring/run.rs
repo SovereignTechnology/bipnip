@@ -1439,6 +1439,7 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        let started = std::time::Instant::now();
         if let Some(last) = self.last_look.replace(now) {
             self.look_gap = now.saturating_sub(last);
         }
@@ -1514,7 +1515,6 @@ impl RingRun {
                     // Kept until the next look if the open comes back as an error: it may have
                     // funded the channel all the same (an answer lost) (#124).
                     self.open_under_way = Some(self.held.opening(&next_node));
-                    let attempt = std::time::Instant::now();
                     let opened = match backend
                         .open_channel(&OpenRequest {
                             remote_pubkey: next_node.clone(),
@@ -1527,9 +1527,9 @@ impl RingRun {
                     {
                         Ok(opened) => opened,
                         Err(e) => {
-                            // The wait counts from the refusal: the open itself can take a while
-                            // after `now` was read.
-                            let failed_at = now.saturating_add(attempt.elapsed().as_secs());
+                            // The wait counts from the refusal: the look before the open and the
+                            // open itself can take a while after `now` was read.
+                            let failed_at = now.saturating_add(started.elapsed().as_secs());
                             let failed = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
                             let wait = open_retry_secs(failed, ring.terms.open_window_secs);
                             self.open_wait = Some((failed_at.saturating_add(wait), failed));

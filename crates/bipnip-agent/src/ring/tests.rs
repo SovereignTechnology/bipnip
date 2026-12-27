@@ -3438,6 +3438,32 @@ async fn a_refused_ring_open_is_tried_again_after_a_growing_wait() {
 }
 
 #[tokio::test]
+async fn the_wait_after_a_refused_ring_open_starts_at_the_refusal() {
+    // The look at the node before the open takes a second here: the wait does not start before it.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let node = &table.members[1].node;
+    table.world.lock().expect("world").refuse_opens = 1;
+    let (taken, wait_taken) = std::sync::mpsc::channel();
+    let world = table.world.clone();
+    let slow = std::thread::spawn(move || {
+        let _busy = world.lock().expect("world");
+        taken.send(()).expect("taken");
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+    });
+    wait_taken.recv().expect("taken");
+    let start = NOW + 10;
+    assert!(runs[1].tick(node, start).await.is_err(), "refused");
+    slow.join().expect("slow");
+
+    let out = runs[1].tick(node, start + 30).await.expect("waiting");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(table.channels().is_empty());
+    let out = runs[1].tick(node, start + 90).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+}
+
+#[tokio::test]
 async fn a_member_goes_on_asking_a_node_that_refuses_until_close_to_the_end_of_the_window() {
     // #140: the wait after a refusal grows, and in a short window it must not grow past the end:
     // what stands in the way passes with a block.

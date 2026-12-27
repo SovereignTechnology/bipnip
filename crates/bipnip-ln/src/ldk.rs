@@ -73,6 +73,9 @@ use crate::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a new channel's funding outpoint to show in the channel list.
 const FUNDING_WAIT: Duration = Duration::from_secs(60);
+/// How long an open waits for the server's event stream before it goes ahead without one. Short,
+/// since the open itself waits for it.
+const EVENTS_WAIT: Duration = Duration::from_secs(10);
 /// How often a payment or a new channel is looked at while waiting for it.
 const POLL: Duration = Duration::from_millis(500);
 /// Most pages of the payment list read when looking for an inbound payment.
@@ -92,7 +95,14 @@ async fn call<T, F>(fut: F) -> Result<T, BackendError>
 where
     F: Future<Output = Result<T, LdkServerError>>,
 {
-    match tokio::time::timeout(RPC_TIMEOUT, fut).await {
+    call_within(RPC_TIMEOUT, fut).await
+}
+
+async fn call_within<T, F>(wait: Duration, fut: F) -> Result<T, BackendError>
+where
+    F: Future<Output = Result<T, LdkServerError>>,
+{
+    match tokio::time::timeout(wait, fut).await {
         Ok(Ok(answer)) => Ok(answer),
         Ok(Err(e)) => Err(server_error(e)),
         Err(_) => Err(BackendError::Unavailable(
@@ -165,11 +175,6 @@ where
     Fut: Future<Output = Result<Option<String>, BackendError>>,
 {
     let deadline = tokio::time::Instant::now() + FUNDING_WAIT;
-    let late = || {
-        BackendError::Unavailable(
-            "the channel was asked for, but its funding outpoint did not show in time".into(),
-        )
-    };
     match tokio::time::timeout_at(deadline, told).await {
         Ok(Some(Told::Funded(outpoint))) => return Ok(outpoint),
         Ok(Some(Told::Gone)) => {
@@ -179,19 +184,20 @@ where
                     .into(),
             ));
         }
-        Ok(None) => {}
-        Err(_) => return Err(late()),
+        // The events broke off, or there were none: the looks have what is left of the wait. If it
+        // went by without a word, that is nothing.
+        Ok(None) | Err(_) => {}
     }
-    loop {
-        // A look that fails says nothing about the channel.
-        if let Ok(Some(outpoint)) = look().await {
+    while tokio::time::Instant::now() < deadline {
+        // A look that fails, or takes too long, says nothing about the channel.
+        if let Ok(Ok(Some(outpoint))) = tokio::time::timeout_at(deadline, look()).await {
             return Ok(outpoint);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(late());
         }
         tokio::time::sleep(POLL).await;
     }
+    Err(BackendError::Unavailable(
+        "the channel was asked for, but its funding outpoint did not show in time".into(),
+    ))
 }
 
 fn bolt11_preimage(payment: &Payment) -> Option<&str> {
@@ -547,7 +553,7 @@ impl LightningBackend for LdkBackend {
         };
         // Before the open, since events are never sent again. A server that gives none (the
         // macaroon needs `events:read`) still opens the channel.
-        let events = call(self.client.subscribe_events()).await;
+        let events = call_within(EVENTS_WAIT, self.client.subscribe_events()).await;
         let silent = events.as_ref().err().map(ToString::to_string);
         let opened = call(self.client.open_channel(request)).await?;
         let id = opened.user_channel_id.as_str();
@@ -802,6 +808,22 @@ mod tests {
             "{answer:?}"
         );
         assert!(took >= FUNDING_WAIT, "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_look_does_not_outlast_the_wait() {
+        let start = tokio::time::Instant::now();
+        let look = || async {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            unfunded()
+        };
+        let answer = funding_outpoint(look, ready(None)).await;
+        let took = start.elapsed();
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert!(took <= FUNDING_WAIT + POLL, "{took:?}");
     }
 
     #[test]
