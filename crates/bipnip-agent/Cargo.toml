@@ -61,7 +61,7 @@ secp256k1 = "0.30"
 bitcoin = { version = "0.32", default-features = false, features = ["std", "secp-recovery"] }
 nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 # A relay for the tests that answers as nostr-sdk's own does not. Already built for bipnip-webhost.
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 
 [lints]
 workspace = true
