@@ -51,6 +51,8 @@ pub(crate) struct World {
     pub(crate) clock: Option<u64>,
     /// The nodes delete an invoice once its time is up, paid or not.
     pub(crate) forgets_old_invoices: bool,
+    /// Plain invoices the nodes give no answer about.
+    pub(crate) unanswered_invoices: HashSet<String>,
     /// Channels that closed, by funding outpoint.
     pub(crate) closed: HashMap<String, bipnip_ln::ClosedChannel>,
     /// The nodes cannot list their closed channels (the call fails).
@@ -387,6 +389,9 @@ impl LightningBackend for Node {
         let w = self.world.lock().expect("world");
         if !w.plain.contains(&hash) {
             return Err(BackendError::Rejected("no such invoice".into()));
+        }
+        if w.unanswered_invoices.contains(bolt11) {
+            return Err(BackendError::Rejected("the node does not answer".into()));
         }
         let now = w.clock.unwrap_or(NOW);
         let expires_at = parsed.expires_at().map_or(u64::MAX, |at| at.as_secs());

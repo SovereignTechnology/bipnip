@@ -2811,6 +2811,45 @@ async fn a_claim_set_aside_on_a_refusal_is_still_watched_and_its_payment_ends_th
 }
 
 #[tokio::test]
+async fn a_claim_the_node_gives_no_answer_about_does_not_hold_up_the_others() {
+    // Our node may give no answer about one old invoice. That one stays watched, and the claims
+    // after it go on.
+    for refused_again in [false, true] {
+        let (stage, house) = bonded_stage();
+        let (mut seller, _buyer) = stage.opened().await;
+        let contract = seller.contract().expect("contract").clone();
+        let node = &stage.seller_node;
+        let (first, refusal) = owed_a_bond(&stage, &mut seller).await;
+        let _ = stage.to_seller(&mut seller, &refusal).await;
+        {
+            let mut world = stage.world.lock().expect("world");
+            world.unanswered_invoices.insert(first.clone());
+        }
+
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            // While there is nothing to send, the owner hears that the node gave no answer.
+            if let Ok(claim) = seller.tick(node, NOW).await {
+                out = claim;
+                break;
+            }
+        }
+        let payout = claimed(out, &contract.id());
+        if refused_again {
+            let refusal = refusal_of(&stage, &payout);
+            let _ = stage.to_seller(&mut seller, &refusal).await;
+        }
+        assert!(seller.tick(node, NOW).await.is_err());
+        assert!(seller.to_json().expect("json").contains(&first));
+
+        house.pay_invoice(&payout, 0, 0).await.expect("the payout");
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        assert_eq!(seller.bond_status(), "paid");
+        assert_eq!(seller.state(), SellerState::Canceled);
+    }
+}
+
+#[tokio::test]
 async fn a_preimage_after_the_bond_was_taken_is_not_settled_and_the_bond_ends_the_lease() {
     // Once the instance gave us the buyer's bond, settling a late preimage would take the fee as
     // well, once one of our claims is paid (#75): the preimage is declined, the claims stay
