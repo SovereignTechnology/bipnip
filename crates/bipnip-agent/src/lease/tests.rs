@@ -76,6 +76,10 @@ pub(crate) struct World {
     pub(crate) fail_payment_lookups: u32,
     /// The same for the question where a payment stands.
     pub(crate) fail_payment_states: u32,
+    /// The same for a new plain invoice.
+    pub(crate) fail_invoices: u32,
+    /// The same for the cancel of a hold invoice.
+    pub(crate) fail_cancels: u32,
     /// What a node answers when it is asked to pay, if it does not pay.
     pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
     /// How often a node was asked to pay and did not.
@@ -315,6 +319,10 @@ impl LightningBackend for Node {
     }
     async fn cancel_hold_invoice(&self, hash: &str) -> Result<(), BackendError> {
         let mut w = self.world.lock().expect("world");
+        if w.fail_cancels > 0 {
+            w.fail_cancels -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         w.invoices.insert(hash.to_string(), HoldState::Canceled);
         if w.payments.contains_key(hash) {
             w.payments.insert(
@@ -412,6 +420,10 @@ impl LightningBackend for Node {
         _: &str,
     ) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
+        if w.fail_invoices > 0 {
+            w.fail_invoices -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         let hash = sha256_hex(format!("plain invoice {}", w.plain.len()).as_bytes());
         w.invoices.insert(hash.clone(), HoldState::Open);
         w.plain.insert(hash.clone());

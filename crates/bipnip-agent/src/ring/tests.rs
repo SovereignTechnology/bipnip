@@ -1995,6 +1995,25 @@ async fn a_refused_claim_that_is_paid_all_the_same_ends_the_run() {
     assert!(run.ended());
 }
 
+/// The instance pays a bond once, so the claims refused before the one it paid are over. An older
+/// agent does not know them, and reads the run again without them.
+#[tokio::test]
+async fn a_paid_claim_ends_the_claims_that_were_set_aside() {
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
+    let node = &table.members[0].node;
+    let first = run.tick(node, NOW).await.expect("tick");
+    let _ = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+    let second = run.tick(node, NOW + 61).await.expect("tick");
+    assert!(run.to_json().expect("json").contains("set_aside_claims"));
+    let payout = claimed_invoice(&second, &ring);
+    let paid = table.house.pay_invoice(&payout, 0, 0).await;
+    paid.expect("the payout");
+    assert!(run.tick(node, NOW + 90).await.expect("tick").is_empty());
+    assert_eq!(run.owed_status(), "paid");
+    assert!(!run.to_json().expect("json").contains("set_aside_claims"));
+}
+
 #[tokio::test]
 async fn a_member_claims_no_more_than_it_can_watch_and_waits_for_the_last_to_expire() {
     let table = Table::bonded(2);
