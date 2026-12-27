@@ -63,6 +63,13 @@ fn binding(node: &Node, identity: &Keys) -> String {
         .as_json()
 }
 
+/// A payment that found no route.
+fn no_route() -> PaymentState {
+    PaymentState::Failed {
+        reason: "no route".into(),
+    }
+}
+
 /// The one message an answer holds, which must be for the instance.
 fn to_instance(out: Vec<Outgoing>) -> Message {
     match out.as_slice() {
@@ -384,6 +391,56 @@ impl Stage {
             .expect("world")
             .payments
             .insert(hash.to_string(), state);
+    }
+
+    /// The buyer's node loses its record of the payment for `hash`.
+    fn forget_payment(&self, hash: &str) {
+        self.world.lock().expect("world").payments.remove(hash);
+    }
+
+    /// The buyer's node finds no route for any payment from now on, or pays again.
+    fn no_route(&self, yes: bool) {
+        let answer = yes.then(|| Ok(no_route()));
+        self.world.lock().expect("world").pays_nothing = answer;
+    }
+
+    /// How often the buyer's node was asked to pay and did not.
+    fn tries(&self) -> u32 {
+        self.world.lock().expect("world").tries
+    }
+
+    /// The buyer's run after a restart, from `record`.
+    fn stored(&self, buyer: &BuyerRun, record: &str) -> BuyerRun {
+        BuyerRun::from_json(record, self.lease_of(buyer)).expect("the record")
+    }
+
+    /// Both runs with the lease run to its length at [`NOW`] and the seller's bill for it kept.
+    async fn billed(&self) -> (SellerRun, BuyerRun) {
+        let (mut seller, mut buyer) = self.active().await;
+        self.age(&seller, 4_320);
+        buyer.tick(&self.buyer_node, NOW).await.expect("tick");
+        let bill = to_instance(seller.tick(&self.seller_node, NOW).await.expect("tick"));
+        self.to_buyer(&mut buyer, &bill).await.expect("bill");
+        assert!(buyer.completion().is_some());
+        (seller, buyer)
+    }
+
+    /// As [`Stage::billed`], with the payment of the bill seen out.
+    async fn paying(&self) -> (SellerRun, BuyerRun) {
+        let (seller, mut buyer) = self.billed().await;
+        let hash = buyer.completion().expect("kept").payment_hash.clone();
+        self.set_payment(&hash, PaymentState::InFlight);
+        buyer.tick(&self.buyer_node, NOW).await.expect("tick");
+        assert!(buyer.completion().is_some_and(|kept| kept.sent));
+        (seller, buyer)
+    }
+
+    /// Another bill for the completion share, dated `at`.
+    async fn bill_again(&self, buyer: &BuyerRun, at: u64) -> Message {
+        self.set_clock(at);
+        let contract = buyer.contract();
+        let share_msat = contract.terms.completion_sat().expect("share") * 1_000;
+        self.bill(&self.seller_node, contract, share_msat).await
     }
 
     /// The buyer's lease as its own file holds it, for a run read back from its record.
@@ -914,10 +971,10 @@ async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock
     assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
     assert_eq!(stage.channels(), 0);
 
-    // The buyer sees its payment back and ends too.
+    // The buyer sees its payment back and ends too, once the invoice has expired.
     assert!(
         buyer
-            .tick(&stage.buyer_node, NOW)
+            .tick(&stage.buyer_node, upfront_expiry(&invoice))
             .await
             .expect("tick")
             .is_empty()
@@ -1627,17 +1684,14 @@ async fn the_buyer_pays_one_completion_invoice_per_lease() {
     assert_eq!(buyer.state(), BuyerState::Active);
 
     // A second invoice while the first can still be paid, and once it expired with its
-    // payment still out: both refused.
+    // payment still out: not taken either time, but looked at again, as that payment may fail.
     stage.set_clock(NOW + 3_600);
     let second = stage
         .bill(&stage.seller_node, &contract, completion_msat)
         .await;
     for at in [NOW + 10, NOW + 3_601] {
         let result = stage.to_buyer_at(&mut buyer, &second, at).await;
-        assert!(
-            matches!(result, Err(RunError::Step(LeaseStepError::Invoice(_)))),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(RunError::OutOfOrder(_))), "{result:?}");
         assert_eq!(buyer.completion().map(|k| &k.invoice), Some(&kept.invoice));
     }
     // The first payment failed: the second invoice, now that the first expired, is taken and
@@ -1667,6 +1721,192 @@ async fn the_buyer_pays_one_completion_invoice_per_lease() {
     let result = stage.to_buyer_at(&mut buyer, &third, NOW + 7_201).await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(stage.payments(), paid_before + 1);
+}
+
+#[tokio::test]
+async fn a_replacement_bill_waits_for_a_buyer_whose_clock_is_behind() {
+    // The first bill never found a route, and the seller replaced it when it expired. By the
+    // buyer's clock it is good for some seconds more: the new one is not refused for that.
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.billed().await;
+    let first = buyer.completion().expect("kept").clone();
+    let paid_before = stage.payments();
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert!(!buyer.completion().expect("kept").sent);
+    let second = stage.bill_again(&buyer, first.expires_at).await;
+    let early = stage
+        .to_buyer_at(&mut buyer, &second, first.expires_at - 5)
+        .await;
+    assert!(matches!(early, Err(RunError::OutOfOrder(_))), "{early:?}");
+    assert_eq!(buyer.completion(), Some(&first));
+
+    stage.no_route(false);
+    let taken = stage
+        .to_buyer_at(&mut buyer, &second, first.expires_at)
+        .await;
+    assert!(taken.expect("second").is_empty());
+    assert_ne!(buyer.completion(), Some(&first));
+    let at = first.expires_at;
+    buyer.tick(&stage.buyer_node, at).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    assert_eq!(stage.payments(), paid_before + 1);
+
+    // One that is looked at again and again ends with its own expiry, and one that comes after the
+    // share was paid is refused for good.
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.paying().await;
+    let second = stage.bill_again(&buyer, NOW + 60).await;
+    let late = stage.to_buyer_at(&mut buyer, &second, NOW + 3_660).await;
+    let refused = |result: &Result<_, RunError>| {
+        matches!(result, Err(RunError::Step(LeaseStepError::Invoice(_))))
+    };
+    assert!(refused(&late), "{late:?}");
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    let preimage = "00".repeat(32);
+    stage.set_payment(&hash, PaymentState::Succeeded { preimage });
+    let paid = stage.to_buyer_at(&mut buyer, &second, NOW + 60).await;
+    assert!(refused(&paid), "{paid:?}");
+}
+
+#[tokio::test]
+async fn a_buyer_whose_last_bill_expired_unpaid_ends_unbilled() {
+    const DAY: u64 = 86_400;
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.billed().await;
+    let expires_at = buyer.completion().expect("kept").expires_at;
+    stage.no_route(true);
+    for (at, state) in [
+        (expires_at, BuyerState::Active),
+        (NOW + 14 * DAY - 1, BuyerState::Active),
+        (NOW + 14 * DAY, BuyerState::Unbilled),
+    ] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!(buyer.state(), state, "at {at}");
+        let waits = buyer
+            .waiting_on()
+            .is_some_and(|why| why.contains("expired"));
+        assert_eq!(waits, state == BuyerState::Active, "at {at}");
+    }
+    assert_eq!(stage.tries(), 0, "paid an invoice that had expired");
+
+    // A reorganisation took the end back: the wait counts from the one that stands (#137).
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.billed().await;
+    stage.no_route(true);
+    for (confirmations, at, state) in [
+        (2, NOW + 10 * DAY, BuyerState::Active),
+        (4_320, NOW + 13 * DAY, BuyerState::Active),
+        (4_320, NOW + 27 * DAY - 1, BuyerState::Active),
+        (4_320, NOW + 27 * DAY, BuyerState::Unbilled),
+    ] {
+        stage.age(&seller, confirmations);
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!(buyer.state(), state, "at {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_share_that_was_being_paid_and_has_no_record_any_more_is_not_paid_again() {
+    // Nobody can tell whether the payment that was out was made (#139).
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.paying().await;
+    let kept = buyer.completion().expect("kept").clone();
+    stage.forget_payment(&kept.payment_hash);
+    let paid = stage.payments();
+    let told = |buyer: &BuyerRun| {
+        let why = buyer.waiting_on().unwrap_or_default();
+        why.contains("no record") && why.contains("nothing more is paid")
+    };
+    // While the invoice is still good, and once it has expired.
+    for at in [NOW + 60, kept.expires_at] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!(stage.payments(), paid, "paid again");
+        assert_eq!(buyer.completion(), Some(&kept));
+        assert!(told(&buyer), "{:?}", buyer.waiting_on());
+    }
+    // Another bill is not taken, nor after a restart.
+    let second = stage.bill_again(&buyer, kept.expires_at).await;
+    let record = buyer.to_json().expect("json");
+    let mut buyer = stage.stored(&buyer, &record);
+    let at = kept.expires_at + 1;
+    let result = stage.to_buyer_at(&mut buyer, &second, at).await;
+    assert!(matches!(result, Err(RunError::OutOfOrder(_))), "{result:?}");
+    // Nor while a reorganisation holds the lease below its length, or after it.
+    for confirmations in [2, 4_320] {
+        stage.age(&seller, confirmations);
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!((buyer.completion(), stage.payments()), (Some(&kept), paid));
+        assert_eq!(buyer.state(), BuyerState::Active);
+    }
+    // The lease ends two weeks after the end that stands, and says why, also after a restart.
+    let over = at + 14 * 86_400;
+    for (at, state) in [(over - 1, BuyerState::Active), (over, BuyerState::Unbilled)] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!((buyer.state(), stage.payments()), (state, paid));
+        assert!(told(&buyer), "{:?}", buyer.waiting_on());
+    }
+    let record = buyer.to_json().expect("json");
+    let buyer = stage.stored(&buyer, &record);
+    assert!(buyer.ended() && told(&buyer), "{:?}", buyer.waiting_on());
+}
+
+#[tokio::test]
+async fn a_lease_that_closed_early_ends_closed_whatever_became_of_its_payment() {
+    // As above (#139), and the channel goes while a reorganisation holds the lease below its
+    // length: the share is not owed.
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.paying().await;
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.forget_payment(&hash);
+    let paid = stage.payments();
+    stage.age(&seller, 2);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert!(buyer.completion().is_some_and(|kept| kept.sent));
+    stage.close(&seller, bipnip_ln::Closer::Remote, None);
+    for at in [NOW + 120, NOW + 180] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+    }
+    assert_eq!(buyer.state(), BuyerState::Closed);
+    assert_eq!(stage.payments(), paid);
+}
+
+#[tokio::test]
+async fn a_bill_whose_payment_failed_by_the_nodes_record_can_be_replaced() {
+    // The record of a payment that was out is gone, and turns up again: it failed. Only that says
+    // that the share was not paid (#139).
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.paying().await;
+    let kept = buyer.completion().expect("kept").clone();
+    stage.forget_payment(&kept.payment_hash);
+    stage.no_route(true);
+    let second = stage.bill_again(&buyer, kept.expires_at).await;
+    let at = kept.expires_at;
+    buyer.tick(&stage.buyer_node, at).await.expect("tick");
+    let waits = stage.to_buyer_at(&mut buyer, &second, at).await;
+    assert!(matches!(waits, Err(RunError::OutOfOrder(_))), "{waits:?}");
+    stage.set_payment(&kept.payment_hash, no_route());
+    let taken = stage.to_buyer_at(&mut buyer, &second, at).await;
+    assert!(taken.expect("second").is_empty());
+    assert_ne!(buyer.completion().map(|k| &k.invoice), Some(&kept.invoice));
+    stage.no_route(false);
+    let paid = stage.payments();
+    buyer.tick(&stage.buyer_node, at).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    assert_eq!(stage.payments(), paid + 1);
+
+    // The same while the first bill is still good: it is that one that is paid again.
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.paying().await;
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, no_route());
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert!(buyer.completion().is_some_and(|kept| !kept.sent));
+    assert_eq!(stage.tries(), 1);
+    stage.no_route(false);
+    buyer.tick(&stage.buyer_node, NOW + 90).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
 }
 
 #[tokio::test]
@@ -2352,15 +2592,175 @@ async fn a_buyer_whose_payment_comes_back_before_the_channel_report_ends() {
     seller.tick(&stage.seller_node, NOW).await.expect("tick");
     assert_eq!(seller.state(), SellerState::Canceled);
 
+    // Once the invoice has expired: until then the buyer tries it again.
     assert!(
         buyer
-            .tick(&stage.buyer_node, NOW)
+            .tick(&stage.buyer_node, upfront_expiry(&invoice))
             .await
             .expect("tick")
             .is_empty()
     );
     assert_eq!(buyer.state(), BuyerState::Canceled);
     assert!(buyer.ended());
+}
+
+/// When the seller's upfront invoice in `message` expires.
+fn upfront_expiry(message: &Message) -> u64 {
+    let Ok(Incoming::UpfrontInvoice { invoice, .. }) = lease_wire::read(message) else {
+        panic!("not the seller's invoice");
+    };
+    let parsed = Bolt11Invoice::from_str(&invoice.invoice).expect("invoice");
+    parsed.expires_at().expect("a time").as_secs()
+}
+
+#[tokio::test]
+async fn an_upfront_payment_the_node_gave_up_on_is_made_again() {
+    // The node stopped looking for a route after the payment had counted as out, or has no record
+    // of it: the seller's invoice is still good, and is paid again. The same for a run that found
+    // its payment under way after a restart.
+    for restarted in [false, true] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        let hash = buyer.contract().payment_hash.clone();
+        let before = buyer.to_json().expect("json");
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        if restarted {
+            buyer = stage.stored(&buyer, &before);
+            stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        }
+        assert_eq!(buyer.state(), BuyerState::Paid);
+
+        stage.no_route(true);
+        for (known, at) in [(Some(no_route()), NOW + 60), (None, NOW + 120)] {
+            match known {
+                Some(state) => stage.set_payment(&hash, state),
+                None => stage.forget_payment(&hash),
+            }
+            let tries = stage.tries();
+            buyer.tick(&stage.buyer_node, at).await.expect("tick");
+            assert_eq!(
+                (buyer.state(), stage.tries()),
+                (BuyerState::Paid, tries + 1)
+            );
+            let why = buyer.waiting_on().expect("a reason");
+            assert!(why.contains("upfront") && why.contains("no route"), "{why}");
+            // The invoice is kept over a restart.
+            let record = buyer.to_json().expect("json");
+            buyer = stage.stored(&buyer, &record);
+        }
+        stage.no_route(false);
+        buyer
+            .tick(&stage.buyer_node, NOW + 180)
+            .await
+            .expect("tick");
+        assert_eq!(
+            (buyer.state(), buyer.waiting_on()),
+            (BuyerState::Paid, None)
+        );
+        assert_eq!(stage.payment(&buyer).await, PaymentState::InFlight);
+
+        // The lease goes on, and an agent from before the invoice was kept can read its record.
+        let report = stage.open(&mut seller).await;
+        assert!(buyer.to_json().expect("json").contains("upfront_invoice"));
+        stage.to_buyer(&mut buyer, &report).await.expect("report");
+        assert_eq!(buyer.state(), BuyerState::Verifying);
+        assert!(!buyer.to_json().expect("json").contains("upfront_invoice"));
+        // From here on a payment that failed is not made again.
+        stage.set_payment(&hash, no_route());
+        let out = buyer.tick(&stage.buyer_node, NOW + 180).await;
+        assert!(out.expect("tick").is_empty());
+        assert_eq!(stage.payment(&buyer).await, no_route());
+    }
+}
+
+#[tokio::test]
+async fn an_upfront_payment_that_keeps_failing_ends_with_its_invoice() {
+    let stage = Stage::new();
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    stage.set_payment(&buyer.contract().payment_hash, no_route());
+    stage.no_route(true);
+    let expires_at = upfront_expiry(&invoice);
+    for (at, state, tries) in [
+        (NOW + 60, BuyerState::Paid, 1),
+        (expires_at - 1, BuyerState::Paid, 2),
+        (expires_at, BuyerState::Canceled, 2),
+    ] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!((buyer.state(), stage.tries()), (state, tries), "at {at}");
+    }
+    assert!(!buyer.to_json().expect("json").contains("upfront_invoice"));
+}
+
+#[tokio::test]
+async fn an_upfront_invoice_dated_ahead_is_not_paid_again_for_longer() {
+    // The seller writes the date. An hour and 48 hours after the take no invoice made in time for
+    // it is good any more, whatever this one says.
+    let stage = Stage::new();
+    stage.set_clock(NOW + 365 * 86_400);
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    stage.set_payment(&buyer.contract().payment_hash, no_route());
+    stage.no_route(true);
+    let over = NOW + 49 * 3_600;
+    assert!(upfront_expiry(&invoice) > over);
+    for (at, state) in [(over - 1, BuyerState::Paid), (over, BuyerState::Canceled)] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!((buyer.state(), stage.tries()), (state, 1), "at {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_paid_run_stored_without_its_invoice_ends_when_its_payment_fails() {
+    let stage = Stage::new();
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let mut old: serde_json::Value =
+        serde_json::from_str(&buyer.to_json().expect("json")).expect("json");
+    let kept = old
+        .as_object_mut()
+        .expect("object")
+        .remove("upfront_invoice");
+    assert!(kept.is_some());
+    let mut buyer = stage.stored(&buyer, &old.to_string());
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    stage.set_payment(&buyer.contract().payment_hash, no_route());
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Canceled, 0));
+}
+
+#[tokio::test]
+async fn nothing_is_paid_again_for_a_lease_the_instance_canceled() {
+    // The payment is out when the instance cancels, so the lease goes on with it. When that payment
+    // comes back the lease is over, although the invoice is still good.
+    let stage = Stage::new();
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let canceled = stage.canceled();
+    stage
+        .to_buyer(&mut buyer, &canceled)
+        .await
+        .expect("canceled");
+    assert_eq!(buyer.state(), BuyerState::Paid);
+    let record = buyer.to_json().expect("json");
+    let mut buyer = stage.stored(&buyer, &record);
+    stage.set_payment(&buyer.contract().payment_hash, no_route());
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Canceled, 0));
+
+    // A payment that our node has no record of was not made: a cancel ends the lease at once.
+    let stage = Stage::new();
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    stage.forget_payment(&buyer.contract().payment_hash);
+    stage
+        .to_buyer(&mut buyer, &stage.canceled())
+        .await
+        .expect("canceled");
+    assert_eq!(buyer.state(), BuyerState::Canceled);
 }
 
 #[tokio::test]
@@ -2666,6 +3066,62 @@ async fn the_buyer_pays_its_bond_once_and_only_to_the_instances_node_for_the_ord
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     assert_eq!(buyer.state(), BuyerState::Paid);
     assert_eq!(stage.payments(), 2);
+}
+
+/// A payment that gets through late can cost the buyer its bond; a lease that ends gives it back.
+#[tokio::test]
+async fn an_upfront_payment_the_node_gave_up_on_ends_a_lease_with_a_bond() {
+    let (stage, house) = bonded_stage();
+    let mut request = stage.take_request();
+    request.bond = Some(BondTerms {
+        instance_node: house.id(),
+        bond_sat: BOND,
+    });
+    let (_seller, mut buyer, invoice) = stage.taken_with(request).await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 1));
+
+    stage.set_payment(&buyer.contract().payment_hash, no_route());
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Canceled, 0));
+}
+
+#[tokio::test]
+async fn a_bond_whose_payment_failed_after_it_was_out_is_paid_again() {
+    // The node answered that the payment was under way, and then found no route.
+    let (stage, house) = bonded_stage();
+    let mut request = stage.take_request();
+    request.bond = Some(BondTerms {
+        instance_node: house.id(),
+        bond_sat: BOND,
+    });
+    let (mut buyer, _take) = stage.take(request).await;
+    let invoice = bond_invoice(&stage, &house, buyer.contract().id(), BOND, 300, 6).await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("bond");
+    let hash = "06".repeat(32);
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!((buyer.bond_status(), buyer.waiting_on()), ("sent", None));
+
+    stage.set_payment(&hash, no_route());
+    stage.no_route(true);
+    buyer.tick(&stage.buyer_node, NOW + 60).await.expect("tick");
+    assert_eq!((buyer.bond_status(), stage.tries()), ("checked", 1));
+    let why = buyer.waiting_on().expect("a reason");
+    assert!(why.contains("bond") && why.contains("no route"), "{why}");
+    stage.no_route(false);
+    buyer.tick(&stage.buyer_node, NOW + 90).await.expect("tick");
+    assert_eq!((buyer.bond_status(), buyer.waiting_on()), ("sent", None));
+    assert_eq!(stage.payments(), 1);
+
+    // A bond that is out and that the node has no record of may have been paid.
+    stage.forget_payment(&hash);
+    buyer
+        .tick(&stage.buyer_node, NOW + 120)
+        .await
+        .expect("tick");
+    assert_eq!((buyer.bond_status(), stage.payments()), ("sent", 0));
 }
 
 #[tokio::test]

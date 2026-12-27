@@ -98,6 +98,10 @@ counts them under `runs.watching`. A lease ends `complete` (it ran its length; t
 any, is paid), `closed` (the channel went first, or the node cannot tell when), `unpaid` (a seller billed
 and was never paid) or `unbilled` (a buyer was never billed).
 
+A buyer's lease also ends `unbilled` two weeks after it ran its length when its last completion invoice
+expired unpaid, or when the node has no record any more of a completion payment that was under way. That one
+may have been made, so the agent pays nothing more, and `waiting_on` says so, also once the lease has ended.
+
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.

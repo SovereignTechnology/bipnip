@@ -38,7 +38,7 @@ pub struct BondPayment {
     pub invoice: String,
     /// Its payment hash, 64 hex.
     pub payment_hash: String,
-    /// True once our node has a payment out for it.
+    /// True once our node has a payment out for it, until its record says that it failed.
     pub sent: bool,
 }
 
@@ -114,20 +114,21 @@ pub fn waits_on(paid: &Result<Option<String>, BackendError>) -> Option<String> {
 
 /// Pays a bond whose invoice passed [`check_bond_invoice`], unless a payment for it is already
 /// out: our node is asked first, so a restart, or a stop between paying and saving, never pays
-/// twice. Marks the bond sent once a payment is out. Returns why the payment failed, if it did;
-/// it is tried again on a later look.
+/// twice. Marks the bond sent once a payment is out. A payment counts as out while our node still
+/// looks for a route, so one that then failed is made again; one that our node has no record of
+/// any more may have been made, and nothing more is paid. Returns why the payment failed, if it
+/// did; it is tried again on a later look.
 pub async fn pay_bond(
     backend: &dyn LightningBackend,
     bond: &mut BondPayment,
     bond_sat: u64,
 ) -> Result<Option<String>, BackendError> {
-    if bond.sent {
-        return Ok(None);
-    }
     // `None` only when our node says plainly it has no payment for this hash.
     let known = backend.payment_lookup(&bond.payment_hash).await?;
     let state = match known {
+        None if bond.sent => return Ok(None),
         None | Some(PaymentState::Failed { .. }) => {
+            bond.sent = false;
             let max_fee_msat = routing_reserve_sat(bond_sat).max(10).saturating_mul(1_000);
             backend
                 .pay_invoice(&bond.invoice, max_fee_msat, BOND_PAY_WAIT_SECS)

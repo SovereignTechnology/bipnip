@@ -80,6 +80,10 @@ tls_cert = "/home/me/.ldk-server/tls.crt"
 macaroon = "/home/me/.ldk-server/bitcoin/macaroons/bipnip.macaroon"
 ```
 
+On Core Lightning, do not have `autoclean` delete succeeded payments sooner than failed ones
+(`autoclean-succeededpays-age` set, `autoclean-failedpays-age` unset or longer). What is left of a payment
+that got through at its second try then says that it failed, and the agent may pay that share again.
+
 ### Leases
 
 Add the instance to the config (its Nostr key, and the proof of work it asks for, if any):
