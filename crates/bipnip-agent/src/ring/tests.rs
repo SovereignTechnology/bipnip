@@ -2037,8 +2037,10 @@ async fn a_refused_claim_the_node_gives_no_answer_about_does_not_hold_up_the_oth
                 .deliver(&mut run, 0, refusal_of(&table, &second))
                 .await;
         }
-        // Nothing to send, and the owner hears that the node gave no answer.
-        assert!(run.tick(node, NOW + 70).await.is_err());
+        // While the second is out there is nothing to send, and the owner hears that the node gave
+        // no answer. Once it is refused, a third goes out.
+        let look = run.tick(node, NOW + 70).await;
+        assert_eq!(look.is_err(), !refused_again);
         assert!(run.to_json().expect("json").contains(&lost));
 
         let paid = table.house.pay_invoice(&payout, 0, 0).await;
