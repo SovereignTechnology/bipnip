@@ -37,11 +37,17 @@ def load_driver(work):
     bcli = stubs / "bitcoin-cli"
     bcli.write_text('#!/bin/sh\n[ "$1" = getblockcount ] && { echo 100; exit 0; }\nexit 1\n')
     bcli.chmod(0o755)
+    # The instance's database, with nothing in it.
+    with sqlite3.connect(work / "mostro.db") as db:
+        for table in ("orders", "bonds"):
+            db.execute(f"CREATE TABLE IF NOT EXISTS {table} (preimage TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS liquidity_bonds "
+                   "(id TEXT, kind TEXT, order_id TEXT, preimage TEXT, slashed_at INTEGER)")
     os.environ.update({
         "W": str(work), "NET": "regtest", "BCLI": str(bcli), "MADDR": "unused", "SOAK_MINUTES": "1",
         "SOAK_BLOCK_SECS": "30", "SOAK_AUDIT_SECS": "600", "SOAK_FAULT_SECS": "1800", "SOAK_SEED": "1",
         "SOAK_NODES": "alice=unused", "SOAK_ADDRS": "alice=unused", "LNC_SELLER": "false",
-        "LNC_BUYER": "false", "LNC_CAROL": "false", "INSTANCE_DB": str(work / "missing.db"),
+        "LNC_BUYER": "false", "LNC_CAROL": "false", "INSTANCE_DB": str(work / "mostro.db"),
         "SOAK_CLN_DIR": str(work / "chris"), "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
     })
     spec = importlib.util.spec_from_file_location("soak_under_test", HERE / "soak.py")
@@ -505,12 +511,7 @@ def check_a_bond_the_instance_took_is_money():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         driver = load_driver(work)
-        driver.DB = str(work / "instance.db")
         with sqlite3.connect(driver.DB) as db:
-            for table in ("orders", "bonds"):
-                db.execute(f"CREATE TABLE {table} (preimage TEXT)")
-            db.execute("CREATE TABLE liquidity_bonds "
-                       "(id TEXT, kind TEXT, order_id TEXT, preimage TEXT, slashed_at INTEGER)")
             db.execute("INSERT INTO liquidity_bonds VALUES ('b1', 'ring', 'o1', 'sealed1:00', NULL)")
         driver.audit({})
         assert not [f for f in driver.findings if f["kind"] == "bond-taken"], driver.findings
@@ -521,6 +522,62 @@ def check_a_bond_the_instance_took_is_money():
         driver.audit({})
         taken = sorted((f["bond_of"], f["order"], f["money"]) for f in driver.findings if f["kind"] == "bond-taken")
         assert taken == [("lease", "o2", True), ("ring", "o1", True)], driver.findings
+
+
+def check_a_database_nobody_could_read_is_a_finding():
+    """An audit that cannot read the instance's database does not know whether a bond was taken. One such audit is made
+    up for by the next; three in a row, or the last one, are a finding."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        driver = load_driver(work)
+        driver.NODE_PROBES = {}
+        readable = driver.DB
+        for _ in range(2):  # two that fail, one that does not: no finding
+            driver.DB = str(work / "missing.db")
+            driver.audit({})
+            driver.audit({})
+            driver.DB = readable
+            driver.audit({})
+        assert not driver.findings, driver.findings
+        driver.DB = str(work / "missing.db")
+        for _ in range(5):
+            driver.audit({})
+        assert [(f["kind"], f["money"]) for f in driver.findings] == [("db-unread", False)], driver.findings
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.DB = str(Path(tmp) / "missing.db")
+        driver.audit({}, final=True)
+        assert [f["kind"] for f in driver.findings] == ["db-unread"], driver.findings
+
+
+def check_a_soak_with_something_open_does_not_pass():
+    """No findings, but a run that had not ended when the soak did: neither clean nor failed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        line, code = driver.verdict(0)
+        assert line.startswith("SOAK PASS") and code == 0, line
+        line, code = driver.verdict(2)
+        assert line.startswith("SOAK INCOMPLETE: 2 runs") and code == 3, line
+        driver.finding("over-grant", True)
+        line, code = driver.verdict(2)
+        assert line == "SOAK FAIL: 1 findings, 1 about money" and code == 1, line
+
+
+def check_a_late_ring_is_still_looked_at_when_it_ends():
+    """A ring reported as stuck that ends after all, without this member's channel: that is said too, once."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        driver.AGENTS, driver.NODE_PROBES = ["alice"], {}
+        listed = {"run": "ring-1", "finished": False, "state": "open", "channel": None, "order_id": "order-1"}
+        driver.call = lambda _agent, method, *_: {"result": {"runs": [listed] if method == "ring.list" else []}}
+        driver.runs.append({"agent": "alice", "run": "ring-1", "kind": "ring",
+                            "started": time.time() - 100, "deadline": time.time() - 1})
+        driver.audit({})
+        assert [f["kind"] for f in driver.findings] == ["run-stuck"], driver.findings
+        listed.update(finished=True, state="partial")
+        driver.audit({})
+        driver.audit({})
+        assert [f["kind"] for f in driver.findings] == ["run-stuck", "ring-not-opened"], driver.findings
 
 
 def check_a_ring_has_time_for_six_blocks():
@@ -596,16 +653,14 @@ def check_an_unsealed_preimage_is_reported():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         driver = load_driver(work)
-        driver.DB = str(work / "instance.db")
         with sqlite3.connect(driver.DB) as db:
             for table in tables:
-                db.execute(f"CREATE TABLE {table} (preimage TEXT)")
-                db.executemany(f"INSERT INTO {table} VALUES (?)", [(None,), ("sealed1:0011",)])
+                db.executemany(f"INSERT INTO {table} (preimage) VALUES (?)", [(None,), ("sealed1:0011",)])
         driver.audit({})
         assert not [f for f in driver.findings if f["kind"] == "preimage-unsealed"], driver.findings
         with sqlite3.connect(driver.DB) as db:
             for table in tables:
-                db.execute(f"INSERT INTO {table} VALUES ('0011')")
+                db.execute(f"INSERT INTO {table} (preimage) VALUES ('0011')")
         driver.audit({})
         bare = [(f["table"], f["rows"]) for f in driver.findings if f["kind"] == "preimage-unsealed"]
         assert bare == [(table, 1) for table in tables], driver.findings
@@ -645,6 +700,9 @@ if __name__ == "__main__":
                   check_a_ring_with_bonds_is_given_its_bond_grace,
                   check_a_ring_member_that_never_opened_is_a_finding,
                   check_a_bond_the_instance_took_is_money,
+                  check_a_database_nobody_could_read_is_a_finding,
+                  check_a_soak_with_something_open_does_not_pass,
+                  check_a_late_ring_is_still_looked_at_when_it_ends,
                   check_a_ring_has_time_for_six_blocks,
                   check_a_planted_overspent_grant_fails_the_soak,
                   check_a_payment_close_to_its_expiry_is_money,

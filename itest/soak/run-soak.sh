@@ -4,14 +4,14 @@
 # relays go away and the chain reorganises; an auditor checks what must always hold. Inside a VM:
 #
 #   kata-run --cwd ~/Projects/bipnip --net --timeout 10800 -- \
-#     env SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh  (the smoke:
-#     a kata-run job lives an hour at most, setup included)
+#     env BIPNIPD_REV=<commit> SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh
+#     (the smoke: a kata-run job lives an hour at most, setup included)
 #
 # and for days in the booty lab (sovtech/booty bipnip-soak/), which sets SOAK_PREBUILT (the built
 # binaries), SOAK_HOLD and SOAK_BIPNIPD_SRC, and has nothing to download. SOAK_CHAIN is regtest (default) or
 # signet. Tunables (digits only):
-#   SOAK_MINUTES (default 60), SOAK_DRAIN_SECS (default 3600), SOAK_BLOCK_SECS (mean block interval,
-#   default 600),
+#   SOAK_MINUTES (default 60), SOAK_DRAIN_SECS (how long what is under way may take to end after that, default
+#   86400; the soak stops as soon as it has), SOAK_BLOCK_SECS (mean block interval, default 600),
 #   SOAK_AUDIT_SECS (default 600), SOAK_FAULT_SECS (mean time between faults, default 1800),
 #   SOAK_SEED (default: the time). BIPNIPD_REV picks the instance.
 #
@@ -36,11 +36,12 @@ print(d)' "$@"; }
 wait_until() { local secs=$1; shift; local t=0; until "$@" >/dev/null 2>&1; do sleep 1; t=$((t+1)); [ "$t" -lt "$secs" ] || return 1; done; }
 digits() { [[ "$2" =~ ^[0-9]+$ ]] || fail "$1 must be digits"; }
 SOAK_MINUTES=${SOAK_MINUTES:-60}; digits SOAK_MINUTES "$SOAK_MINUTES"
-SOAK_DRAIN_SECS=${SOAK_DRAIN_SECS:-3600}; digits SOAK_DRAIN_SECS "$SOAK_DRAIN_SECS"
+SOAK_DRAIN_SECS=${SOAK_DRAIN_SECS:-86400}; digits SOAK_DRAIN_SECS "$SOAK_DRAIN_SECS"
 SOAK_BLOCK_SECS=${SOAK_BLOCK_SECS:-600}; digits SOAK_BLOCK_SECS "$SOAK_BLOCK_SECS"
 SOAK_AUDIT_SECS=${SOAK_AUDIT_SECS:-600}; digits SOAK_AUDIT_SECS "$SOAK_AUDIT_SECS"
 SOAK_FAULT_SECS=${SOAK_FAULT_SECS:-1800}; digits SOAK_FAULT_SECS "$SOAK_FAULT_SECS"
 SOAK_SEED=${SOAK_SEED:-$(date +%s)}; digits SOAK_SEED "$SOAK_SEED"
+SOAK_BLOCK_SECS=$((10#$SOAK_BLOCK_SECS))   # "0600" is 600, not octal
 
 BTC_V=30.4
 BTC_SHA=051a18c595d9a27df23cb7187ff9fb343e90943cb142af751e12787806500c3d
