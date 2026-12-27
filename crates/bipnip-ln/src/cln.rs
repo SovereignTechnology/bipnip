@@ -43,6 +43,8 @@ use crate::{
 
 /// Deadline for one RPC.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for opening a channel, which waits for the other node.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a payment is looked at while waiting for it.
 const POLL: Duration = Duration::from_millis(500);
 /// The lock time the `hold` plugin's `holdinvoice` gives every invoice, in blocks. It cannot be
@@ -149,7 +151,16 @@ impl ClnBackend {
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, BackendError> {
-        match tokio::time::timeout(RPC_TIMEOUT, call_on(&self.socket, method, params)).await {
+        self.rpc_within(RPC_TIMEOUT, method, params).await
+    }
+
+    async fn rpc_within(
+        &self,
+        wait: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BackendError> {
+        match tokio::time::timeout(wait, call_on(&self.socket, method, params)).await {
             Ok(answer) => answer,
             Err(_) => Err(BackendError::Unavailable(
                 "Core Lightning did not answer in time".into(),
@@ -455,8 +466,11 @@ impl LightningBackend for ClnBackend {
         }
         // Core Lightning takes a fee rate per 1000 vbytes.
         let feerate = format!("{}perkb", req.feerate_sat_vb.saturating_mul(1000));
+        // Without an answer the node goes on with it, for as long as the other node stays
+        // connected: [`LightningBackend::unanswered_open_ends_after`] is `None` here.
         let answer = self
-            .rpc(
+            .rpc_within(
+                OPEN_TIMEOUT,
                 "fundchannel",
                 json!({
                     "id": req.remote_pubkey,
@@ -465,10 +479,12 @@ impl LightningBackend for ClnBackend {
                     "announce": req.announce,
                 }),
             )
-            .await?;
-        let txid = text(&answer, "txid", "funding transaction")?;
+            .await
+            .map_err(BackendError::after_open)?;
+        let txid =
+            text(&answer, "txid", "funding transaction").map_err(BackendError::after_open)?;
         let Some(output) = answer["outnum"].as_u64() else {
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::MayOpen(
                 "Core Lightning's answer has no funding output".into(),
             ));
         };
@@ -662,6 +678,36 @@ mod tests {
         assert_eq!(scid_block("108x1x0"), Some(108));
         assert_eq!(scid_block("x1x0"), None);
         assert_eq!(scid_block(""), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_the_node_did_not_answer_may_still_happen() {
+        // #154: a node that takes the request and says nothing.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bipnip-cln-154-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("dir");
+        let socket = dir.join("lightning-rpc");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let node = ClnBackend::connect(&socket);
+        let request = OpenRequest {
+            remote_pubkey: format!("02{}", "11".repeat(32)),
+            remote_addr: None,
+            capacity_sat: 100_000,
+            announce: true,
+            feerate_sat_vb: 1,
+        };
+        let start = tokio::time::Instant::now();
+        let answer = node.open_channel(&request).await;
+        assert_eq!(start.elapsed(), OPEN_TIMEOUT);
+        assert!(
+            matches!(answer, Err(BackendError::MayOpen(_))),
+            "{answer:?}"
+        );
+        // Core Lightning does not give up on the other node by itself.
+        assert_eq!(node.unanswered_open_ends_after(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -65,6 +65,13 @@ pub(crate) struct World {
     pub(crate) refuse_opens: u32,
     /// How many channel opens to fund and then answer with an error, as an answer lost on the way.
     pub(crate) lose_open_answers: u32,
+    /// How many channel opens to leave without an answer and without a channel, as when the other
+    /// node takes the connection and says nothing.
+    pub(crate) unanswered_opens: u32,
+    /// How often a node was asked to open a channel.
+    pub(crate) opens_asked: u32,
+    /// What the nodes say of how long they may still go through with an unanswered open.
+    pub(crate) open_ends_after: Option<std::time::Duration>,
     /// How many channel lists to fail next, as a node that does not answer.
     pub(crate) fail_channel_lists: u32,
     /// How many channel lists to answer next without any channel, as a node that has not seen
@@ -446,6 +453,11 @@ impl LightningBackend for Node {
     }
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
+        w.opens_asked += 1;
+        if w.unanswered_opens > 0 {
+            w.unanswered_opens -= 1;
+            return Err(BackendError::MayOpen("no answer in time".into()));
+        }
         if w.refuse_opens > 0 {
             w.refuse_opens -= 1;
             return Err(BackendError::Rejected(
@@ -465,9 +477,12 @@ impl LightningBackend for Node {
         });
         if w.lose_open_answers > 0 {
             w.lose_open_answers -= 1;
-            return Err(BackendError::Rejected("the answer was lost".into()));
+            return Err(BackendError::MayOpen("the answer was lost".into()));
         }
         Ok(outpoint)
+    }
+    fn unanswered_open_ends_after(&self) -> Option<std::time::Duration> {
+        self.world.lock().expect("world").open_ends_after
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
         let me = self.id();

@@ -36,6 +36,11 @@ pub enum BackendError {
     Rejected(String),
     /// This backend cannot do this at all (for example, hold invoices on CLN without the plugin).
     Unsupported(&'static str),
+    /// Only from [`LightningBackend::open_channel`]: the node was asked for the channel, and what
+    /// came of it is not known. It may have opened it, or still do so, for as long as
+    /// [`LightningBackend::unanswered_open_ends_after`] says. Asked again before that, it may
+    /// open two (#154).
+    MayOpen(String),
 }
 
 impl std::fmt::Display for BackendError {
@@ -44,6 +49,12 @@ impl std::fmt::Display for BackendError {
             BackendError::Unavailable(e) => write!(f, "lightning node unavailable: {e}"),
             BackendError::Rejected(e) => write!(f, "lightning node rejected the request: {e}"),
             BackendError::Unsupported(what) => write!(f, "not supported by this backend: {what}"),
+            BackendError::MayOpen(e) => {
+                write!(
+                    f,
+                    "the lightning node may have opened the channel, or still open it: {e}"
+                )
+            }
         }
     }
 }
@@ -60,6 +71,15 @@ impl BackendError {
         match self {
             BackendError::Unavailable(m) => BackendError::Unavailable(after(m)),
             BackendError::Rejected(m) => BackendError::Rejected(after(m)),
+            other => other,
+        }
+    }
+
+    /// The same error from a node that had been asked to open a channel: without an answer, that
+    /// may still happen.
+    pub fn after_open(self) -> Self {
+        match self {
+            BackendError::Unavailable(m) => BackendError::MayOpen(m),
             other => other,
         }
     }
@@ -356,7 +376,16 @@ pub trait LightningBackend: Send + Sync {
     }
 
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
+    /// [`BackendError::MayOpen`] when the node was asked and did not say what came of it; on any
+    /// other error there is no channel, and there will be none.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
+
+    /// How long after an open that ended in [`BackendError::MayOpen`] the node may still go
+    /// through with it. `None` if it never gives up on the other node by itself: a caller then
+    /// asks for no other channel in its place. A backend that wraps another passes this on.
+    fn unanswered_open_ends_after(&self) -> Option<Duration> {
+        None
+    }
 
     /// Pending and open channels with `remote_pubkey`. A channel that is closing is not here,
     /// once the node knows it is ([`LightningBackend::close_lag_blocks`]).

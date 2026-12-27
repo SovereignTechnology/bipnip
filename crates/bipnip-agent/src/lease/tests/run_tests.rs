@@ -21,6 +21,7 @@ use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
     SellerConfig, SellerRun, SellerState, TakeRequest,
 };
+use crate::lease::store::StoreError;
 use crate::lease::watch::Ending;
 use crate::lease::{
     DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
@@ -986,6 +987,70 @@ async fn a_refused_open_is_tried_again_after_a_growing_wait() {
     // The next try goes through.
     let report = seller.tick(node, NOW + 210).await.expect("tick");
     assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
+}
+
+#[tokio::test]
+async fn a_seller_asks_for_no_second_channel_while_its_node_may_still_open_the_first() {
+    // #154, as for a ring's member: the buyer's node takes the connection and says nothing.
+    for ends_after in [Some(1_800), None] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = stage.world.lock().expect("world");
+            world.unanswered_opens = u32::MAX;
+            world.open_ends_after = ends_after.map(std::time::Duration::from_secs);
+        }
+        let asked = || stage.world.lock().expect("world").opens_asked;
+        // On disk before the node is asked: once it is not, nothing is asked.
+        let full = |_: &SellerRun| Err(StoreError::Corrupt("the disk is full".into()));
+        let failed = seller.step(node, NOW, &full).await;
+        assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
+        assert_eq!(asked(), 0);
+        let kept = std::sync::Mutex::new(Vec::new());
+        let keep = |run: &SellerRun| {
+            kept.lock().expect("kept").push((asked(), run.to_json()?));
+            Ok(())
+        };
+        assert!(seller.step(node, NOW, &keep).await.is_err(), "no answer");
+        assert_eq!(asked(), 1);
+        let kept = kept.lock().expect("kept").clone();
+        assert_eq!(kept[0].0, 0, "kept before the node was asked");
+        let mut stopped = SellerRun::from_json(&kept[0].1).expect("run");
+        let end = NOW + ends_after.unwrap_or(7 * 86_400);
+        for now in (NOW + 1..end).step_by(601).chain([end - 1]) {
+            assert!(seller.tick(node, now).await.expect("tick").is_empty());
+            assert!(stopped.tick(node, now).await.expect("tick").is_empty());
+        }
+        assert_eq!((asked(), seller.state()), (1, SellerState::Opening));
+        if ends_after.is_some() {
+            stage.world.lock().expect("world").unanswered_opens = 0;
+            assert_eq!(stopped.tick(node, end + 1).await.expect("tick").len(), 1);
+            assert_eq!((asked(), stage.channels()), (2, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_seller_whose_open_was_refused_keeps_that_too() {
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.world.lock().expect("world").refuse_opens = 1;
+    let kept = std::sync::Mutex::new(String::new());
+    let keep = |run: &SellerRun| {
+        *kept.lock().expect("kept") = run.to_json()?;
+        Ok(())
+    };
+    assert!(seller.step(node, NOW, &keep).await.is_err(), "refused");
+    let last = kept.lock().expect("kept").clone();
+    let mut resumed = SellerRun::from_json(&last).expect("run");
+    assert_eq!(resumed.tick(node, NOW + 1).await.expect("tick").len(), 1);
+    assert_eq!(stage.channels(), 1);
 }
 
 /// The first moment at or after `from` when the run sends again, looked for up to two days on.

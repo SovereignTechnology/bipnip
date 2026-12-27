@@ -272,6 +272,37 @@ impl Wired {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_was_not_answered_is_stored_as_such() {
+    // #154: the step ends in an error, and the file must know of the open all the same.
+    let wired = Wired::new("unanswered").await;
+    let (stage, store) = (&wired.stage, &wired.seller_store);
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let mut link = wired.seller_link().await;
+    stage.world.lock().expect("world").unanswered_opens = 1;
+    let asked = || stage.world.lock().expect("world").opens_asked;
+    let mut problems = Vec::new();
+    for at in NOW..NOW + 5 {
+        let step = step_seller(&mut seller, &mut link, &stage.seller_node, store, at);
+        problems = step.await.expect("step").problems;
+        if asked() == 1 {
+            break;
+        }
+    }
+    assert_eq!((asked(), problems.len()), (1, 1), "{problems:?}");
+    // The agent stops there: what goes on is what the file says.
+    drop(seller);
+    let mut stored = store.load().expect("load").sellers.remove(0);
+    assert_eq!(stored.state(), SellerState::Opening);
+    let at = NOW + 700;
+    let report = step_seller(&mut stored, &mut link, &stage.seller_node, store, at)
+        .await
+        .expect("step");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(asked(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lease_runs_over_a_relay_and_survives_both_agents_restarting() {
     let mut wired = Wired::new("restart").await;
     let stage_now = super::super::NOW;

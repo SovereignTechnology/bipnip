@@ -160,13 +160,14 @@ pub async fn step(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
-    let ticked = run.tick(&checked, now).await;
+    let ticked = run.step(&checked, now, &|run| store.save(run)).await;
     report.problems.extend(checked.notes());
     match ticked {
         Ok(messages) => {
             store.save(run)?;
             send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
+        Err(RingRunError::Store(e)) => return Err(e),
         Err(e) => report.node_error(&e),
     }
     if run.outcome_owed() {

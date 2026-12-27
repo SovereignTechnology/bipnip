@@ -664,6 +664,12 @@ impl LightningBackend for Guard<'_> {
         }
     }
 
+    // Forwarded, not left to the trait's default: a run would never open again on a node that
+    // gives an unanswered open up (#154).
+    fn unanswered_open_ends_after(&self) -> Option<std::time::Duration> {
+        self.inner.unanswered_open_ends_after()
+    }
+
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
         self.inner.channels_with(remote_pubkey).await
     }
@@ -1305,6 +1311,22 @@ mod tests {
             .await
             .expect("asked again");
         assert_eq!(guard.into_grant().opened_sat, 500_000);
+
+        // No answer: the node may still open it, so the grant stays used up, and the run learns how
+        // long that can take from the node itself (#154).
+        let grant = Grant::new("ring-0f".into(), 10, at_2(500_000), false);
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        ours.world.lock().expect("world").unanswered_opens = 1;
+        let unanswered = guard.open_channel(&open(500_000, &theirs.id())).await;
+        assert!(
+            matches!(unanswered, Err(BackendError::MayOpen(_))),
+            "{unanswered:?}"
+        );
+        assert_eq!(guard.snapshot().opened_sat, 500_000);
+        for ends_after in [None, Some(std::time::Duration::from_secs(7))] {
+            ours.world.lock().expect("world").open_ends_after = ends_after;
+            assert_eq!(guard.unanswered_open_ends_after(), ends_after);
+        }
 
         // With a list of peers, a node outside it gets no channel, whatever was granted.
         policy.allowed_peers = vec![theirs.id()];
