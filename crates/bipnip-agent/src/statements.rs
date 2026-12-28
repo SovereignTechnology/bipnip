@@ -616,7 +616,7 @@ pub(crate) mod tests {
         }
 
         /// Has it answer until the test ends, and gives its address.
-        async fn run(mut self) -> String {
+        pub(crate) async fn run(mut self) -> String {
             let (listener, url) = listener().await;
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
@@ -666,7 +666,7 @@ pub(crate) mod tests {
                 Way::Warns => vec![notice, all],
             };
             let until = filter["until"].as_u64().unwrap_or(u64::MAX);
-            let limit = filter["limit"].as_u64().expect("a limit") as usize;
+            let limit = filter["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
             let by = filter["authors"].as_array();
             let named = filter["#d"].as_array();
             let finds = self.finds;

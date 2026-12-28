@@ -22,6 +22,7 @@ use nostr_sdk::prelude::{
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
+use crate::statements::{Found, Look};
 
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -37,6 +38,10 @@ pub const MAX_PAGES: usize = 8;
 /// repeats smaller than this ends a relay's read; a relay that caps pages lower could hide part
 /// of a flooded second without the read saying so. Relays cap pages in the hundreds.
 const MIN_PAGE_CAP: usize = 100;
+
+/// How many nodes of one instance are looked at to find the one that still stands, the last bound
+/// first. An instance runs one node; the others are those it has moved away from.
+const MAX_INSTANCE_NODES: usize = 5;
 
 /// What one paged read brought back.
 #[derive(Debug, Default)]
@@ -490,8 +495,8 @@ pub struct PublishReport {
     pub failed: Vec<(String, String)>,
 }
 
-/// A client connected to `relays`, or an error when there are none.
-pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
+/// A client that knows `relays` and is not connected to them, or an error when there are none.
+async fn knowing(relays: &[String]) -> Result<Client, String> {
     if relays.is_empty() {
         return Err("no relays configured".into());
     }
@@ -502,6 +507,12 @@ pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
             .await
             .map_err(|e| format!("relay {url}: {e}"))?;
     }
+    Ok(client)
+}
+
+/// A client connected to `relays`, or an error when there are none.
+pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
+    let client = knowing(relays).await?;
     client.connect().and_wait(RELAY_TIMEOUT).await;
     Ok(client)
 }
@@ -556,9 +567,16 @@ pub async fn fetch_statements(
 }
 
 /// The node `instance` runs on `network`, by its own published binding (66 hex), if the relays
-/// hold one. Only statements that verify count: signed by the instance's key and by the node
-/// they name. For each node the newest decides, so a revocation ends an older binding of that
-/// node. A relay can withhold the binding, but cannot point it at another node.
+/// hold one that still stands. Only statements that verify count: a binding is signed by the
+/// instance's key and by the node, a revocation by the node alone, whoever published it. For each
+/// node the newest decides, so a revocation ends an older binding of that node. A relay can
+/// withhold a statement, but cannot point the binding at another node.
+///
+/// What the instance's key published says which nodes those may be. Each is then read as it is
+/// right before a payment ([`crate::payee`]): everything that names it, and what the instance's key
+/// published of it. A run keeps the node it starts with, so one that was revoked under another key
+/// would never be paid. An error when a node cannot be read to the end: no payment would go out
+/// then either, and an older node may not stand in for it.
 pub async fn fetch_instance_node(
     instance: &PublicKey,
     network: Network,
@@ -571,17 +589,40 @@ pub async fn fetch_instance_node(
     let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
     client.shutdown().await;
     let events = fetched.map_err(|e| format!("fetch: {e}"))?;
-    let statements: Vec<_> = events
+    let mut said: Vec<_> = events
         .iter()
         .filter(|event| event.pubkey == *instance)
         .filter_map(|event| SignedStatement::from_event(event).ok())
         .collect();
-    Ok(newest_instance_node(
-        &statements,
-        instance,
-        network,
-        Timestamp::now().as_secs(),
-    ))
+    // A look has connections of its own.
+    let client = knowing(relays).await?;
+    let now = || Timestamp::now().as_secs();
+    let half =
+        |why: &str| format!("the statements of the instance's node could not all be read ({why})");
+    for _ in 0..MAX_INSTANCE_NODES {
+        let Some(node) = newest_instance_node(&said, instance, network, now()) else {
+            return Ok(None);
+        };
+        let stands = |said: &[SignedStatement]| {
+            newest_instance_node(said, instance, network, now()).as_ref() == Some(&node)
+        };
+        let (look, found) = Look::at(&client, &node).await.map_err(|why| half(&why))?;
+        let found = Found::all([found, look.by(&[*instance]).await]);
+        if let Some(why) = &found.missing {
+            return Err(half(why));
+        }
+        let found = found.statements(now());
+        let listed = stands(&found);
+        said.extend(found);
+        if stands(&said) {
+            return if listed {
+                Ok(Some(node))
+            } else {
+                Err(half("the relays that answered do not hold its binding"))
+            };
+        }
+    }
+    Err("the instance's newest bindings are all of nodes that no longer stand by them".into())
 }
 
 /// The node that `statements` bind to `instance` on `network` at `now` (unix seconds). For each node
@@ -959,6 +1000,8 @@ mod tests {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use secp256k1::{Secp256k1, SecretKey};
 
+    use crate::statements::tests::{Fake, Finds, Way};
+
     fn node_key(n: u8) -> (SecretKey, secp256k1::PublicKey) {
         let mut b = [0u8; 32];
         b[31] = n;
@@ -968,6 +1011,11 @@ mod tests {
     }
 
     fn binding(keys: &Keys, node: u8, action: Action, at: u64) -> Event {
+        published(keys, keys, node, action, at)
+    }
+
+    /// What `node` says of `keys` at `at`, in an event of `publisher`.
+    fn published(publisher: &Keys, keys: &Keys, node: u8, action: Action, at: u64) -> Event {
         let (sk, pk) = node_key(node);
         let statement = Statement::new(
             action,
@@ -983,7 +1031,7 @@ mod tests {
             node_signature,
         }
         .to_event_builder()
-        .finalize(keys)
+        .finalize(publisher)
         .expect("sign")
     }
 
@@ -1691,6 +1739,109 @@ mod tests {
         let on = Network::Signet;
         let found = newest_instance_node(&read(&[first]), &instance.public_key(), on, now);
         assert_eq!(found, None);
+    }
+
+    /// A node signs its revocation, and anyone may publish it. So may another key's holder publish a
+    /// newer binding of the node to that key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_left_under_another_key_is_not_the_instances() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let (instance, other) = (Keys::generate(), Keys::generate());
+        let key = instance.public_key();
+        let node = |n: u8| Some(node_key(n).1.to_string());
+        let found = || fetch_instance_node(&key, Network::Regtest, &relays);
+        assert_eq!(found().await, Ok(None));
+        let steps = [
+            (binding(&instance, 1, Action::Bind, 100), node(1)),
+            (binding(&instance, 2, Action::Bind, 200), node(2)),
+            (binding(&instance, 3, Action::Bind, 300), node(3)),
+            // Another key's word that is older than the binding ends nothing.
+            (
+                published(&other, &instance, 3, Action::Revoke, 299),
+                node(3),
+            ),
+            // The instance's own binding is still there each time, and the newest of its key.
+            (
+                published(&other, &instance, 3, Action::Revoke, 300),
+                node(2),
+            ),
+            (binding(&other, 2, Action::Bind, 400), node(1)),
+            (published(&other, &instance, 1, Action::Revoke, 400), None),
+        ];
+        for (event, now) in steps {
+            publish(&event, &relays).await.expect("publish");
+            assert_eq!(found().await, Ok(now), "after {}", event.created_at);
+        }
+        let network = Network::Signet;
+        assert_eq!(fetch_instance_node(&key, network, &relays).await, Ok(None));
+    }
+
+    /// The instance's node is one that a payment would go to now, or none is given. An older node
+    /// does not stand in for one that could not be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instances_node_that_cannot_be_read_again_is_an_error() {
+        let instance = Keys::generate();
+        let key = instance.public_key();
+        let holds = |node: u8, at: u64| {
+            let event = binding(&instance, node, Action::Bind, at);
+            Fake::holding(vec![(at, event.as_json())])
+        };
+        let node = |n: u8| Ok(Some(node_key(n).1.to_string()));
+        let found = async |fakes: Vec<Fake>| {
+            let mut relays = Vec::new();
+            for fake in fakes {
+                relays.push(fake.run().await);
+            }
+            fetch_instance_node(&key, Network::Regtest, &relays).await
+        };
+        let half = |found: Result<Option<String>, String>| {
+            let why = found.expect_err("no node");
+            assert!(why.contains("could not all be read"), "{why}");
+        };
+        // The first answer is to what the instance published. The rest is about the node.
+        let then = |way| Fake {
+            ways: vec![Way::Well, way],
+            ..holds(2, 200)
+        };
+        assert_eq!(found(vec![then(Way::Well)]).await, node(2));
+        // The relay gives nothing any more, or not all.
+        half(found(vec![then(Way::Refuses)]).await);
+        half(found(vec![then(Way::BreaksOff)]).await);
+        // Another relay still answers, and knows only the node before.
+        assert_eq!(found(vec![then(Way::Well), holds(1, 100)]).await, node(2));
+        half(found(vec![then(Way::Refuses), holds(1, 100)]).await);
+        half(found(vec![then(Way::BreaksOff), holds(1, 100)]).await);
+        // One that finds nothing by the node's name has it under the instance's key.
+        let finds = Finds::Nothing;
+        let unnamed = Fake {
+            finds,
+            ..holds(2, 200)
+        };
+        assert_eq!(found(vec![unnamed]).await, node(2));
+    }
+
+    /// Nodes cost nothing to make, so an instance's key can name any number of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_so_many_nodes_of_an_instance_are_looked_at() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let (instance, other) = (Keys::generate(), Keys::generate());
+        let key = instance.public_key();
+        let most = MAX_INSTANCE_NODES as u8;
+        for n in 1..=most + 1 {
+            let bound = binding(&instance, n, Action::Bind, 100 + u64::from(n));
+            publish(&bound, &relays).await.expect("publish");
+        }
+        let revoked = |n: u8| published(&other, &instance, n, Action::Revoke, 300);
+        for n in 3..=most + 1 {
+            publish(&revoked(n), &relays).await.expect("publish");
+        }
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        assert_eq!(found, Ok(Some(node_key(2).1.to_string())));
+        publish(&revoked(2), &relays).await.expect("publish");
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        assert!(found.is_err(), "{found:?}");
     }
 
     /// An info event (kind 38385) signed by `keys` at `at`, with `tags` as `[name, value]`.
