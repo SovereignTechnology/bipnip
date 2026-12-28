@@ -4,7 +4,7 @@
 # relays go away and the chain reorganises; an auditor checks what must always hold. Inside a VM:
 #
 #   kata-run --cwd ~/Projects/bipnip --net --timeout 10800 -- \
-#     env BIPNIPD_REV=<commit> SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh
+#     env BIPNIPD_REV=6c1a53d565a0 SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh
 #     (the smoke: a kata-run job lives an hour at most, setup included)
 #
 # and for days in the booty lab (sovtech/booty bipnip-soak/), which sets SOAK_PREBUILT (the built
