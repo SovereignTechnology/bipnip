@@ -3495,7 +3495,6 @@ async fn a_member_goes_on_asking_a_node_that_refuses_until_close_to_the_end_of_t
     assert_eq!(longest(14 * 86_400), 600);
 }
 
-<<<<<<< HEAD
 /// A run's file as it was put on disk last, and how often the node had been asked for a channel
 /// each time.
 #[derive(Default)]
@@ -3651,8 +3650,6 @@ async fn an_open_that_was_refused_or_cannot_be_kept_leaves_nothing_to_wait_for()
     assert_eq!(table.channels().len(), 1);
 }
 
-=======
->>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
 #[tokio::test]
 async fn a_member_that_waits_after_a_failed_open_still_finds_its_channel() {
     // #140: the wait holds back the next open, never the look for a channel that the failed one
