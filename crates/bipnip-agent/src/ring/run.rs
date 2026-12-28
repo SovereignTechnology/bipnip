@@ -1603,8 +1603,9 @@ impl RingRun {
                             self.open_wait = Some((failed_at.saturating_add(wait), failed));
                             if matches!(e, BackendError::MayOpen(_)) {
                                 self.open_asked_at = Some(failed_at);
-                                // Not saved, the time from before the open is on disk still. That
-                                // is no reason to stop looking for the channel.
+                                // Not saved, the time from before the open is on disk still. The
+                                // step ends with what the node said: `link` saves the run again,
+                                // and tells of both if it cannot.
                                 let _ = keep(self);
                             } else {
                                 self.open_asked_at = None;

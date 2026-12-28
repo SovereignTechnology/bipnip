@@ -72,6 +72,8 @@ pub(crate) struct World {
     /// How many channel opens to leave without an answer and without a channel, as when the other
     /// node takes the connection and says nothing.
     pub(crate) unanswered_opens: u32,
+    /// The node takes an open and says nothing, for as long as anybody waits.
+    pub(crate) silent_opens: bool,
     /// How often a node was asked to open a channel.
     pub(crate) opens_asked: u32,
     /// What the nodes say of how long they may still go through with an unanswered open.
@@ -480,8 +482,15 @@ impl LightningBackend for Node {
         Ok(())
     }
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
+        let silent = {
+            let mut w = self.world.lock().expect("world");
+            w.opens_asked += 1;
+            w.silent_opens
+        };
+        if silent {
+            return std::future::pending().await;
+        }
         let mut w = self.world.lock().expect("world");
-        w.opens_asked += 1;
         if w.unanswered_opens > 0 {
             w.unanswered_opens -= 1;
             return Err(BackendError::MayOpen("no answer in time".into()));

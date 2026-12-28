@@ -1402,7 +1402,8 @@ impl SellerRun {
                                 if matches!(e, LeaseStepError::Node(BackendError::MayOpen(_))) {
                                     self.open_asked_at = Some(refused_at);
                                     // Not saved, the time from before the open is on disk still.
-                                    // That is no reason to stop looking for the channel.
+                                    // The step ends with what the node said: `link` saves the run
+                                    // again, and tells of both if it cannot.
                                     let _ = keep(self);
                                 } else {
                                     self.open_asked_at = None;

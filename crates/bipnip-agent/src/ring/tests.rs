@@ -3826,8 +3826,8 @@ async fn a_member_asks_for_no_second_channel_while_its_node_may_still_open_the_f
 }
 
 #[tokio::test]
-async fn a_member_that_was_not_answered_is_stored_as_such() {
-    // #154: the step ends in an error, and the file must know of the open all the same.
+async fn a_member_stopped_while_its_node_is_asked_is_stored_as_such() {
+    // #154: the step never ends, and the file must know of the open all the same.
     use nostr_sdk::local_relay::MockRelay;
 
     use crate::lease::link::Link;
@@ -3846,14 +3846,21 @@ async fn a_member_that_was_not_answered_is_stored_as_such() {
     let mut link = Link::connect(&relays, identity, trade, table.instance.public_key(), 0, 0)
         .await
         .expect("link");
-    table.world.lock().expect("world").unanswered_opens = 1;
+    table.world.lock().expect("world").silent_opens = true;
     let asked = || table.world.lock().expect("world").opens_asked;
-    let report = step(&mut runs[1], &mut link, &member.node, &store, NOW + 10)
-        .await
-        .expect("step");
-    assert_eq!((asked(), report.problems.len()), (1, 1), "{report:?}");
+    tokio::select! {
+        ended = step(&mut runs[1], &mut link, &member.node, &store, NOW + 10) => {
+            panic!("the step ended: {:?}", ended.map(|report| report.problems))
+        }
+        () = async {
+            while asked() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
     // The agent stops there: what goes on is what the file says.
     drop(runs);
+    table.world.lock().expect("world").silent_opens = false;
     let mut stored = store.load().expect("load").runs.remove(0);
     let report = step(&mut stored, &mut link, &member.node, &store, NOW + 700)
         .await
