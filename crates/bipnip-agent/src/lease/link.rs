@@ -624,7 +624,14 @@ pub async fn step_seller(
                 store.save_seller(run)?;
             }
         }
-        Err(e) => report.problems.push(format!("node: {e}")),
+        Err(e) => {
+            // What it learned before the node failed is kept: that a bond claim was paid, say, or
+            // when the time to claim one began.
+            store
+                .save_seller(run)
+                .map_err(|save| save.after_node_error(&e))?;
+            report.problems.push(format!("node: {e}"));
+        }
     }
     // After the look at our node, which may have failed the same way: told once.
     for e in &node_errors {

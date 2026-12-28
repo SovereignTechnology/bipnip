@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -15,13 +16,16 @@ use axum::extract::ws::{Message as WsMsg, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bipnip_webhost::agent::{AgentLink, MAX_AGENT_BODY, MAX_AGENT_STREAMS};
-use bipnip_webhost::app::{AppState, router};
+use bipnip_webhost::app::{AppState, MAX_WS_MESSAGE, router};
 use bipnip_webhost::connector::LoopbackForTests;
 use bipnip_webhost::federation::Coordinators;
 use bipnip_webhost::security::Allowed;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as TMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -117,7 +121,11 @@ async fn host_with(agent: Option<AgentLink>) -> SocketAddr {
 
 /// The same, with coordinators reached (`tor`) or off, as with `--no-tor`.
 async fn host_built(agent: Option<AgentLink>, tor: bool) -> SocketAddr {
-    let coordinator = mock_coordinator().await;
+    host_before(mock_coordinator().await, agent, tor).await
+}
+
+/// The same, in front of the given coordinator.
+async fn host_before(coordinator: SocketAddr, agent: Option<AgentLink>, tor: bool) -> SocketAddr {
     let dist = dist(coordinator.port());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -359,7 +367,7 @@ async fn relay_websocket_is_proxied_only_for_our_origin() {
     let addr = host().await;
     let url = format!("ws://{addr}/mainnet/temple/relay/");
 
-    let mut req = url.clone().into_client_request().expect("req");
+    let mut req = url.into_client_request().expect("req");
     req.headers_mut()
         .insert("origin", "http://evil.example".parse().expect("hv"));
     let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
@@ -368,16 +376,76 @@ async fn relay_websocket_is_proxied_only_for_our_origin() {
         "cross-site websocket refused"
     );
 
-    let mut req = url.into_client_request().expect("req");
-    req.headers_mut()
-        .insert("origin", format!("http://{addr}").parse().expect("hv"));
-    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    let (mut ws, _) = tokio_tungstenite::client_async(req, stream)
-        .await
-        .expect("ws");
+    let mut ws = page_relay(addr).await;
     ws.send(TMsg::text("hello")).await.expect("send");
     let reply = ws.next().await.expect("reply").expect("ok");
     assert_eq!(reply.into_text().expect("text").as_str(), "echo:hello");
+}
+
+/// The coordinator's relay, opened through the host as a page of ours does.
+async fn page_relay(addr: SocketAddr) -> WebSocketStream<TcpStream> {
+    let mut req = format!("ws://{addr}/mainnet/temple/relay/")
+        .into_client_request()
+        .expect("req");
+    req.headers_mut()
+        .insert("origin", format!("http://{addr}").parse().expect("hv"));
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (ws, _) = tokio_tungstenite::client_async(req, stream)
+        .await
+        .expect("ws");
+    ws
+}
+
+/// The start of a message one byte over the limit: it says how long the message is, and no more
+/// follows. A page's messages carry a mask, a coordinator's do not.
+fn start_of_a_message_over_the_limit(from_page: bool) -> Vec<u8> {
+    let (length_byte, mask): (u8, &[u8]) = if from_page {
+        (0x80 | 127, &[0; 4])
+    } else {
+        (127, &[])
+    };
+    let mut head = vec![0x82, length_byte];
+    head.extend_from_slice(&(MAX_WS_MESSAGE as u64 + 1).to_be_bytes());
+    head.extend_from_slice(mask);
+    head
+}
+
+/// The host hangs up on the page: it does not wait for the rest of the message.
+async fn assert_the_host_hangs_up(mut page: WebSocketStream<TcpStream>) {
+    let end = tokio::time::timeout(Duration::from_secs(10), page.next())
+        .await
+        .expect("the host does not wait for the rest");
+    assert!(
+        !matches!(end, Some(Ok(TMsg::Text(_) | TMsg::Binary(_)))),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_relay_message_over_the_limit_ends_the_connection_before_it_is_read() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let coordinator = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+        let head = start_of_a_message_over_the_limit(false);
+        ws.get_mut().write_all(&head).await.expect("write");
+        // Open until the host hangs up.
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let page = page_relay(host_before(coordinator, None, true).await).await;
+    assert_the_host_hangs_up(page).await;
+}
+
+#[tokio::test]
+async fn a_page_message_over_the_limit_ends_the_connection_before_it_is_read() {
+    let mut page = page_relay(host().await).await;
+    let head = start_of_a_message_over_the_limit(true);
+    page.get_mut().write_all(&head).await.expect("write");
+    assert_the_host_hangs_up(page).await;
 }
 
 /// A stand-in for the agent's web door: it records every line it is sent, answers `answer` (one

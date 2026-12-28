@@ -49,6 +49,10 @@ pub(crate) struct World {
     /// When the nodes' invoices are dated, unix seconds; [`NOW`] unless a test sets it (one
     /// that runs on the real clock).
     pub(crate) clock: Option<u64>,
+    /// The nodes delete an invoice once its time is up, paid or not.
+    pub(crate) forgets_old_invoices: bool,
+    /// Plain invoices the nodes give no answer about.
+    pub(crate) unanswered_invoices: HashSet<String>,
     /// Channels that closed, by funding outpoint.
     pub(crate) closed: HashMap<String, bipnip_ln::ClosedChannel>,
     /// The nodes cannot list their closed channels (the call fails).
@@ -67,6 +71,8 @@ pub(crate) struct World {
     pub(crate) lose_open_answers: u32,
     /// How many channel lists to fail next, as a node that does not answer.
     pub(crate) fail_channel_lists: u32,
+    /// Peers whose channels the nodes give no answer about.
+    pub(crate) unanswered_peers: HashSet<String>,
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
@@ -76,6 +82,12 @@ pub(crate) struct World {
     pub(crate) fail_payment_lookups: u32,
     /// The same for the question where a payment stands.
     pub(crate) fail_payment_states: u32,
+    /// The same for a new plain invoice.
+    pub(crate) fail_invoices: u32,
+    /// The same for the question when a locked payment expires.
+    pub(crate) fail_lock_expiries: u32,
+    /// The same for the cancel of a hold invoice.
+    pub(crate) fail_cancels: u32,
     /// What a node answers when it is asked to pay, if it does not pay.
     pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
     /// How often a node was asked to pay and did not.
@@ -313,7 +325,11 @@ impl LightningBackend for Node {
         }
     }
     async fn hold_htlc_expiry(&self, hash: &str) -> Result<Option<u32>, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_lock_expiries > 0 {
+            w.fail_lock_expiries -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         Ok(match w.invoices.get(hash) {
             Some(HoldState::Accepted) => w.lock_expiry.get(hash).copied(),
             _ => None,
@@ -321,6 +337,10 @@ impl LightningBackend for Node {
     }
     async fn cancel_hold_invoice(&self, hash: &str) -> Result<(), BackendError> {
         let mut w = self.world.lock().expect("world");
+        if w.fail_cancels > 0 {
+            w.fail_cancels -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         w.invoices.insert(hash.to_string(), HoldState::Canceled);
         if w.payments.contains_key(hash) {
             w.payments.insert(
@@ -393,9 +413,13 @@ impl LightningBackend for Node {
         if !w.plain.contains(&hash) {
             return Err(BackendError::Rejected("no such invoice".into()));
         }
+        if w.unanswered_invoices.contains(bolt11) {
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         let now = w.clock.unwrap_or(NOW);
         let expires_at = parsed.expires_at().map_or(u64::MAX, |at| at.as_secs());
         Ok(match w.invoices.get(&hash) {
+            _ if w.forgets_old_invoices && now >= expires_at => bipnip_ln::InvoiceStatus::Unknown,
             Some(HoldState::Settled) => bipnip_ln::InvoiceStatus::Paid,
             Some(HoldState::Canceled) => bipnip_ln::InvoiceStatus::Expired,
             _ if now >= expires_at => bipnip_ln::InvoiceStatus::Expired,
@@ -424,6 +448,10 @@ impl LightningBackend for Node {
         _: &str,
     ) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
+        if w.fail_invoices > 0 {
+            w.fail_invoices -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         let hash = sha256_hex(format!("plain invoice {}", w.plain.len()).as_bytes());
         w.invoices.insert(hash.clone(), HoldState::Open);
         w.plain.insert(hash.clone());
@@ -489,6 +517,9 @@ impl LightningBackend for Node {
         let mut w = self.world.lock().expect("world");
         if w.fail_channel_lists > 0 {
             w.fail_channel_lists -= 1;
+            return Err(BackendError::Unavailable("the node did not answer".into()));
+        }
+        if w.unanswered_peers.contains(remote) {
             return Err(BackendError::Unavailable("the node did not answer".into()));
         }
         if w.hide_channel_lists > 0 {
