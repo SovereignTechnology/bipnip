@@ -80,9 +80,10 @@ tls_cert = "/home/me/.ldk-server/tls.crt"
 macaroon = "/home/me/.ldk-server/bitcoin/macaroons/bipnip.macaroon"
 ```
 
-On Core Lightning, do not have `autoclean` delete succeeded payments sooner than failed ones
-(`autoclean-succeededpays-age` set, `autoclean-failedpays-age` unset or longer). What is left of a payment
-that got through at its second try then says that it failed, and the agent may pay that share again.
+On Core Lightning, have `autoclean` keep succeeded payments at least as long as failed ones: with
+`autoclean-succeededpays-age` set, set `autoclean-failedpays-age` too, to the same time or a shorter one. If
+the succeeded ones go first, what is left of a payment that got through at its second try says that it
+failed, and the agent may pay that share again.
 
 ### Leases
 

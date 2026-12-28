@@ -110,7 +110,8 @@ Going back to an older agent: it cannot read a record that holds something it do
 grant in `<data_dir>/policy/` stops it from starting any lease or ring, also when that run is over. An agent
 from before a grant noted which payments were seen out needs every run that paid to be over, and
 `grep -l seen_out <data_dir>/policy/grant-*.json` to name no file: with the agent stopped, move those it
-names, once their runs are over, to `policy/done` by hand. They then no longer count towards the day's limits.
+names to `policy/done` by hand, once their runs are over and no sooner than a day after those runs began: a
+grant moved earlier no longer counts towards the day's limits.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels

@@ -1953,6 +1953,43 @@ async fn a_share_tried_again_without_an_answer_and_a_record_is_not_paid_again() 
 }
 
 #[tokio::test]
+async fn a_payment_seen_out_only_as_another_bill_came_is_not_made_again() {
+    // The try ended in an error although it went out, and another bill comes before the next look
+    // at our node. Its record is gone after that (#139).
+    let paid = PaymentState::Succeeded {
+        preimage: "00".repeat(32),
+    };
+    for out in [PaymentState::InFlight, paid] {
+        let stage = Stage::new();
+        let (_seller, mut buyer) = stage.billed().await;
+        let kept = buyer.completion().expect("kept").clone();
+        let error = BackendError::Unavailable("no answer in time".into());
+        stage.world.lock().expect("world").pays_nothing = Some(Err(error));
+        assert!(buyer.tick(&stage.buyer_node, NOW).await.is_err());
+        assert!(buyer.completion().is_some_and(|kept| !kept.sent));
+        stage.no_route(false);
+
+        stage.set_payment(&kept.payment_hash, out);
+        let second = stage.bill_again(&buyer, NOW + 60).await;
+        let refused = stage.to_buyer_at(&mut buyer, &second, NOW + 60).await;
+        assert!(refused.is_err(), "{refused:?}");
+        let mut buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
+        stage.forget_payment(&kept.payment_hash);
+
+        let paid = stage.payments();
+        let at = kept.expires_at;
+        let third = stage.bill_again(&buyer, at).await;
+        let waits = stage.to_buyer_at(&mut buyer, &third, at).await;
+        assert!(matches!(waits, Err(RunError::OutOfOrder(_))), "{waits:?}");
+        for at in [NOW + 90, at] {
+            buyer.tick(&stage.buyer_node, at).await.expect("tick");
+            assert_eq!(stage.payments(), paid, "paid again");
+        }
+        assert_eq!(buyer.completion().map(|k| &k.invoice), Some(&kept.invoice));
+    }
+}
+
+#[tokio::test]
 async fn an_expired_completion_invoice_is_billed_again_until_the_seller_gives_up() {
     let stage = Stage::new();
     let (mut seller, _buyer) = stage.active().await;

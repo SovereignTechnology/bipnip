@@ -2590,9 +2590,12 @@ impl BuyerRun {
                 .payment_lookup(&kept.payment_hash)
                 .await
                 .map_err(LeaseStepError::from)?;
-            // As in `pay_completion`, also when the other invoice is refused below.
-            if matches!(known, Some(PaymentState::Failed { .. })) {
-                kept.sent = false;
+            // As in `pay_completion`, also when the other invoice is refused below: the record may
+            // be gone at the next look.
+            match known {
+                Some(PaymentState::Failed { .. }) => kept.sent = false,
+                Some(PaymentState::InFlight | PaymentState::Succeeded { .. }) => kept.sent = true,
+                None => {}
             }
             match known {
                 Some(PaymentState::Succeeded { .. }) => {
