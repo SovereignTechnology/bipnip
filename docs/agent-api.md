@@ -95,12 +95,35 @@ A lease that is active is `watching` until it ends: the agent looks at the lease
 once a minute until the lease has run its length (then bills or pays the completion share) or the channel
 is gone. Such a run is neither `finished` nor `under_way`: it holds no slot under `max_runs`. `status`
 counts them under `runs.watching`. A lease ends `complete` (it ran its length; the completion share, if
-any, is paid), `closed` (the channel went first, or the node cannot tell when), `unpaid` (a seller billed
-and was never paid) or `unbilled` (a buyer was never billed).
+any, is paid), `closed` (the channel went first, or the node cannot tell when, or can no longer tell a
+seller whether the completion share was paid), `unpaid` (a seller billed and was never paid) or `unbilled`
+(a buyer was never billed).
 
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
+
+Go back to an older agent only when every run that `lease.list` and `ring.list` show is `finished` or
+`watching`, none is `halted`, their `refused` lists (files the agent could not load) are empty, and no ring is
+still owed a bond (its `owed_bond` is `owed` or `claimed`; until its outcome is published such a ring counts
+as `watching`). Ask on `agent.sock`: a paired page always gets an empty `refused` list, whatever the agent
+could not load. `under_way` alone does not tell: it is also false for a run whose instance is not in the
+configuration any more, or could not be read yet. An older agent refuses the file of a run that holds
+something it does not know yet: it leaves that file as it is, does not step that run, and does not know which
+channel belongs to it.
+
+A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
+them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
+may refuse it. Every claim that may still be paid is watched, also a refused one with later claims after it,
+until the node says that its invoice expired (they last an hour) or no longer has it. Once the seven days have
+passed and no claim is left to watch, a ring member's run is over, and a seller gives the buyer's upfront payment
+back. The lease ends `canceled` once the node has done that; until then the run stays open and tries again.
+
+A lease's seller sees in `bond` how its claim stands, a ring member in `owed_bond` (its `bond` is the one it
+paid itself): `owed`, `claimed`, or `paid` once the node shows one of the claims as paid. A seller that is
+paid gives the upfront payment back at its next look, and tries again at each look until the node has done it.
+An invoice that was paid and then deleted from the node before the agent looked is like an expired one to it,
+so the field can stay `owed` although the bond was paid.
 
 When a lease ends (kept, closed early, unpaid) or a ring the agent sat in ends, the agent writes a signed
 outcome (kind 8735, `docs/nips/liquidity-outcomes.md`) with its liquidity identity: for announced channels
@@ -128,7 +151,13 @@ min_seller_capacity_sat = 0      # in our node's graph, or less public capacity 
 Every limit defaults to 0. With the defaults every request that starts a run is parked as
 `needs-approval`; nothing above a limit happens without `approve`. A parked request has stored, sent
 and published nothing: an offer's node binding, which ties the node to the agent's identity in public,
-goes out only once the offer is allowed.
+goes out only once the offer is allowed. An approval is spent after the node and the relays were asked,
+before the grant is saved and the run starts. A request that fails earlier (the node is down, or no relay
+answers for an offer, a take, a join or a ring with a bond) stays parked: it can be approved again, or
+denied; an offer's node binding may be out by then. If the grant or the run cannot be saved after that,
+the approval is gone and the request must be asked again; a grant that was saved counts against the day's
+limits all the same. A ring without a bond asks no relay first: it starts, and its offer goes out once a
+relay takes it.
 
 A request is weighed by what it would do with the node's money: the whole fee of a lease it takes, the
 capacity of the channel it would open (for an offer, the largest capacity offered) and the fee rate its

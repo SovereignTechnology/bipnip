@@ -908,6 +908,47 @@ async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_open
     );
 }
 
+/// The report of the channel a member opened goes out, even if its node then gives no answer about
+/// the channel opened to it: that one is looked at again.
+#[tokio::test]
+async fn a_member_reports_its_channel_when_the_look_at_the_incoming_one_fails() {
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let previous = table.members[2].node.id();
+    let incoming = table.channel(2, 0, ring.terms.capacity_sat).await;
+    table.confirm_all();
+    table
+        .deliver(&mut runs[0], 0, table.edge_report(&ring, &incoming))
+        .await
+        .expect("report");
+    let node = &table.members[0].node;
+
+    let silent = |on: bool| {
+        let mut world = table.world.lock().expect("world");
+        world.unanswered_peers.clear();
+        if on {
+            world.unanswered_peers.insert(previous.clone());
+        }
+    };
+    silent(true);
+    let out = runs[0].tick(node, NOW + 10).await.expect("our own report");
+    let [report] = out.as_slice() else {
+        panic!("expected one channel report, got {out:?}");
+    };
+    assert!(matches!(
+        Table::relayed(report),
+        RingIncoming::EdgeOpened { .. }
+    ));
+    // With nothing to send, the owner hears of the node.
+    assert!(runs[0].tick(node, NOW + 20).await.is_err());
+    assert!(!runs[0].incoming_confirmed());
+
+    silent(false);
+    let out = runs[0].tick(node, NOW + 30).await.expect("tick");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(runs[0].incoming_confirmed());
+}
+
 /// The wait counts from the first look at the open ring, even one at which the node did not
 /// answer: a look that fails does not start the wait over (#116).
 #[tokio::test]
@@ -1772,7 +1813,17 @@ async fn a_member_owed_a_bond_claims_the_exact_payout_and_sees_it_paid_on_its_ow
     let second = claimed_invoice(&out, &ring);
     assert_ne!(second, invoice);
 
-    // An invoice that expires unpaid is replaced too.
+    // Our count starts before the node makes the invoice, so it ends first. While the node still
+    // calls it payable the instance may be paying it: the claim stays, and stays watched.
+    assert!(
+        run.tick(node, NOW + 61 + 3_600)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(run.owed_status(), "claimed");
+    // An invoice the node let expire unpaid is replaced too.
+    table.world.lock().expect("world").clock = Some(NOW + 61 + 3_600);
     assert!(
         run.tick(node, NOW + 61 + 3_600)
             .await
@@ -1929,9 +1980,9 @@ async fn a_member_checks_the_rings_rules_on_its_own_graph_before_it_commits() {
     assert_eq!(stored.terms().rules, table.rules);
 }
 
-#[tokio::test]
-async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_window() {
-    let table = Table::bonded(2);
+/// The run of a member that is owed the other member's bond, and its ring: a ring of two that
+/// closed without the other's channel.
+async fn owed_run(table: &Table) -> (RingRun, Ring) {
     let (mut runs, ring) = table.opened(&[0, 1]).await;
     let closed = RingIncoming::Closed {
         order_id: table.order_id,
@@ -1941,20 +1992,231 @@ async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_windo
             slashed: vec![1],
         },
     };
-    table
-        .deliver(&mut runs[0], 0, closed)
-        .await
-        .expect("closed");
+    let mut run = runs.remove(0);
+    table.deliver(&mut run, 0, closed).await.expect("closed");
+    assert_eq!(run.owed_status(), "owed");
+    (run, ring)
+}
+
+/// The instance's refusal of a claim a run sent, which names the claim's request id.
+fn refusal_of(table: &Table, claim: &[Message]) -> RingIncoming {
+    let request_id = claim[0].get_inner_message_kind().request_id;
+    assert!(request_id.is_some(), "the claim goes under a request id");
+    RingIncoming::Refused {
+        order_id: Some(table.order_id),
+        request_id,
+        reason: Some(CantDoReason::NotAllowedByStatus),
+    }
+}
+
+/// A claim goes out twice when no relay confirms the first in time: the instance refuses the copy
+/// while it pays the first. The refused claim stays watched, also across a restart, and its
+/// payment ends the run.
+#[tokio::test]
+async fn a_refused_claim_that_is_paid_all_the_same_ends_the_run() {
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
     let node = &table.members[0].node;
-    let run = &mut runs[0];
-    let out = run.tick(node, NOW).await.expect("tick");
-    claimed_invoice(&out, &ring);
-    // The claim expires; past the window no new one is made and the run ends.
+    let first = run.tick(node, NOW).await.expect("tick");
+    let refused = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+    assert!(matches!(refused, Err(RingRunError::Refused(_))));
+    assert_eq!(run.owed_status(), "owed");
+
+    // A new claim goes out after a while. The instance pays the first.
+    let mut run = restarted(run);
+    let second = run.tick(node, NOW + 61).await.expect("tick");
+    let first = claimed_invoice(&first, &ring);
+    assert_ne!(claimed_invoice(&second, &ring), first);
+    table
+        .house
+        .pay_invoice(&first, 0, 0)
+        .await
+        .expect("the payout");
+    let mut run = restarted(run);
+    assert!(run.tick(node, NOW + 90).await.expect("tick").is_empty());
+    assert_eq!(run.owed_status(), "paid");
+    assert_eq!(run.claim().expect("a claim").invoice, first);
+    assert!(run.ended());
+}
+
+/// The instance pays a bond once, so the claims refused before the one it paid are over. An older
+/// agent does not know them, and reads the run again without them.
+#[tokio::test]
+async fn a_paid_claim_ends_the_claims_that_were_set_aside() {
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
+    let node = &table.members[0].node;
+    let first = run.tick(node, NOW).await.expect("tick");
+    let _ = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+    let second = run.tick(node, NOW + 61).await.expect("tick");
+    assert!(run.to_json().expect("json").contains("set_aside_claims"));
+    let payout = claimed_invoice(&second, &ring);
+    let paid = table.house.pay_invoice(&payout, 0, 0).await;
+    paid.expect("the payout");
+    assert!(run.tick(node, NOW + 90).await.expect("tick").is_empty());
+    assert_eq!(run.owed_status(), "paid");
+    assert!(!run.to_json().expect("json").contains("set_aside_claims"));
+}
+
+/// Our node may give no answer about one old invoice. That one stays watched, and the claims after
+/// it go on.
+#[tokio::test]
+async fn a_refused_claim_the_node_gives_no_answer_about_does_not_hold_up_the_others() {
+    for refused_again in [false, true] {
+        let table = Table::bonded(2);
+        let (mut run, ring) = owed_run(&table).await;
+        let node = &table.members[0].node;
+        let first = run.tick(node, NOW).await.expect("tick");
+        let _ = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+        let lost = claimed_invoice(&first, &ring);
+        {
+            let mut world = table.world.lock().expect("world");
+            world.unanswered_invoices.insert(lost.clone());
+        }
+
+        let second = run.tick(node, NOW + 61).await.expect("the next claim");
+        let payout = claimed_invoice(&second, &ring);
+        if refused_again {
+            let _ = table
+                .deliver(&mut run, 0, refusal_of(&table, &second))
+                .await;
+        }
+        // While the second is out there is nothing to send, and the owner hears that the node gave
+        // no answer. Once it is refused, a third goes out.
+        let look = run.tick(node, NOW + 70).await;
+        if refused_again {
+            let third = look.expect("the third claim");
+            let invoice = claimed_invoice(&third, &ring);
+            assert!(invoice != lost && invoice != payout);
+            let request_id = |claim: &[Message]| claim[0].get_inner_message_kind().request_id;
+            assert!(request_id(&third).is_some());
+            assert_ne!(request_id(&third), request_id(&first));
+            assert_ne!(request_id(&third), request_id(&second));
+        } else {
+            assert!(look.is_err());
+        }
+        assert!(run.to_json().expect("json").contains(&lost));
+
+        let paid = table.house.pay_invoice(&payout, 0, 0).await;
+        paid.expect("the payout");
+        assert!(run.tick(node, NOW + 90).await.expect("tick").is_empty());
+        assert_eq!(run.owed_status(), "paid");
+        assert!(run.ended());
+    }
+}
+
+/// A look that ends with an error may have learned something first, here that the current claim
+/// expired: that is stored, so a restart does not begin again before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_ring_learned_before_its_node_failed_is_stored() {
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+    use nostr_sdk::local_relay::MockRelay;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-learned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
+    let member = &table.members[0];
+    let first = run.tick(&member.node, NOW).await.expect("tick");
+    let _ = table.deliver(&mut run, 0, refusal_of(&table, &first)).await;
+    let second = run.tick(&member.node, NOW + 61).await.expect("tick");
+    let second = claimed_invoice(&second, &ring);
+    assert_eq!(run.claim().expect("a claim").invoice, second);
+    // The outcome is out already: sending it would store the run as well.
+    run.set_outcome_sent();
+    store.save(&run).expect("save");
+
+    let relay = MockRelay::run().await.expect("relay");
+    let mut link = Link::connect(
+        &[relay.url().await.to_string()],
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+        0,
+    )
+    .await
+    .expect("link");
+    {
+        let mut world = table.world.lock().expect("world");
+        let lost = claimed_invoice(&first, &ring);
+        world.unanswered_invoices.insert(lost);
+        world.clock = Some(NOW + 4_000);
+    }
+    // Where it cannot be stored either, the run stops, and both reasons are told.
+    let gone = dir.join("gone");
+    let nowhere = RingStore::open(&gone).expect("store");
+    std::fs::remove_dir_all(&gone).expect("remove");
+    let mut lost = RingRun::from_json(&run.to_json().expect("json")).expect("a stored run");
+    let stopped = step(&mut lost, &mut link, &member.node, &nowhere, NOW + 4_000).await;
+    let why = stopped.expect_err("not saved").to_string();
+    assert!(why.contains("the node does not answer"), "{why}");
+    assert!(why.contains("No such file"), "{why}");
+
+    let report = step(&mut run, &mut link, &member.node, &store, NOW + 4_000).await;
+    let problems = report.expect("step").problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let stored = store.load().expect("load").runs.remove(0);
+    assert!(
+        stored.claim().is_none(),
+        "the expired claim is still stored"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_member_claims_no_more_than_it_can_watch_and_waits_for_the_last_to_expire() {
+    let table = Table::bonded(2);
+    let (mut run, ring) = owed_run(&table).await;
+    let node = &table.members[0].node;
+    let set_clock = |at| table.world.lock().expect("world").clock = Some(at);
+    set_clock(NOW);
+    // Eight claims refused one after another: each is set aside, and a new one goes out.
+    for i in 0..8 {
+        let claim = run.tick(node, NOW + 61 * i).await.expect("tick");
+        claimed_invoice(&claim, &ring);
+        let _ = table.deliver(&mut run, 0, refusal_of(&table, &claim)).await;
+    }
+    // Each may still be paid, so there is no ninth until they expire.
+    assert!(run.tick(node, NOW + 3_500).await.expect("tick").is_empty());
+    assert_eq!(run.owed_status(), "owed");
     let end = NOW + BOND_CLAIM_WINDOW_SECS;
-    assert!(run.tick(node, end).await.expect("tick").is_empty());
-    assert!(run.tick(node, end).await.expect("tick").is_empty());
+    set_clock(end - 60);
+    let claim = run.tick(node, end - 60).await.expect("tick");
+    claimed_invoice(&claim, &ring);
+
+    // This one is refused too. The time to claim passes while it may still be paid: the run waits
+    // for it, and makes no other.
+    let _ = table.deliver(&mut run, 0, refusal_of(&table, &claim)).await;
+    assert!(run.tick(node, end + 60).await.expect("tick").is_empty());
+    assert!(!run.ended());
+    set_clock(end + 3_600);
+    assert!(run.tick(node, end + 3_600).await.expect("tick").is_empty());
     assert_eq!(run.owed_status(), "-");
     assert!(run.ended());
+}
+
+#[tokio::test]
+async fn a_bond_that_is_never_paid_out_stops_being_claimed_after_the_claim_window() {
+    // Also on a node that deletes old invoices: no claim is watched for good.
+    for forgets_old_invoices in [false, true] {
+        let table = Table::bonded(2);
+        let (mut run, ring) = owed_run(&table).await;
+        table.world.lock().expect("world").forgets_old_invoices = forgets_old_invoices;
+        let node = &table.members[0].node;
+        let out = run.tick(node, NOW).await.expect("tick");
+        claimed_invoice(&out, &ring);
+        // The claim expires; past the window no new one is made and the run ends.
+        let end = NOW + BOND_CLAIM_WINDOW_SECS;
+        table.world.lock().expect("world").clock = Some(end);
+        assert!(run.tick(node, end).await.expect("tick").is_empty());
+        assert!(run.tick(node, end).await.expect("tick").is_empty());
+        assert_eq!(run.owed_status(), "-");
+        assert!(run.ended());
+    }
 
     // A closing report that takes a bond in a ring without bonds is refused.
     let plain = Table::new(2);
