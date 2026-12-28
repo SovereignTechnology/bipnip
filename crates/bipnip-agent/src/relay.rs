@@ -658,19 +658,16 @@ async fn standing_node(
         let stands = |said: &[SignedStatement]| {
             newest_instance_node(said, instance, network, now()).as_ref() == Some(&node)
         };
-        let (look, found) = Look::at(client, &node).await?;
-        // Where a search by the node's name misses the binding, it may miss a revocation as well.
-        let named = stands(&found.statements(now()));
-        let found = Found::all([found, look.by(&[*instance]).await]);
+        let (look, walk) = Look::at(client, &node).await?;
+        let found = Found::all([walk.clone(), look.by(&[*instance]).await]);
         if let Some(why) = found.missing {
             return Err(why);
         }
-        let found = found.statements(now());
-        let shown = named && stands(&found);
         // It may name a node that was bound later.
-        said.extend(found);
+        said.extend(found.statements(now()));
         if stands(&said) {
-            return if shown {
+            // Where a search by the node's name misses the binding, it may miss a revocation too.
+            return if stands(&walk.statements(now())) {
                 Ok(Some(node))
             } else {
                 Err("the relays do not show its binding when asked for the node".into())
