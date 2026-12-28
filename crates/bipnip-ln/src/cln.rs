@@ -378,11 +378,16 @@ impl LightningBackend for ClnBackend {
                 };
             }
             // Still unresolved when the caller's wait ran out: the node keeps paying. Only its
-            // record says that the payment is out: `pay` may yet end without having sent any.
-            if tokio::time::Instant::now() >= deadline
-                && let Some(state) = self.pay_record(&payment_hash).await?
-            {
-                return Ok(state);
+            // record says that the payment is out: `pay` may yet end without having sent any. So
+            // while the record cannot be read, it is not known either.
+            if tokio::time::Instant::now() >= deadline {
+                match self.pay_record(&payment_hash).await {
+                    Ok(Some(state)) => return Ok(state),
+                    // `pay` ended just now: the next round looks at what it came to.
+                    Ok(None) => {}
+                    Err(e @ BackendError::Undecided(_)) => return Err(e),
+                    Err(e) => return Err(BackendError::Undecided(e.to_string())),
+                }
             }
             tokio::time::sleep(POLL).await;
         }
@@ -749,6 +754,25 @@ mod tests {
             );
         }
         assert_eq!(lookup(), Ok(Some(PaymentState::InFlight)));
+    }
+
+    #[test]
+    fn a_payment_the_node_has_is_undecided_while_its_record_cannot_be_read() {
+        let answers = vec![
+            ("decode", json!({"payment_hash": "33".repeat(32)})),
+            ("listpays", json!({"pays": []})),
+            ("pay", Value::Null),
+            ("listpays", json!({})),
+        ];
+        let (socket, unanswered) = node_answering("unread", answers);
+        let node = ClnBackend::connect(&socket);
+        let paid = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(node.pay_invoice("lnbcrt1", 0, 0));
+        assert!(matches!(paid, Err(BackendError::Undecided(_))), "{paid:?}");
+        drop(unanswered);
     }
 
     #[test]

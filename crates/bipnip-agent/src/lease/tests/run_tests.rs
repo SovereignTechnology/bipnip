@@ -2769,6 +2769,7 @@ async fn an_upfront_payment_that_keeps_failing_ends_with_its_invoice() {
         buyer.tick(&stage.buyer_node, at).await.expect("tick");
         assert_eq!((buyer.state(), stage.tries()), (state, tries), "at {at}");
     }
+    assert_eq!(buyer.waiting_on(), None);
     assert!(!buyer.to_json().expect("json").contains("upfront_invoice"));
 }
 
@@ -3168,68 +3169,127 @@ async fn an_upfront_payment_the_node_gave_up_on_ends_a_lease_with_a_bond() {
     assert_eq!((buyer.state(), stage.tries()), (BuyerState::Canceled, 0));
 }
 
-/// Core Lightning answers like this when it still looks for a route as the wait ends.
+/// A buyer whose node was given the upfront payment and cannot tell yet whether it goes out, as Core
+/// Lightning answers while it looks for a route. After a restart; the invoice does not come again.
+async fn undecided_upfront(bond: bool) -> (Stage, SellerRun, BuyerRun, Message) {
+    let (stage, house) = bonded_stage();
+    let mut request = stage.take_request();
+    request.bond = bond.then(|| BondTerms {
+        instance_node: house.id(),
+        bond_sat: BOND,
+    });
+    let (seller, mut buyer, invoice) = stage.taken_with(request).await;
+    let undecided = BackendError::Undecided("still looking for a route".into());
+    stage.world.lock().expect("world").pays_nothing = Some(Err(undecided));
+    let out = stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    assert!(out.is_empty());
+    stage.no_route(false);
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Paid, 1));
+    let why = buyer.waiting_on().expect("a reason");
+    assert!(
+        why.contains("upfront") && why.contains("still looking"),
+        "{why}"
+    );
+    let buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
+    (stage, seller, buyer, invoice)
+}
+
 #[tokio::test]
-async fn an_upfront_try_still_undecided_is_not_made_again_in_a_lease_with_a_bond() {
-    let taken = async |bond: bool| {
-        let (stage, house) = bonded_stage();
-        let mut request = stage.take_request();
-        request.bond = bond.then(|| BondTerms {
-            instance_node: house.id(),
-            bond_sat: BOND,
-        });
-        let (_seller, buyer, invoice) = stage.taken_with(request).await;
-        (stage, buyer, invoice)
-    };
-    let try_it = async |stage: &Stage, buyer: &mut BuyerRun, invoice: &Message, error| {
+async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
+    for bond in [true, false] {
+        for found in [Some(no_route()), None] {
+            let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
+            // While our node cannot say what came of it, nothing is paid and nothing ends.
+            stage.world.lock().expect("world").fail_payment_lookups = 1;
+            let looked = buyer.tick(&stage.buyer_node, NOW + 10).await;
+            assert!(looked.is_err(), "{looked:?}");
+            assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 0));
+            // Nor can its owner back out of a payment that may be out.
+            assert!(buyer.cancel(9).is_err());
+
+            // It came to nothing: made again, unless a bond is at stake.
+            let hash = buyer.contract().payment_hash.clone();
+            if let Some(state) = &found {
+                stage.set_payment(&hash, state.clone());
+            }
+            let tick = buyer.tick(&stage.buyer_node, NOW + 20).await;
+            assert!(tick.expect("tick").is_empty());
+            let paid = stage.payment(&buyer).await == PaymentState::InFlight;
+            let state = [BuyerState::Paid, BuyerState::Canceled][usize::from(bond)];
+            assert_eq!((buyer.state(), paid), (state, !bond));
+            assert_eq!(buyer.waiting_on(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undecided_upfront_payment_that_goes_out_carries_the_lease() {
+    for bond in [true, false] {
+        let (stage, mut seller, mut buyer, invoice) = undecided_upfront(bond).await;
+        // It locks at the seller, who does not send the invoice again after that. The channel
+        // report may come before the next look at our node.
+        let Ok(Incoming::UpfrontInvoice { invoice, .. }) = lease_wire::read(&invoice) else {
+            panic!("not the seller's invoice");
+        };
+        let out = stage.buyer_node.pay_invoice(&invoice.invoice, 0, 0).await;
+        assert_eq!(out, Ok(PaymentState::InFlight));
+        let report = stage.open(&mut seller).await;
+        if bond {
+            buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+            assert_eq!(
+                (buyer.state(), buyer.waiting_on()),
+                (BuyerState::Paid, None)
+            );
+        }
+        stage.to_buyer(&mut buyer, &report).await.expect("report");
+        assert_eq!(buyer.state(), BuyerState::Verifying);
+        stage.confirm(&seller);
+        let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        assert_eq!((buyer.state(), out.len()), (BuyerState::Released, 1));
+        assert_eq!(stage.payments(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_ends_an_undecided_upfront_payment_only_once_the_node_says_so() {
+    for (found, state) in [
+        (Some(PaymentState::InFlight), BuyerState::Paid),
+        (Some(no_route()), BuyerState::Canceled),
+        (None, BuyerState::Canceled),
+    ] {
+        let (stage, _seller, mut buyer, _invoice) = undecided_upfront(true).await;
+        stage.world.lock().expect("world").fail_payment_lookups = 1;
+        let unclear = stage.to_buyer(&mut buyer, &stage.canceled()).await;
+        assert!(
+            matches!(unclear, Err(RunError::Step(LeaseStepError::Node(_)))),
+            "{unclear:?}"
+        );
+        assert_eq!(buyer.state(), BuyerState::Paid);
+        if let Some(found) = found {
+            stage.set_payment(&buyer.contract().payment_hash, found);
+        }
+        let out = stage.to_buyer(&mut buyer, &stage.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        assert_eq!(buyer.state(), state);
+    }
+}
+
+#[tokio::test]
+async fn an_upfront_try_that_ended_in_another_error_is_made_again() {
+    for error in [
+        BackendError::Rejected("not now".into()),
+        BackendError::Unavailable("no answer".into()),
+    ] {
+        let stage = Stage::new();
+        let (_seller, mut buyer, invoice) = stage.taken().await;
         stage.world.lock().expect("world").pays_nothing = Some(Err(error));
-        let tried = stage.to_buyer(buyer, invoice).await;
+        let tried = stage.to_buyer(&mut buyer, &invoice).await;
         assert!(
             matches!(tried, Err(RunError::PaymentFailed(_))),
             "{tried:?}"
         );
         assert_eq!((buyer.state(), stage.tries()), (BuyerState::Taking, 1));
-        stage.world.lock().expect("world").pays_nothing = None;
-        // Known after a restart too.
-        *buyer = stage.stored(buyer, &buyer.to_json().expect("json"));
-    };
-    let undecided = || BackendError::Undecided("still looking for a route".into());
-
-    for (found, state) in [
-        (Some(no_route()), BuyerState::Canceled),
-        (None, BuyerState::Canceled),
-        (Some(PaymentState::InFlight), BuyerState::Paid),
-    ] {
-        let (stage, mut buyer, invoice) = taken(true).await;
-        try_it(&stage, &mut buyer, &invoice, undecided()).await;
-
-        // While our node cannot say what came of it, nothing is paid.
-        stage.world.lock().expect("world").fail_payment_lookups = 1;
-        let waits = stage.to_buyer(&mut buyer, &invoice).await;
-        assert!(
-            matches!(waits, Err(RunError::PaymentFailed(_))),
-            "{waits:?}"
-        );
-        assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
-
-        let hash = buyer.contract().payment_hash.clone();
-        let out = usize::from(found.is_some());
-        if let Some(found) = found {
-            stage.set_payment(&hash, found);
-        }
-        let out_now = stage.to_buyer(&mut buyer, &invoice).await.expect("a look");
-        assert!(out_now.is_empty());
-        assert_eq!((buyer.state(), stage.payments()), (state, out));
-    }
-
-    // After any other error it is made again, and without a bond at stake after this one too.
-    for (bond, error) in [
-        (true, BackendError::Rejected("not now".into())),
-        (true, BackendError::Unavailable("no answer".into())),
-        (false, undecided()),
-    ] {
-        let (stage, mut buyer, invoice) = taken(bond).await;
-        try_it(&stage, &mut buyer, &invoice, error).await;
+        stage.no_route(false);
         stage.to_buyer(&mut buyer, &invoice).await.expect("paid");
         assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 1));
     }
