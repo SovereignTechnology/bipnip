@@ -1647,6 +1647,13 @@ mod tests {
         // A newer revocation leaves the instance without a node.
         let revoked = binding(&instance, 2, Action::Revoke, 400);
         assert_eq!(pick(&[first.clone(), moved, revoked]), None);
+        // Of one second, a revocation wins, and two bindings give one answer in either order.
+        let same = [Action::Bind, Action::Revoke].map(|action| binding(&instance, 2, action, 300));
+        assert_eq!(pick(&same), None);
+        assert_eq!(pick(&[same[1].clone(), same[0].clone()]), None);
+        let two = [1, 2].map(|n| binding(&instance, n, Action::Bind, 300));
+        assert_eq!(pick(&two), Some(node(1).max(node(2))));
+        assert_eq!(pick(&two), pick(&[two[1].clone(), two[0].clone()]));
         // Someone else's binding and another network's do not count.
         let other = binding(&Keys::generate(), 3, Action::Bind, 900);
         assert_eq!(pick(&[first.clone(), other]), Some(node(1)));
