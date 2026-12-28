@@ -54,7 +54,7 @@ const MAX_ARRIVALS: usize = 10 * PAGE;
 const MAX_MESSAGE: usize = 256 * 1024;
 
 /// How long to wait for a connection to a relay.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the reading of everything that names a node may take, on one relay.
 const WALK_TIMEOUT: Duration = Duration::from_secs(60);

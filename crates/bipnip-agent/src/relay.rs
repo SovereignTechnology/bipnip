@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
-use crate::statements::{Found, Look};
+use crate::statements::{CONNECT_TIMEOUT, Found, Look};
 
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -44,9 +44,9 @@ const MIN_PAGE_CAP: usize = 100;
 /// first. An instance runs one node; the others are those it has moved away from.
 const MAX_INSTANCE_NODES: usize = 5;
 
-/// How long the lookup of an instance's node may take over relays that are connected. The daemon
-/// looks at no run meanwhile, and a payment of another run may be on its last try
-/// ([`crate::payee`]), two minutes before its invoice expires.
+/// How long the lookup of an instance's node may take. The daemon looks at no run meanwhile, and a
+/// payment of another run may be on its last try ([`crate::payee`]), two minutes before its invoice
+/// expires.
 const NODE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Why a request that got no answer in time ended.
@@ -597,45 +597,49 @@ pub async fn fetch_statements(
 /// One that let it time out is not asked again: to wait for it at each node would take all the time
 /// there is.
 ///
-/// The relays are those of `hub`, a client already connected, or `relays` when there is none.
+/// It makes its own connections, also in the daemon: one that is open for long may be dead already,
+/// and the relay behind it would be left out.
 pub async fn fetch_instance_node(
     instance: &PublicKey,
     network: Network,
     relays: &[String],
-    hub: Option<&Client>,
 ) -> Result<Option<String>, String> {
-    instance_node_within(NODE_TIMEOUT, instance, network, relays, hub).await
+    instance_node_within(NODE_TIMEOUT, instance, network, relays).await
 }
 
-/// [`fetch_instance_node`], which may take as long as `limit` once it is connected.
+/// [`fetch_instance_node`], which may take as long as `limit`.
 async fn instance_node_within(
     limit: Duration,
     instance: &PublicKey,
     network: Network,
     relays: &[String],
-    hub: Option<&Client>,
 ) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + limit;
     let half =
         |why: &str| format!("the statements of the instance's node could not all be read ({why})");
     let late = |_| half("it took too long");
+    let client = knowing(relays).await?;
+    client.connect().and_wait(CONNECT_TIMEOUT).await;
+    let mut asked = Vec::new();
+    for (url, relay) in client.relays().await {
+        if relay.status().is_connected() {
+            asked.push(url.to_string());
+        } else {
+            // A question to it would wait for the connection.
+            client
+                .remove_relay(&url)
+                .await
+                .map_err(|e| format!("relay {url}: {e}"))?;
+        }
+    }
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_NODE_BINDING))
         .author(*instance);
-    let client = match hub {
-        Some(hub) => hub.clone(),
-        None => connected(relays).await?,
-    };
-    let deadline = Instant::now() + limit;
     let published = fetch_paged(&client, filter, PAGE_EVENTS, MAX_PAGES);
     let read = timeout_at(deadline, published).await;
-    let mut asked: Vec<String> = client
-        .relays()
-        .await
-        .keys()
-        .map(|r| r.to_string())
-        .collect();
-    if hub.is_none() {
-        client.shutdown().await;
+    client.shutdown().await;
+    if asked.is_empty() {
+        return Err(half("no relay could be reached"));
     }
     let read = read.map_err(late)?.map_err(|why| half(&why))?;
     if !read.complete {
@@ -1818,14 +1822,7 @@ mod tests {
         let (instance, other) = (Keys::generate(), Keys::generate());
         let key = instance.public_key();
         let node = |n: u8| Some(node_key(n).1.to_string());
-        // The same over a connection that is there already.
-        let hub = connected(&relays).await.expect("connect");
-        let found = async || {
-            let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
-            let shared = fetch_instance_node(&key, Network::Regtest, &[], Some(&hub)).await;
-            assert_eq!(found, shared);
-            found
-        };
+        let found = async || fetch_instance_node(&key, Network::Regtest, &relays).await;
         assert_eq!(found().await, Ok(None));
         let steps = [
             (binding(&instance, 1, Action::Bind, 100), node(1)),
@@ -1848,8 +1845,7 @@ mod tests {
             publish(&event, &relays).await.expect("publish");
             assert_eq!(found().await, Ok(now), "after {}", event.created_at);
         }
-        hub.shutdown().await;
-        let none = fetch_instance_node(&key, Network::Regtest, &[], None).await;
+        let none = fetch_instance_node(&key, Network::Regtest, &[]).await;
         assert!(none.is_err());
     }
 
@@ -1869,7 +1865,7 @@ mod tests {
             for fake in fakes {
                 relays.push(fake.run().await);
             }
-            instance_node_within(limit, &key, Network::Regtest, &relays, None).await
+            instance_node_within(limit, &key, Network::Regtest, &relays).await
         };
         let found = async |fakes| within(NODE_TIMEOUT, fakes).await;
         let half = |found: Result<Option<String>, String>, n: usize| {
@@ -1920,9 +1916,9 @@ mod tests {
         assert_eq!(found(vec![slow(1)]).await, node(2));
     }
 
-    /// A relay can take a connection and then say nothing, or not even finish the handshake. It is
-    /// waited for once, not again at each node, so the others still have their time: every start
-    /// that needs the node would fail for as long as that relay is so.
+    /// A relay can take a connection and then say nothing, or not even finish the handshake. Neither
+    /// is waited for again at each node, so the others still have their time: every start that needs
+    /// the node would fail for as long as that relay is so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_never_answers_leaves_time_for_the_others() {
         let silent = async |shakes_hands: bool| {
@@ -1945,25 +1941,20 @@ mod tests {
         let key = instance.public_key();
         let bound = binding(&instance, 1, Action::Bind, 100);
         let holds = || Fake::holding(vec![(100, bound.as_json())]);
-        let mute = [silent(true).await, holds().run().await];
         let shut = [silent(false).await, holds().run().await];
-        // A hub keeps its connection open beside those of a look.
-        let relay = MockRelay::run().await.expect("relay");
-        let url = relay.url().await.to_string();
-        let sent = publish(&bound, std::slice::from_ref(&url)).await;
-        sent.expect("publish");
-        let hub = connected(&[silent(true).await, url]).await;
-        let hub = hub.expect("connected");
-        let find = |relays, hub| fetch_instance_node(&key, Network::Regtest, relays, hub);
-        let node = Ok(Some(node_key(1).1.to_string()));
-        let (mute, shut, by_hub) = tokio::join!(
-            find(&mute[..], None),
-            find(&shut[..], None),
-            find(&[][..], Some(&hub)),
-        );
-        assert_eq!(mute, node, "it says nothing");
-        assert_eq!(shut, node, "it does not finish the handshake");
-        assert_eq!(by_hub, node, "over connections that are open already");
+        let both = [silent(true).await, silent(false).await, holds().run().await];
+        let find = async |relays: &[String]| {
+            let began = Instant::now();
+            let found = fetch_instance_node(&key, Network::Regtest, relays).await;
+            assert_eq!(found, Ok(Some(node_key(1).1.to_string())));
+            began.elapsed()
+        };
+        let (shut, both) = tokio::join!(find(&shut), find(&both));
+        assert!(shut < CONNECT_TIMEOUT + RELAY_TIMEOUT / 2, "{shut:?}");
+        assert!(both < NODE_TIMEOUT, "{both:?}");
+        let none = fetch_instance_node(&key, Network::Regtest, &[silent(false).await]).await;
+        let why = none.expect_err("no relay");
+        assert!(why.contains("no relay could be reached"), "{why}");
     }
 
     /// Nodes cost nothing to make, so an instance's key can name any number of them.
@@ -1982,10 +1973,10 @@ mod tests {
         for n in 3..=most + 1 {
             publish(&revoked(n), &relays).await.expect("publish");
         }
-        let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
         assert_eq!(found, Ok(Some(node_key(2).1.to_string())));
         publish(&revoked(2), &relays).await.expect("publish");
-        let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
         assert!(found.is_err(), "{found:?}");
     }
 
