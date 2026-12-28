@@ -1330,6 +1330,12 @@ impl SellerRun {
                 )?)])
             }
             SellerState::Opened => {
+                // The bond is paid, and that is on file: the upfront payment goes back now, whatever
+                // else our node cannot tell. It is not asked for that claim again either: it may
+                // have deleted the paid invoice since.
+                if self.bond_claim.as_ref().is_some_and(|claim| claim.paid) {
+                    return self.end_paid(&lease, backend).await;
+                }
                 // The time to claim the bond counts from this look, even if our node fails before
                 // it comes to the claim.
                 if self.bond_owed {
@@ -1388,11 +1394,6 @@ impl SellerRun {
         now: u64,
     ) -> Result<Vec<Outgoing>, RunError> {
         let owed_at = *self.bond_owed_at.get_or_insert(now);
-        // Paid, and that is on file: now the upfront payment goes back. Our node is not asked for
-        // that claim again: it may have deleted the paid invoice since.
-        if self.bond_claim.as_ref().is_some_and(|claim| claim.paid) {
-            return self.end_paid(lease, backend).await;
-        }
         // A claim set aside on a refusal that the instance paid all the same: we are paid, as if
         // it were the current one. One our node gives no answer about does not hold up the
         // current claim, or the next: it is reported when there is nothing to send.

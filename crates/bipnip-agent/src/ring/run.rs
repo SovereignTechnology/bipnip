@@ -1610,7 +1610,13 @@ impl RingRun {
         }
 
         if let (Some(outpoint), false) = (self.in_outpoint.clone(), self.in_confirmed) {
-            let channels = backend.channels_with(&previous.to_string()).await?;
+            let channels = match backend.channels_with(&previous.to_string()).await {
+                Ok(channels) => channels,
+                // The report of the channel we opened in this look goes out all the same. The next
+                // look asks again, and tells the owner if the node still does not answer.
+                Err(_) if !out.is_empty() => return Ok(out),
+                Err(e) => return Err(e.into()),
+            };
             let problem = match channels.iter().find(|c| c.funding_outpoint == outpoint) {
                 None => Some("our node has no channel at that outpoint"),
                 Some(c) if c.local_initiator => Some("our node opened that channel"),
