@@ -3201,11 +3201,13 @@ async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
         for found in [Some(no_route()), None] {
             let (stage, _seller, mut buyer, invoice) = undecided_upfront(bond).await;
             // While our node cannot say what came of it, nothing is paid and nothing ends.
-            stage.world.lock().expect("world").fail_payment_lookups = 2;
+            stage.world.lock().expect("world").fail_payment_lookups = 1;
             let looked = buyer.tick(&stage.buyer_node, NOW + 10).await;
             assert!(looked.is_err(), "{looked:?}");
             assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 0));
-            // Nor can its owner back out of a payment that may be out.
+            // Nor can its owner back out of a payment that may be out. With a bond our node is not
+            // even asked.
+            stage.world.lock().expect("world").fail_payment_lookups = u32::from(!bond);
             assert!(buyer.cancel(&stage.buyer_node, 9).await.is_err());
             assert_eq!(buyer.state(), BuyerState::Paid);
 
