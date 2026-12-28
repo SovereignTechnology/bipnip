@@ -71,6 +71,8 @@ pub(crate) struct World {
     pub(crate) lose_open_answers: u32,
     /// How many channel lists to fail next, as a node that does not answer.
     pub(crate) fail_channel_lists: u32,
+    /// Peers whose channels the nodes give no answer about.
+    pub(crate) unanswered_peers: HashSet<String>,
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
@@ -82,6 +84,8 @@ pub(crate) struct World {
     pub(crate) fail_payment_states: u32,
     /// The same for a new plain invoice.
     pub(crate) fail_invoices: u32,
+    /// The same for the question when a locked payment expires.
+    pub(crate) fail_lock_expiries: u32,
     /// The same for the cancel of a hold invoice.
     pub(crate) fail_cancels: u32,
     /// What a node answers when it is asked to pay, if it does not pay.
@@ -315,7 +319,11 @@ impl LightningBackend for Node {
         }
     }
     async fn hold_htlc_expiry(&self, hash: &str) -> Result<Option<u32>, BackendError> {
-        let w = self.world.lock().expect("world");
+        let mut w = self.world.lock().expect("world");
+        if w.fail_lock_expiries > 0 {
+            w.fail_lock_expiries -= 1;
+            return Err(BackendError::Rejected("the node does not answer".into()));
+        }
         Ok(match w.invoices.get(hash) {
             Some(HoldState::Accepted) => w.lock_expiry.get(hash).copied(),
             _ => None,
@@ -496,6 +504,9 @@ impl LightningBackend for Node {
         let mut w = self.world.lock().expect("world");
         if w.fail_channel_lists > 0 {
             w.fail_channel_lists -= 1;
+            return Err(BackendError::Unavailable("the node did not answer".into()));
+        }
+        if w.unanswered_peers.contains(remote) {
             return Err(BackendError::Unavailable("the node did not answer".into()));
         }
         if w.hide_channel_lists > 0 {

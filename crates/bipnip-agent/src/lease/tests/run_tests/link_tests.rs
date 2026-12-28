@@ -881,6 +881,36 @@ async fn a_paid_claim_is_on_file_before_the_upfront_payment_is_given_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_paid_claim_gives_the_upfront_payment_back_whatever_else_the_node_cannot_tell() {
+    let mut wired = Wired::new("paid-silent").await;
+    wired.stage.offer.bond_sat = BOND;
+    let mut link = wired.seller_link().await;
+    let (mut seller, _buyer) = wired.stage.opened().await;
+    let hash = seller.contract().expect("contract").payment_hash.clone();
+    let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
+    wired.seller_store.save_seller(&seller).expect("save");
+    let world = wired.stage.world.clone();
+    let payer = Node {
+        world: world.clone(),
+        secret: secret(99),
+        network: "regtest",
+    };
+    payer.pay_invoice(&claim, 0, 0).await.expect("the payout");
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.bond_status(), "paid");
+
+    // From here the node cannot tell when the upfront payment's lock runs out. Giving it back does
+    // not depend on that.
+    world.lock().expect("world").fail_lock_expiries = 1;
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 1).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    let upfront = world.lock().expect("world").invoices.get(&hash).copied();
+    assert_eq!(upfront, Some(HoldState::Canceled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_seller_that_cannot_be_saved_after_its_node_failed_tells_both() {
     let mut wired = Wired::new("both").await;
     wired.stage.offer.bond_sat = BOND;

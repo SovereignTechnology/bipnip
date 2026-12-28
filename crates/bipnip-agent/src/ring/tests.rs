@@ -908,6 +908,47 @@ async fn in_a_ring_of_two_the_wait_is_what_holds_the_second_member_until_it_open
     );
 }
 
+/// The report of the channel a member opened goes out, even if its node then gives no answer about
+/// the channel opened to it: that one is looked at again.
+#[tokio::test]
+async fn a_member_reports_its_channel_when_the_look_at_the_incoming_one_fails() {
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let previous = table.members[2].node.id();
+    let incoming = table.channel(2, 0, ring.terms.capacity_sat).await;
+    table.confirm_all();
+    table
+        .deliver(&mut runs[0], 0, table.edge_report(&ring, &incoming))
+        .await
+        .expect("report");
+    let node = &table.members[0].node;
+
+    let silent = |on: bool| {
+        let mut world = table.world.lock().expect("world");
+        world.unanswered_peers.clear();
+        if on {
+            world.unanswered_peers.insert(previous.clone());
+        }
+    };
+    silent(true);
+    let out = runs[0].tick(node, NOW + 10).await.expect("our own report");
+    let [report] = out.as_slice() else {
+        panic!("expected one channel report, got {out:?}");
+    };
+    assert!(matches!(
+        Table::relayed(report),
+        RingIncoming::EdgeOpened { .. }
+    ));
+    // With nothing to send, the owner hears of the node.
+    assert!(runs[0].tick(node, NOW + 20).await.is_err());
+    assert!(!runs[0].incoming_confirmed());
+
+    silent(false);
+    let out = runs[0].tick(node, NOW + 30).await.expect("tick");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(runs[0].incoming_confirmed());
+}
+
 /// The wait counts from the first look at the open ring, even one at which the node did not
 /// answer: a look that fails does not start the wait over (#116).
 #[tokio::test]
@@ -2048,6 +2089,7 @@ async fn a_refused_claim_the_node_gives_no_answer_about_does_not_hold_up_the_oth
             let invoice = claimed_invoice(&third, &ring);
             assert!(invoice != lost && invoice != payout);
             let request_id = |claim: &[Message]| claim[0].get_inner_message_kind().request_id;
+            assert!(request_id(&third).is_some());
             assert_ne!(request_id(&third), request_id(&first));
             assert_ne!(request_id(&third), request_id(&second));
         } else {
