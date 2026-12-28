@@ -74,7 +74,7 @@ macaroon = "/home/me/.lnd/bipnip.macaroon"
 [cln]                               # Core Lightning: its JSON-RPC socket (the whole node; no narrower key)
 rpc_socket = "/home/me/.lightning/bitcoin/lightning-rpc"   # selling needs the `hold` plugin
 
-[ldk]                               # LDK Server: gRPC, its TLS certificate, a macaroon file
+[ldk]                               # LDK Server: gRPC, its TLS certificate, a macaroon file (`events:read` included)
 address = "127.0.0.1:3536"
 tls_cert = "/home/me/.ldk-server/tls.crt"
 macaroon = "/home/me/.ldk-server/bitcoin/macaroons/bipnip.macaroon"
