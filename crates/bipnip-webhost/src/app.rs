@@ -20,6 +20,8 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as TMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::agent::{self, AgentLink};
 use crate::connector::{BoxIo, Connector};
@@ -372,6 +374,8 @@ async fn proxy_websocket(
     req: Request,
 ) -> Response {
     let (mut parts, _body) = req.into_parts();
+    let origin = parts.headers.get(header::ORIGIN).cloned();
+    let protocol = parts.headers.get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, st).await {
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
@@ -380,17 +384,46 @@ async fn proxy_websocket(
         return plain(StatusCode::BAD_GATEWAY, "coordinator unreachable");
     };
     let url = format!("ws://{}{target}", host_header(&up));
+    let mut upstream_req = match url.into_client_request() {
+        Ok(req) => req,
+        Err(_) => return plain(StatusCode::BAD_REQUEST, "bad coordinator websocket url"),
+    };
+    if let Some(v) = origin {
+        upstream_req.headers_mut().insert(header::ORIGIN, v);
+    }
+    if let Some(v) = protocol {
+        upstream_req
+            .headers_mut()
+            .insert(header::SEC_WEBSOCKET_PROTOCOL, v);
+    }
     let upstream = match tokio::time::timeout(
         UPSTREAM_TIMEOUT,
-        tokio_tungstenite::client_async(url, io),
+        tokio_tungstenite::client_async_with_config(upstream_req, io, Some(upstream_ws_config())),
     )
     .await
     {
-        Ok(Ok((stream, _))) => stream,
+        Ok(Ok((stream, response))) => (stream, response),
         _ => return plain(StatusCode::BAD_GATEWAY, "coordinator websocket failed"),
     };
-    ws.max_message_size(MAX_WS_MESSAGE)
-        .on_upgrade(move |socket| pump(socket, upstream))
+    let selected = upstream
+        .1
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut ws = ws.max_message_size(MAX_WS_MESSAGE);
+    if let Some(selected) = selected {
+        ws = ws.protocols([selected]);
+    }
+    ws.on_upgrade(move |socket| pump(socket, upstream.0))
+}
+
+/// The upstream side of the websocket proxy: bounded like the page-facing side so a malicious
+/// coordinator cannot buffer a 64 MiB message before the pump's size check.
+fn upstream_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE))
 }
 
 fn to_upstream(m: WsMsg) -> TMsg {
@@ -481,6 +514,13 @@ mod tests {
         assert_eq!(split_coordinator("/regtest/temple/api/"), None);
         assert_eq!(split_coordinator("/mainnet/Temple/api/"), None);
         assert_eq!(split_coordinator("/mainnet/../api/"), None);
+    }
+
+    #[test]
+    fn upstream_websocket_caps_messages_and_frames() {
+        let config = upstream_ws_config();
+        assert_eq!(config.max_message_size, Some(MAX_WS_MESSAGE));
+        assert_eq!(config.max_frame_size, Some(MAX_WS_MESSAGE));
     }
 
     #[test]

@@ -93,6 +93,54 @@ fn closed_early_counts_against_a_node_only_on_its_own_word_or_both() {
 }
 
 #[test]
+fn a_same_author_outcome_at_another_height_or_outpoint_is_a_contradiction() {
+    let mut first = lease(1, 1, 2, OutcomeResult::Kept, Some(100));
+    first.outpoint = Some(format!("{}:0", "11".repeat(32)));
+    let mut other_height = first.clone();
+    other_height.funding_height = Some(101);
+    let mut other_outpoint = first.clone();
+    other_outpoint.outpoint = Some(format!("{}:1", "11".repeat(32)));
+    for changed in [other_height, other_outpoint] {
+        let stated = [
+            by(first.clone(), Role::Seller),
+            by(changed, Role::Seller),
+            by(first.clone(), Role::Buyer),
+        ];
+        let record = summarize(&node(1), &stated);
+        assert_eq!((record.kept, record.subjects), (0, 1));
+    }
+}
+
+#[test]
+fn disputes_count_once_per_pair_and_window() {
+    let mut stated = Vec::new();
+    for n in 1..=10u8 {
+        // The buyer says the seller closed early; the seller says nothing: disputed.
+        let closed = closed_by(
+            lease(n, 1, 2, OutcomeResult::Kept, Some(100 + u32::from(n))),
+            Role::Seller,
+        );
+        stated.push(by(closed, Role::Buyer));
+    }
+    let record = summarize(&node(1), &stated);
+    assert_eq!((record.disputed, record.subjects), (1, 10));
+    // The next window is another count.
+    let later = closed_by(
+        lease(
+            11,
+            1,
+            2,
+            OutcomeResult::Kept,
+            Some(100 + PAIR_WINDOW_BLOCKS),
+        ),
+        Role::Seller,
+    );
+    stated.push(by(later, Role::Buyer));
+    let record = summarize(&node(1), &stated);
+    assert_eq!((record.disputed, record.subjects), (2, 11));
+}
+
+#[test]
 fn an_author_that_contradicts_itself_counts_for_nothing() {
     let kept = lease(1, 1, 2, OutcomeResult::Kept, Some(100));
     let stated = [
