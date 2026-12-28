@@ -404,6 +404,14 @@ impl LightningBackend for ClnBackend {
             .rpc("listinvoices", json!({"invstring": bolt11}))
             .await?;
         let Some(invoice) = answer["invoices"].as_array().and_then(|all| all.first()) else {
+            // Its plugin `autoclean` or its user can delete an old invoice, a paid one too. Past the
+            // time it names itself it can no longer be paid, but it may have been.
+            let decoded = self.rpc("decode", json!({"string": bolt11})).await?;
+            let created_at = decoded["created_at"].as_u64();
+            let expires_at = created_at.zip(decoded["expiry"].as_u64());
+            if expires_at.is_some_and(|(at, for_secs)| unix_now() >= at.saturating_add(for_secs)) {
+                return Ok(InvoiceStatus::Unknown);
+            }
             return Err(BackendError::Rejected(
                 "Core Lightning reported no such invoice".into(),
             ));
@@ -662,6 +670,66 @@ mod tests {
         assert_eq!(scid_block("108x1x0"), Some(108));
         assert_eq!(scid_block("x1x0"), None);
         assert_eq!(scid_block(""), None);
+    }
+
+    /// A stand-in for the node: its RPC socket, which answers each call with what `answers` has
+    /// for the method.
+    fn fake_node(name: &str, answers: Vec<(&'static str, Value)>) -> std::path::PathBuf {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bipnip-cln-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let socket = dir.join("lightning-rpc");
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut requests = serde_json::Deserializer::from_reader(&stream).into_iter();
+                let request: Value = requests.next().expect("a request").expect("JSON");
+                let answer = answers
+                    .iter()
+                    .find(|(method, _)| request["method"] == **method)
+                    .map(|(_, answer)| answer)
+                    .expect("an answer for the method");
+                let line = json!({"jsonrpc": "2.0", "id": request["id"], "result": answer});
+                stream
+                    .write_all(format!("{line}\n\n").as_bytes())
+                    .expect("write");
+            }
+        });
+        socket
+    }
+
+    #[test]
+    fn an_old_invoice_the_node_no_longer_has_may_have_been_paid() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let state = |name: &str, created_at: u64| {
+            // That the node itself deletes no paid ones says little: its user can delete any.
+            let kept = json!({"paidinvoices": {"enabled": false, "cleaned": 0}});
+            let socket = fake_node(
+                name,
+                vec![
+                    ("listinvoices", json!({"invoices": []})),
+                    ("decode", json!({"created_at": created_at, "expiry": 3_600})),
+                    ("autoclean-status", json!({"autoclean": kept})),
+                ],
+            );
+            runtime.block_on(ClnBackend::connect(&socket).invoice_state("lnbcrt1"))
+        };
+        assert!(matches!(
+            state("past", unix_now() - 3_600),
+            Ok(InvoiceStatus::Unknown)
+        ));
+        // One that could still be paid is not on this node: something else is wrong.
+        assert!(matches!(
+            state("open", unix_now()),
+            Err(BackendError::Rejected(_))
+        ));
     }
 
     #[test]

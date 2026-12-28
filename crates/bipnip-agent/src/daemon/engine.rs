@@ -1118,13 +1118,19 @@ impl Engine {
                     params: parked.params.clone(),
                     call,
                 };
-                // Consume the approval *before* the run starts: if the daemon dies (or the run
-                // fails) after any side effect, the approval is already gone and cannot be
-                // spent twice. A failure before any side effect just means the operator
-                // approves again.
-                self.policy.unpark(approval).map_err(internal)?;
-                self.start_run(&again, Some(&parked), lines, &Caller::Owner)
-                    .await
+                let started = self
+                    .start_run(&again, Some(&parked), lines, &Caller::Owner)
+                    .await;
+                match started {
+                    Err(mut e) if matches!(self.policy.parked(approval), Ok(Some(_))) => {
+                        e.message = format!(
+                            "{}; it still waits (`bipnip deny {approval}` drops it)",
+                            e.message
+                        );
+                        Err(e)
+                    }
+                    started => started,
+                }
             }
             Call::Deny(approval) => {
                 self.policy
@@ -1626,11 +1632,16 @@ impl Engine {
         }
         // Only now, with the request allowed, does an offer's node binding go out: it links the
         // node to our liquidity identity in public, which a parked request must not have done.
-        // If no relay takes it, nothing is stored and the request can be asked again.
+        // If no relay takes it, nothing is stored and the request can be asked or approved again.
         if let Some(binding) = &binding {
             relay::publish(binding, &self.config.relays)
                 .await
                 .map_err(|e| ApiError::new(Code::Relay, e))?;
+        }
+        // The approval is spent before the run exists: whatever happens from here on, it cannot
+        // start a second one. A request that failed above still waits for its approval.
+        if let Some(parked) = approved {
+            self.policy.unpark(&parked.approval).map_err(internal)?;
         }
         // The grant is on disk before the run exists, so a run of the daemon's is never
         // without one.

@@ -83,10 +83,11 @@ the plan above, which had guessed two things wrong.
 
 ### Notes (2026-11-18): three lookups for watching a lease
 
-- **A plain invoice has its own lookup (`invoice_state`)**, given the invoice's text: unpaid, paid, or
-  expired. Before this, a seller and a bond claimant asked about their plain invoices through
-  `hold_invoice_state`, which Core Lightning answers from the `hold` plugin only and LDK does not answer at
-  all, so on those nodes a completion share or a bond claim could never be seen paid.
+- **A plain invoice has its own lookup (`invoice_state`)**, given the invoice's text: unpaid, paid,
+  expired, or unknown (since 2026-12-23: Core Lightning no longer has it, and its `autoclean` plugin or its
+  user may have deleted it after it was paid). Before this, a seller and a bond claimant asked about their
+  plain invoices through `hold_invoice_state`, which Core Lightning answers from the `hold` plugin only and
+  LDK does not answer at all, so on those nodes a completion share or a bond claim could never be seen paid.
 - **"No such payment" is an answer only from `payment_lookup`.** `payment_state` keeps refusing an unknown
   hash, and LND's refusals all look alike to a caller, so code that asks "did money already leave?" (the
   run's grant, a bond payment, a second completion invoice) asks `payment_lookup`, which says `None` only

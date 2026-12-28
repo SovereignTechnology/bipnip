@@ -671,6 +671,42 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert_eq!(world.payments.len(), 1);
 }
 
+/// An approval is spent when its run starts, not when somebody tries to start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_request_that_cannot_start_yet_stays_approvable() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate().public_key();
+    let agent = Agent::new("retry", &url, &instance, "max_runs = 1", 4);
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        let parked = error(&agent.socket(), "lease.offer", offer).await;
+        assert_eq!(parked["code"], json!("needs-approval"), "{parked}");
+        let approval = json!({"approval": parked["approval"]});
+
+        // No relay takes the node's binding, which goes out before anything else.
+        relay.shutdown();
+        let failed = error(&agent.socket(), "approve", approval.clone()).await;
+        assert_eq!(failed["code"], json!("relay"), "{failed}");
+        let message = failed["message"].as_str().unwrap_or_default();
+        assert!(message.contains("it still waits"), "{failed}");
+        assert_eq!(lease_state(&agent.socket()).await, None);
+
+        // It waits as before, and can still be denied.
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"][0]["approval"], parked["approval"]);
+        ok(&agent.socket(), "deny", approval).await;
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+    };
+    tokio::select! {
+        end = agent.run(&world, "retry") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
 /// A node key, any real one: what `record` would ask about.
 const SOME_NODE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 

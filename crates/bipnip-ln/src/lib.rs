@@ -117,6 +117,8 @@ pub enum InvoiceStatus {
     Paid,
     /// No longer payable: it expired unpaid, or was cancelled.
     Expired,
+    /// No longer payable and no longer on the node, which may have deleted it after it was paid.
+    Unknown,
 }
 
 /// Who closed a channel, as the local node knows it.
