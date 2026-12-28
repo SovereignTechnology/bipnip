@@ -60,6 +60,11 @@ const INVALID_PARAMS: i32 = -32602;
 
 /// One call on a connection of its own, as `lightning-cli` makes it.
 async fn call_on(socket: &Path, method: &str, params: Value) -> Result<Value, BackendError> {
+    call(&mut connected(socket).await?, method, params).await
+}
+
+/// A connection to the node. Where it fails, the node was not asked for anything.
+async fn connected(socket: &Path) -> Result<ClnRpc, BackendError> {
     // Whoever can connect to this socket is the node: refuse one that is
     // writable by group or others before opening it.
     crate::secret::check_cln_socket(socket).map_err(|e| {
@@ -68,9 +73,12 @@ async fn call_on(socket: &Path, method: &str, params: Value) -> Result<Value, Ba
             socket.display()
         ))
     })?;
-    let mut rpc = ClnRpc::new(socket).await.map_err(|_| {
+    ClnRpc::new(socket).await.map_err(|_| {
         BackendError::Unavailable("Core Lightning's RPC socket cannot be opened".into())
-    })?;
+    })
+}
+
+async fn call(rpc: &mut ClnRpc, method: &str, params: Value) -> Result<Value, BackendError> {
     rpc.call_raw::<Value, Value>(method, &params)
         .await
         .map_err(|e| match e.code {
@@ -487,15 +495,16 @@ impl LightningBackend for ClnBackend {
             "feerate": feerate,
             "announce": req.announce,
         });
-        let asked = call_on(&self.socket, "fundchannel", params);
+        let mut rpc = connected(&self.socket).await?;
+        let asked = call(&mut rpc, "fundchannel", params);
         let Ok(answer) = tokio::time::timeout(OPEN_TIMEOUT, asked).await else {
             return Err(BackendError::MayOpen(
                 "Core Lightning did not answer in time".into(),
             ));
         };
-        // A connection that fails or ends is a node that stopped: it opens nothing more, and lists
-        // what it had opened by then.
-        let answer = answer?;
+        // Nor is it over if the connection ends: Core Lightning goes on with a call nobody waits
+        // for any more. A node that stopped looks the same from here, and its list tells later.
+        let answer = answer.map_err(BackendError::after_open)?;
         let txid =
             text(&answer, "txid", "funding transaction").map_err(BackendError::after_open)?;
         let Some(output) = answer["outnum"].as_u64() else {
@@ -801,8 +810,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_that_stops_during_an_open_does_not_go_on_with_it() {
-        // #154: the run may ask again; `MayOpen` would keep it from that for good.
+    async fn an_open_whose_connection_ends_may_go_on_and_one_not_asked_for_does_not() {
+        // #154: Core Lightning only forgets whom to answer.
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("bipnip-cln-stop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -819,14 +828,17 @@ mod tests {
             feerate_sat_vb: 1,
         };
         let stops = std::thread::spawn(move || drop(listener.accept().expect("accept")));
-        for when in ["while it is asked", "before that"] {
-            let answer = node.open_channel(&request).await;
-            assert!(
-                matches!(answer, Err(BackendError::Unavailable(_))),
-                "{when}: {answer:?}"
-            );
-        }
+        let answer = node.open_channel(&request).await;
+        assert!(
+            matches!(answer, Err(BackendError::MayOpen(_))),
+            "{answer:?}"
+        );
         stops.join().expect("node");
+        let answer = node.open_channel(&request).await;
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

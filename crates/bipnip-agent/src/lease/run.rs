@@ -800,7 +800,8 @@ impl SellerRun {
 
     /// Shares what the runs stepped beside this one hold, as a run taken up again: holds its
     /// channel, and counts an open it may have made before it stopped as under way (#124). Not one
-    /// the instance canceled: that looked before its cancel was kept, and now looks last (#154).
+    /// the instance canceled: it opens nothing more, and leaves a channel to one that is paid for
+    /// it (#154).
     pub fn take_up_held(&mut self, held: HeldChannels) {
         self.hold_in(&held);
         if self.state == SellerState::Opening
@@ -831,8 +832,8 @@ impl SellerRun {
         }
     }
 
-    /// True when the instance said `canceled` after the channel was opened. The run keeps
-    /// waiting for the preimage regardless.
+    /// True when the instance said `canceled` once the buyer's payment was locked. With the channel
+    /// open, the run keeps waiting for the preimage regardless.
     pub fn canceled_by_instance(&self) -> bool {
         self.canceled_by_instance
     }
@@ -1207,39 +1208,12 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             (Incoming::Canceled { .. }, SellerState::Opening) => {
-                // Between noticing the payment and recording the channel. If our node already
-                // has the channel, this is the case below; if not, nothing was opened and the
-                // buyer gets its payment back.
-                let lease = self.lease.clone().ok_or(RunError::OutOfOrder("no lease"))?;
-                let buyer = lease.contract().buyer_node.to_string();
-                let may_open = may_still_open(self.open_asked_at, backend, &buyer, now).await;
-                // It has looked since its open, and from here on it looks last: see `step`.
-                if may_open && self.open_under_way.is_none() {
-                    self.canceled_by_instance = true;
-                    return Ok(Vec::new());
-                }
-                match self.already_opened(&lease, backend).await? {
-                    OwnChannel::Found(outpoint) => {
-                        self.outpoint = Some(outpoint);
-                        self.state = SellerState::Opened;
-                        self.canceled_by_instance = true;
-                    }
-                    // The buyer would get for nothing the channel that our node may still open
-                    // (#154): the next steps end the lease, once it is known that none comes or
-                    // the payment has to go back.
-                    OwnChannel::Nothing if may_open => self.canceled_by_instance = true,
-                    OwnChannel::Nothing => {
-                        lease.cancel(backend).await?;
-                        self.state = SellerState::Canceled;
-                    }
-                    // The cancel is read again at a later step, once the other open is over
-                    // (#124): until then nothing tells whether our open went through.
-                    OwnChannel::Unknown => {
-                        return Err(RunError::OutOfOrder(
-                            "another open to the buyer is under way",
-                        ));
-                    }
-                }
+                // Between noticing the payment and recording the channel. Nothing is opened from
+                // here on, and the next step ends the lease: as in `Opened` if our node already
+                // has the channel, and with the payment back if it has none. That takes a look at
+                // our node, which can fail or tell nothing yet. The cancel must not be lost for
+                // that: it does not come again.
+                self.canceled_by_instance = true;
                 Ok(Vec::new())
             }
             (Incoming::Canceled { .. }, SellerState::Opened) => {
@@ -1316,15 +1290,16 @@ impl SellerRun {
                 // One look decides both, so they cannot disagree.
                 let buyer = lease.contract().buyer_node.to_string();
                 let may_open = may_still_open(self.open_asked_at, backend, &buyer, now).await;
-                // A canceled run looks last: when no open of its own can come any more, or its
-                // payment has to go back. The channel is worth nothing to it, and one that shows
-                // up before that may be another lease's whose open was not answered either: that
-                // one looks at every step, and is paid for it (#154).
-                if self.canceled_by_instance
+                // A canceled run waits while its own open may still come, until its payment has to
+                // go back: the buyer would get that channel for nothing (#154). It looks once
+                // more after that open, and then last. The channel is worth nothing to it, and one
+                // that shows up before that may be another lease's whose open was not answered
+                // either: that one looks at every step, and is paid for it.
+                let waits = self.canceled_by_instance
                     && may_open
                     && !lease.given_back(backend).await?
-                    && !lease.lock_running_out(backend).await?
-                {
+                    && !lease.lock_running_out(backend).await?;
+                if waits && self.open_under_way.is_none() {
                     return Ok(Vec::new());
                 }
                 let existing = match self.already_opened(&lease, backend).await {
@@ -1343,6 +1318,9 @@ impl SellerRun {
                         return cannot_tell.map(|_| Vec::new());
                     }
                 };
+                if existing.is_none() && waits {
+                    return Ok(Vec::new());
+                }
                 if existing.is_none()
                     && (self.canceled_by_instance
                         || lease.given_back(backend).await?

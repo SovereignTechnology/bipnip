@@ -1096,6 +1096,7 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
         stage.world.lock().expect("world").hide_channel_lists = 1;
         let out = stage.to_seller(&mut seller, &stage.canceled()).await;
         assert!(out.expect("canceled").is_empty());
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
         assert_eq!(seller.state(), SellerState::Opening, "{then:?}");
         assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
 
@@ -1149,6 +1150,34 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
     }
 }
 
+/// The instance cancels while our node cannot tell whether it has the channel: another run's open
+/// to the buyer is under way, or it lists none. No channel is opened for that lease any more, and
+/// the buyer has its payment back once our node can tell (#154).
+#[tokio::test]
+async fn a_cancel_is_kept_although_the_node_cannot_tell_what_was_opened() {
+    for other_opens in [true, false] {
+        let stage = Stage::new();
+        let held = HeldChannels::default();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        seller.set_held(held.clone());
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Opening);
+
+        let other = other_opens.then(|| held.opening(&stage.buyer_node.id()));
+        stage.world.lock().expect("world").fail_channel_lists = u32::from(!other_opens);
+        let _ = stage.to_seller(&mut seller, &stage.canceled()).await;
+        let _ = seller.tick(node, NOW).await;
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+        drop(other);
+        assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
+        assert_eq!(stage.world.lock().expect("world").opens_asked, 0);
+        assert_eq!(seller.state(), SellerState::Canceled);
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+    }
+}
+
 /// Two leases of one capacity to one buyer, and neither open is answered (#154). One is canceled,
 /// then a channel shows up: it goes to the one that is paid for it, whoever looks first.
 #[tokio::test]
@@ -1180,7 +1209,9 @@ async fn a_canceled_lease_leaves_the_channel_to_the_one_that_is_paid_for_it() {
         let out = first.to_seller(&mut one, &first.canceled()).await;
         assert!(out.expect("canceled").is_empty());
         // Stopped and taken up again, it keeps nobody off the buyer's node.
-        let mut one = SellerRun::from_json(&one.to_json().expect("json")).expect("run");
+        let stored = one.to_json().expect("json");
+        drop(one);
+        let mut one = SellerRun::from_json(&stored).expect("run");
         one.take_up_held(held.clone());
         assert!(!held.opening_to(&first.buyer_node.id()));
 
