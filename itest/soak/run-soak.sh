@@ -4,14 +4,14 @@
 # relays go away and the chain reorganises; an auditor checks what must always hold. Inside a VM:
 #
 #   kata-run --cwd ~/Projects/bipnip --net --timeout 10800 -- \
-#     env SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh  (the smoke:
-#     a kata-run job lives an hour at most, setup included)
+#     env BIPNIPD_REV=6c1a53d565a0 SOAK_MINUTES=20 SOAK_DRAIN_SECS=600 SOAK_BLOCK_SECS=30 bash itest/soak/run-soak.sh
+#     (the smoke: a kata-run job lives an hour at most, setup included)
 #
 # and for days in the booty lab (sovtech/booty bipnip-soak/), which sets SOAK_PREBUILT (the built
 # binaries), SOAK_HOLD and SOAK_BIPNIPD_SRC, and has nothing to download. SOAK_CHAIN is regtest (default) or
 # signet. Tunables (digits only):
-#   SOAK_MINUTES (default 60), SOAK_DRAIN_SECS (default 3600), SOAK_BLOCK_SECS (mean block interval,
-#   default 600),
+#   SOAK_MINUTES (default 60), SOAK_DRAIN_SECS (how long what is under way may take to end after that, default
+#   86400; the soak stops as soon as it has), SOAK_BLOCK_SECS (mean block interval, default 600),
 #   SOAK_AUDIT_SECS (default 600), SOAK_FAULT_SECS (mean time between faults, default 1800),
 #   SOAK_SEED (default: the time). BIPNIPD_REV picks the instance.
 #
@@ -36,11 +36,12 @@ print(d)' "$@"; }
 wait_until() { local secs=$1; shift; local t=0; until "$@" >/dev/null 2>&1; do sleep 1; t=$((t+1)); [ "$t" -lt "$secs" ] || return 1; done; }
 digits() { [[ "$2" =~ ^[0-9]+$ ]] || fail "$1 must be digits"; }
 SOAK_MINUTES=${SOAK_MINUTES:-60}; digits SOAK_MINUTES "$SOAK_MINUTES"
-SOAK_DRAIN_SECS=${SOAK_DRAIN_SECS:-3600}; digits SOAK_DRAIN_SECS "$SOAK_DRAIN_SECS"
+SOAK_DRAIN_SECS=${SOAK_DRAIN_SECS:-86400}; digits SOAK_DRAIN_SECS "$SOAK_DRAIN_SECS"
 SOAK_BLOCK_SECS=${SOAK_BLOCK_SECS:-600}; digits SOAK_BLOCK_SECS "$SOAK_BLOCK_SECS"
 SOAK_AUDIT_SECS=${SOAK_AUDIT_SECS:-600}; digits SOAK_AUDIT_SECS "$SOAK_AUDIT_SECS"
 SOAK_FAULT_SECS=${SOAK_FAULT_SECS:-1800}; digits SOAK_FAULT_SECS "$SOAK_FAULT_SECS"
 SOAK_SEED=${SOAK_SEED:-$(date +%s)}; digits SOAK_SEED "$SOAK_SEED"
+SOAK_BLOCK_SECS=$((10#$SOAK_BLOCK_SECS))   # "0600" is 600, not octal
 
 BTC_V=30.4
 BTC_SHA=051a18c595d9a27df23cb7187ff9fb343e90943cb142af751e12787806500c3d
@@ -305,6 +306,9 @@ read -r SOLVER_NSEC SOLVER_PUB < <("$HELPERS/test-key")
 mkdir -p "$W/instance"
 # The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read.
 install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
+# How long a lease's buyer with a bond has: room for three times the six blocks after which the instance's graph
+# shows a channel, as the soak's rings have (soak.py, ring_window); 48 h at most, as bipnipd allows.
+BOND_WINDOW=$((18 * SOAK_BLOCK_SECS)); [ "$BOND_WINDOW" -ge 1800 ] || BOND_WINDOW=1800; [ "$BOND_WINDOW" -le 172800 ] || BOND_WINDOW=172800
 python3 - "$BIPNIPD_SRC/settings.tpl.toml" "$W/instance/settings.toml" <<PY
 import re, sys
 text = open(sys.argv[1]).read()
@@ -322,7 +326,7 @@ values = {
 for key, value in values.items():
     text, n = re.subn(rf"(?m)^{key} = .*$", f"{key} = {value}", text)
     assert n == 1, (key, n)
-text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = 1800\n"
+text += "\n[liquidity]\nbonds = true\nmax_bond_sat = 100000\nlease_bond_window_secs = $BOND_WINDOW\n"
 open(sys.argv[2], "w").write(text)
 PY
 chmod 600 "$W/instance/settings.toml"
