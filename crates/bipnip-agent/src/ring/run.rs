@@ -50,8 +50,13 @@ pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
 use crate::config::Repeats;
 use crate::held::{HeldChannels, Opening};
+<<<<<<< HEAD
 use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS, may_still_open};
 use crate::lease::store::{Keep, StoreError};
+=======
+use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS};
+use crate::lease::store::StoreError;
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
 /// How long our invoice for a bond we are owed stays payable.
@@ -298,10 +303,13 @@ pub struct RingRun {
     /// Until when an open that came back as an error is not tried again, and how many did so far
     /// (#140). Not stored.
     open_wait: Option<(u64, u32)>,
+<<<<<<< HEAD
     /// When our node was asked for the channel, unix seconds, for as long as it is not known what
     /// came of that. On disk before the node is asked, so that a run taken up again after a stop
     /// does not ask for a second one either (#154).
     open_asked_at: Option<u64>,
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -431,7 +439,10 @@ impl RingRun {
             held: HeldChannels::default(),
             open_under_way: None,
             open_wait: None,
+<<<<<<< HEAD
             open_asked_at: None,
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
         }
     }
 
@@ -1084,7 +1095,10 @@ impl RingRun {
             held: HeldChannels::default(),
             open_under_way: None,
             open_wait: None,
+<<<<<<< HEAD
             open_asked_at: record.open_asked_at,
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
         })
     }
 
@@ -1534,8 +1548,11 @@ impl RingRun {
                 // Nor again right after a refusal (#140). The look above comes first all the
                 // same: an open that came back as an error may have funded the channel.
                 None if self.open_wait.is_some_and(|(until, _)| now < until) => None,
+<<<<<<< HEAD
                 // Nor while our node may still open the one it was asked for (#154).
                 None if may_still_open(self.open_asked_at, backend, now) => None,
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
                 None => {
                     let address = ring
                         .position(&next)
@@ -1568,12 +1585,15 @@ impl RingRun {
                             let failed = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
                             let wait = open_retry_secs(failed, ring.terms.open_window_secs);
                             self.open_wait = Some((failed_at.saturating_add(wait), failed));
+<<<<<<< HEAD
                             if matches!(e, BackendError::MayOpen(_)) {
                                 self.open_asked_at = Some(failed_at);
                             } else {
                                 self.open_asked_at = None;
                                 keep(self).map_err(RingRunError::Store)?;
                             }
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
                             return Err(e.into());
                         }
                     };

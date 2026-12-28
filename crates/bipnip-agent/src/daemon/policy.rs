@@ -1312,6 +1312,7 @@ mod tests {
             .expect("asked again");
         assert_eq!(guard.into_grant().opened_sat, 500_000);
 
+<<<<<<< HEAD
         // No answer: the node may still open it, so the grant stays used up, and the run learns how
         // long that can take from the node itself (#154).
         let grant = Grant::new("ring-0f".into(), 10, at_2(500_000), false);
@@ -1328,6 +1329,8 @@ mod tests {
             assert_eq!(guard.unanswered_open_ends_after(), ends_after);
         }
 
+=======
+>>>>>>> 185965b96a2d643491008c4a2a0c92151a6aad5b
         // With a list of peers, a node outside it gets no channel, whatever was granted.
         policy.allowed_peers = vec![theirs.id()];
         let grant = Grant::new("ring-0d".into(), 10, at_2(500_000), true);
