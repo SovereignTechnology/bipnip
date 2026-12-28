@@ -4,7 +4,9 @@
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use bipnip_ln::{HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState};
+use bipnip_ln::{
+    BackendError, HoldInvoiceRequest, HoldState, LightningBackend, OpenRequest, PaymentState,
+};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{MAX_BOND_CLTV_DELTA, payout_sat};
 use mostro_core::lease::LeaseContract;
@@ -1907,6 +1909,47 @@ async fn a_bill_whose_payment_failed_by_the_nodes_record_can_be_replaced() {
     stage.no_route(false);
     buyer.tick(&stage.buyer_node, NOW + 90).await.expect("tick");
     assert_eq!(buyer.state(), BuyerState::Complete);
+
+    // The record that says so is seen only as another bill is refused, and is gone after that.
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.paying().await;
+    let hash = buyer.completion().expect("kept").payment_hash.clone();
+    stage.set_payment(&hash, no_route());
+    let second = stage.bill_again(&buyer, NOW + 60).await;
+    let waits = stage.to_buyer_at(&mut buyer, &second, NOW + 60).await;
+    assert!(matches!(waits, Err(RunError::OutOfOrder(_))), "{waits:?}");
+    stage.forget_payment(&hash);
+    buyer.tick(&stage.buyer_node, NOW + 90).await.expect("tick");
+    assert_eq!(buyer.completion().map(|k| &k.payment_hash), Some(&hash));
+    assert_eq!(buyer.state(), BuyerState::Complete);
+}
+
+#[tokio::test]
+async fn a_share_tried_again_without_an_answer_and_a_record_is_not_paid_again() {
+    // The record said that the first try failed. The second may have gone out all the same: once
+    // the record is gone, nobody can tell (#139).
+    let stage = Stage::new();
+    let (_seller, mut buyer) = stage.paying().await;
+    let kept = buyer.completion().expect("kept").clone();
+    stage.set_payment(&kept.payment_hash, no_route());
+    let error = BackendError::Unavailable("no answer in time".into());
+    stage.world.lock().expect("world").pays_nothing = Some(Err(error));
+    let tried = buyer.tick(&stage.buyer_node, NOW + 60).await;
+    assert!(tried.is_err() && stage.tries() == 1, "{tried:?}");
+    stage.forget_payment(&kept.payment_hash);
+    let paid = stage.payments();
+    stage.no_route(false);
+    let second = stage.bill_again(&buyer, kept.expires_at).await;
+    for at in [NOW + 90, kept.expires_at] {
+        buyer.tick(&stage.buyer_node, at).await.expect("tick");
+        assert_eq!(stage.payments(), paid, "paid again");
+        assert_eq!(buyer.completion(), Some(&kept));
+    }
+    let at = kept.expires_at;
+    let waits = stage.to_buyer_at(&mut buyer, &second, at).await;
+    assert!(matches!(waits, Err(RunError::OutOfOrder(_))), "{waits:?}");
+    let why = buyer.waiting_on().unwrap_or_default();
+    assert!(why.contains("nothing more is paid"), "{why}");
 }
 
 #[tokio::test]

@@ -2577,8 +2577,8 @@ impl BuyerRun {
             .ok()
             .and_then(|parsed| parsed.expires_at())
             .map_or(0, |at| at.as_secs());
-        let kept = self.completion.as_ref();
-        if kept.is_some_and(|kept| kept.invoice == invoice.invoice) {
+        let kept = self.completion.as_mut();
+        if (kept.as_ref()).is_some_and(|kept| kept.invoice == invoice.invoice) {
             return Ok(Vec::new());
         }
         // Before the one kept is looked at: a message that is looked at again must end some time.
@@ -2586,11 +2586,15 @@ impl BuyerRun {
             return Err(bond_error("the completion invoice has expired".into()));
         }
         if let Some(kept) = kept {
-            match backend
+            let known = backend
                 .payment_lookup(&kept.payment_hash)
                 .await
-                .map_err(LeaseStepError::from)?
-            {
+                .map_err(LeaseStepError::from)?;
+            // As in `pay_completion`, also when the other invoice is refused below.
+            if matches!(known, Some(PaymentState::Failed { .. })) {
+                kept.sent = false;
+            }
+            match known {
                 Some(PaymentState::Succeeded { .. }) => {
                     return Err(bond_error("the completion share is already paid".into()));
                 }
@@ -2686,7 +2690,8 @@ impl BuyerRun {
             .await
             .map_err(LeaseStepError::from)?;
         // Only our node's own record takes back that a payment was out: not one that was held back,
-        // nor the invoice's expiry.
+        // nor the invoice's expiry. Kept only once the next try has an answer: one that ends in an
+        // error may have gone out.
         if matches!(known, Some(PaymentState::Failed { .. })) {
             kept.sent = false;
         }

@@ -243,6 +243,9 @@ pub struct Grant {
     /// The parked request the run was approved from, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// True while the file lacks something noted here, because it could not be saved.
+    #[serde(skip)]
+    unsaved: bool,
 }
 
 impl Grant {
@@ -257,6 +260,7 @@ impl Grant {
             opened_sat: 0,
             session: None,
             approval: None,
+            unsaved: false,
         }
     }
 
@@ -512,6 +516,7 @@ impl<'a> Guard<'a> {
         let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = grant.clone();
         change(&mut next);
+        next.unsaved = false;
         self.store
             .save_grant(&next)
             .map_err(|e| BackendError::Unavailable(format!("policy: {e}")))?;
@@ -521,19 +526,28 @@ impl<'a> Guard<'a> {
 
     /// Notes in the grant whether the payment `hash` is out or made, as `state`, the node's own
     /// record, shows it, if it is one of the run's. One that failed is no longer: the run may
-    /// replace it then, also once the node has deleted that record. The node's answer stands also
-    /// when this cannot be saved: the next one notes it.
+    /// replace it then, also once the node has deleted that record.
+    ///
+    /// The node's answer stands also when this cannot be saved. A payment that is out counts from
+    /// now on all the same, and the next answer saves it; one that failed counts until it is saved.
     fn note_seen(&self, hash: &str, state: &PaymentState) {
         let seen_out = !matches!(state, PaymentState::Failed { .. });
         let differs = |paid: &Paid| paid.hash == hash && paid.seen_out != seen_out;
-        if !self.snapshot().paid.iter().any(differs) {
+        let grant = self.snapshot();
+        let news = grant.paid.iter().any(differs);
+        if !news && !grant.unsaved {
             return;
         }
-        let _ = self.record(|grant| {
+        let note = |grant: &mut Grant| {
             for paid in grant.paid.iter_mut().filter(|paid| paid.hash == hash) {
                 paid.seen_out = seen_out;
             }
-        });
+        };
+        if self.record(note).is_err() && news && seen_out {
+            let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            note(&mut grant);
+            grant.unsaved = true;
+        }
     }
 }
 
@@ -1448,11 +1462,24 @@ mod tests {
         assert_eq!(answer.expect("lookup"), Some(PaymentState::InFlight));
         let answer = guard.payment_state(&hash).await;
         assert_eq!(answer.expect("state"), PaymentState::InFlight);
-        // Noted at the next answer that shows it.
+        // It counts at once, also in the run's next step and without a record of it.
+        let guard = Guard::new(&ours, &store, &policy, guard.into_grant());
+        assert!(guard.snapshot().paid[0].seen_out);
         std::fs::rename(&away, &store.dir).expect("move it back");
+        world().payments.remove(&hash);
+        let second = theirs.add_invoice(1_000_000, 600, "").await;
+        let second = second.expect("invoice");
+        let refused = guard.pay_invoice(&second, 10, 5).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(store.grant("buyer-1d").expect("read"), None);
+        // Saved at the next answer that shows it.
+        world()
+            .payments
+            .insert(hash.clone(), PaymentState::InFlight);
         guard.payment_state(&hash).await.expect("state");
         let grant = store.grant("buyer-1d").expect("read").expect("a grant");
         assert!(grant.paid[0].seen_out);
+        assert_eq!(guard.into_grant(), grant);
     }
 
     #[tokio::test]
