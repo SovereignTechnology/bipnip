@@ -22,6 +22,17 @@ pub enum StoreError {
     File(SecretFileError),
     /// The contents are not a run this agent wrote, or do not fit together; the reason says how.
     Corrupt(String),
+    /// A run could not be saved right after our node had failed it: what the node said, and why
+    /// the run could not be saved.
+    AfterNodeError(String, Box<StoreError>),
+}
+
+impl StoreError {
+    /// For a save that failed after an `error` of our node, which would go untold otherwise: the
+    /// run is stopped, and with it the report of its step is lost.
+    pub(crate) fn after_node_error(self, error: &impl std::fmt::Display) -> Self {
+        StoreError::AfterNodeError(error.to_string(), Box::new(self))
+    }
 }
 
 impl std::fmt::Display for StoreError {
@@ -29,6 +40,9 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::File(e) => write!(f, "{e}"),
             StoreError::Corrupt(what) => write!(f, "stored lease state is not usable: {what}"),
+            StoreError::AfterNodeError(node, save) => {
+                write!(f, "{save}; just before that our node failed: {node}")
+            }
         }
     }
 }

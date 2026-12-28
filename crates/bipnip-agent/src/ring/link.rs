@@ -4,8 +4,9 @@
 //!
 //! An answer no relay took is owed, not lost. It is kept with the run, in order, and the next
 //! step starts by sending what is owed. Nothing newer is sent past something still owed, so the
-//! instance gets a member's messages in the order the member made them. What is owed was, by
-//! definition, never seen by the instance, so sending it later is not sending it twice.
+//! instance gets a member's messages in the order the member made them. A relay may have taken a
+//! message all the same, when its answer was lost or came too late: the instance then sees the
+//! message twice, and may refuse the copy.
 
 use bipnip_ln::LightningBackend;
 use mostro_core::prelude::Message;
@@ -168,7 +169,13 @@ pub async fn step(
             send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
         Err(RingRunError::Store(e)) => return Err(e),
-        Err(e) => report.node_error(&e),
+        Err(e) => {
+            // What it learned before the node failed is kept: that a bond claim expired, say. A
+            // channel report such a look made and did not send is not on record as sent, so the
+            // next step sends it.
+            store.save(run).map_err(|save| save.after_node_error(&e))?;
+            report.node_error(&e);
+        }
     }
     if run.outcome_owed() {
         let done = match (link.outcomes().allows(run.announced()), run.outcome_event()) {

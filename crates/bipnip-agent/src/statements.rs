@@ -17,7 +17,8 @@
 //! A look has connections of its own and goes by all that comes over them. The SDK's client drops
 //! some events without a word: those that have expired, that do not parse, or that come too fast.
 //! A page of nothing else would pass for an empty one, which is how a relay says that it holds
-//! nothing more. Of what comes only the node's own word is kept, so a flood takes no memory.
+//! nothing more. Of what comes only a node's own word is kept: this node's, or of any that a key
+//! published when it is asked for all of that. So a flood takes no memory.
 
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
@@ -53,7 +54,7 @@ const MAX_ARRIVALS: usize = 10 * PAGE;
 const MAX_MESSAGE: usize = 256 * 1024;
 
 /// How long to wait for a connection to a relay.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the reading of everything that names a node may take, on one relay.
 const WALK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -61,7 +62,8 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a look found.
 #[derive(Debug, Clone)]
 pub struct Found {
-    /// What the node said, binds and revocations alike, in no order. Some may be there twice.
+    /// What the node said, binds and revocations alike, in no order. Some may be there twice, and
+    /// what other nodes said of a key that was asked for is there as well ([`Look::by`]).
     said: Vec<Saying>,
     /// Why this may not be all, if it may not: a relay that answered did not give all it holds,
     /// and a newer statement may be in the rest. A relay that gives nothing at all (down,
@@ -69,7 +71,7 @@ pub struct Found {
     pub missing: Option<String>,
 }
 
-/// What the node said in one event, and the last second in which that counts, if there is one.
+/// What a node said in one event, and the last second in which that counts, if there is one.
 type Saying = (SignedStatement, Option<Timestamp>);
 
 /// A look at what the relays hold of one node.
@@ -105,7 +107,8 @@ impl Look {
         Ok((Self { node, relays }, Found::all(found)))
     }
 
-    /// What the relays that answered hold of the node that `keys` published. A relay keeps one
+    /// What the relays that answered hold of the node that `keys` published, and what they gave of
+    /// other nodes with it: a key may have been bound to another one since. A relay keeps one
     /// event of each key under the node's own name, so whatever others publish, that is not too
     /// much for one answer. Only the key's holder can publish more that names the node, and then
     /// the answer is full and does not pass for all. Each key is asked for by itself, or what the
@@ -326,7 +329,8 @@ impl Asked<'_> {
         (asked_for && straight).then_some(at)
     }
 
-    /// What the node itself says in `event`, if it says something.
+    /// What the node itself says in `event`, if it says something. Any node, when the relay is not
+    /// told which.
     ///
     /// A binding needs the word of both keys, so its event must be valid, and it counts until that
     /// expires. A revocation is the node's word alone, and counts whatever became of the event
@@ -339,7 +343,7 @@ impl Asked<'_> {
             statement: Statement::parse(value("statement")?).ok()?,
             node_signature: value("node_sig")?.to_string(),
         };
-        if signed.statement.node_pubkey.to_string() != self.node {
+        if self.named && signed.statement.node_pubkey.to_string() != self.node {
             return None;
         }
         match signed.statement.action {
@@ -616,7 +620,7 @@ pub(crate) mod tests {
         }
 
         /// Has it answer until the test ends, and gives its address.
-        async fn run(mut self) -> String {
+        pub(crate) async fn run(mut self) -> String {
             let (listener, url) = listener().await;
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
@@ -666,7 +670,7 @@ pub(crate) mod tests {
                 Way::Warns => vec![notice, all],
             };
             let until = filter["until"].as_u64().unwrap_or(u64::MAX);
-            let limit = filter["limit"].as_u64().expect("a limit") as usize;
+            let limit = filter["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
             let by = filter["authors"].as_array();
             let named = filter["#d"].as_array();
             let finds = self.finds;
@@ -1072,6 +1076,16 @@ pub(crate) mod tests {
         for not_its_word in [changed, another, junk(node, 7, 0, &[]).1, "5".into()] {
             assert_eq!(found(&not_its_word), None, "{not_its_word}");
         }
+        // Another node's counts where the relay is not told which one is meant.
+        let any = Asked {
+            node,
+            until: None,
+            by: Some(key.public_key()),
+            named: false,
+        };
+        let another = row(3, Action::Bind, &key, &key, 7).1;
+        let said = any.said_in(&serde_json::from_str(&another).expect("json"));
+        assert_eq!(dates(&said.into_iter().collect::<Vec<_>>()), [(7, "bind")]);
     }
 
     #[test]
@@ -1138,8 +1152,9 @@ pub(crate) mod tests {
         assert_eq!(read, (&both[..], None));
         let keys = [&key, &stranger].map(Keys::public_key);
         let by_key = look.by(&keys).await;
-        let read = (&dates(&by_key.said)[..], by_key.missing);
-        assert_eq!(read, (&both[..], None));
+        // With what the stranger's key published of the other one.
+        let all = [&both[..], &[(NOW - 20, "revoke")]].concat();
+        assert_eq!((dates(&by_key.said), by_key.missing), (all, None));
         // The relay reads the last of it after the look is over.
         let all_of_it = async {
             loop {

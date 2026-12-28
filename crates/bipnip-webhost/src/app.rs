@@ -20,6 +20,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as TMsg;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::agent::{self, AgentLink};
 use crate::connector::{BoxIo, Connector};
@@ -380,9 +381,13 @@ async fn proxy_websocket(
         return plain(StatusCode::BAD_GATEWAY, "coordinator unreachable");
     };
     let url = format!("ws://{}{target}", host_header(&up));
+    // On both sides a frame over the limit is refused at its header, before it takes any memory.
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
     let upstream = match tokio::time::timeout(
         UPSTREAM_TIMEOUT,
-        tokio_tungstenite::client_async(url, io),
+        tokio_tungstenite::client_async_with_config(url, io, Some(limits)),
     )
     .await
     {
@@ -390,6 +395,7 @@ async fn proxy_websocket(
         _ => return plain(StatusCode::BAD_GATEWAY, "coordinator websocket failed"),
     };
     ws.max_message_size(MAX_WS_MESSAGE)
+        .max_frame_size(MAX_WS_MESSAGE)
         .on_upgrade(move |socket| pump(socket, upstream))
 }
 
@@ -429,9 +435,6 @@ async fn pump(client: WebSocket, upstream: WebSocketStream<BoxIo>) {
     };
     let upstream_to_client = async {
         while let Some(Ok(m)) = u_rx.next().await {
-            if m.len() > MAX_WS_MESSAGE {
-                break;
-            }
             let Some(m) = to_client(m) else { continue };
             let close = matches!(m, WsMsg::Close(_));
             if c_tx.send(m).await.is_err() || close {

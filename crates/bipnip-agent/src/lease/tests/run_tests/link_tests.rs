@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use bipnip_ln::{BackendError, HoldState, LightningBackend, PaymentState};
 use lightning_invoice::Bolt11Invoice;
+use mostro_core::bond::BOND_CLAIM_WINDOW_SECS;
 use mostro_core::node_binding::Network;
 use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44};
 use nostr_sdk::local_relay::LocalRelay;
@@ -15,7 +16,9 @@ use nostr_sdk::prelude::{
 };
 
 use super::super::{NOW, Node, secret};
-use super::{BOND, BUYER, BindingAction, BondTerms, SELLER, Stage, bond_invoice, to_instance};
+use super::{
+    BOND, BUYER, BindingAction, BondTerms, SELLER, Stage, bond_invoice, owed_a_bond, to_instance,
+};
 use crate::config::Repeats;
 use crate::lease::SELLER_CANCEL_MARGIN_BLOCKS;
 use crate::lease::link::{Link, Received, launch_buyer, launch_seller, step_buyer, step_seller};
@@ -850,6 +853,156 @@ async fn an_answer_that_is_owed_is_sent_at_the_next_step() {
     }
     assert_eq!(seller.state(), SellerState::Open);
     assert_eq!(seller.order_id(), Some(wired.stage.order_id));
+}
+
+impl Wired {
+    /// One step of the seller's stored run at `at`, as after a restart: the run, and what went wrong.
+    async fn step_stored_seller(&self, link: &mut Link, at: u64) -> (SellerRun, Vec<String>) {
+        self.stage.set_clock(at);
+        let mut stored = self.seller_store.load().expect("load").sellers;
+        let mut seller = stored.pop().expect("the seller's run");
+        let (node, store) = (&self.stage.seller_node, &self.seller_store);
+        let report = step_seller(&mut seller, link, node, store, at).await;
+        (seller, report.expect("step").problems)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paid_claim_is_on_file_before_the_upfront_payment_is_given_back() {
+    // The instance pays the bond. The agent may stop, or its node fail, at the next call, and until
+    // that call worked the node may delete the paid invoice: the run must not have to ask for it
+    // again.
+    let mut wired = Wired::new("paid").await;
+    wired.stage.offer.bond_sat = BOND;
+    let mut link = wired.seller_link().await;
+    let (mut seller, _buyer) = wired.stage.opened().await;
+    let hash = seller.contract().expect("contract").payment_hash.clone();
+    let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
+    wired.seller_store.save_seller(&seller).expect("save");
+    let payer = Node {
+        world: wired.stage.world.clone(),
+        secret: secret(99),
+        network: "regtest",
+    };
+    payer.pay_invoice(&claim, 0, 0).await.expect("the payout");
+    let world = wired.stage.world.clone();
+    let upfront = || world.lock().expect("world").invoices.get(&hash).copied();
+
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.bond_status(), "paid");
+    assert_eq!(upfront(), Some(HoldState::Accepted));
+
+    // Past its expiry the node no longer has that invoice.
+    {
+        let mut world = world.lock().expect("world");
+        world.forgets_old_invoices = true;
+        world.fail_cancels = 1;
+    }
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 3_601).await;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(!seller.finished());
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 3_602).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(
+        (seller.state(), seller.bond_status()),
+        (SellerState::Canceled, "paid")
+    );
+    assert_eq!(upfront(), Some(HoldState::Canceled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paid_claim_gives_the_upfront_payment_back_whatever_else_the_node_cannot_tell() {
+    let mut wired = Wired::new("paid-silent").await;
+    wired.stage.offer.bond_sat = BOND;
+    let mut link = wired.seller_link().await;
+    let (mut seller, _buyer) = wired.stage.opened().await;
+    let hash = seller.contract().expect("contract").payment_hash.clone();
+    let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
+    wired.seller_store.save_seller(&seller).expect("save");
+    let world = wired.stage.world.clone();
+    let payer = Node {
+        world: world.clone(),
+        secret: secret(99),
+        network: "regtest",
+    };
+    payer.pay_invoice(&claim, 0, 0).await.expect("the payout");
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.bond_status(), "paid");
+
+    // From here the node cannot tell when the upfront payment's lock runs out. Giving it back does
+    // not depend on that.
+    world.lock().expect("world").fail_lock_expiries = 1;
+    let (seller, problems) = wired.step_stored_seller(&mut link, NOW + 1).await;
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    let upfront = world.lock().expect("world").invoices.get(&hash).copied();
+    assert_eq!(upfront, Some(HoldState::Canceled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_cannot_be_saved_after_its_node_failed_tells_both() {
+    let mut wired = Wired::new("both").await;
+    wired.stage.offer.bond_sat = BOND;
+    let mut link = wired.seller_link().await;
+    let (mut seller, _buyer) = wired.stage.opened().await;
+    let (claim, _) = owed_a_bond(&wired.stage, &mut seller).await;
+    {
+        let mut world = wired.stage.world.lock().expect("world");
+        world.unanswered_invoices.insert(claim);
+    }
+    let gone = dir("both-gone");
+    let store = LeaseStore::open(&gone).expect("store");
+    std::fs::remove_dir_all(&gone).expect("remove");
+    let node = &wired.stage.seller_node;
+    let stopped = step_seller(&mut seller, &mut link, node, &store, NOW).await;
+    let why = stopped.expect_err("not saved").to_string();
+    assert!(why.contains("the node does not answer"), "{why}");
+    assert!(why.contains("No such file"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_to_claim_a_bond_starts_at_the_first_look_although_the_node_fails() {
+    // At the claim itself, or before it: at giving a payment back whose lock runs out.
+    for (name, before_the_claim) in [("window", false), ("window-early", true)] {
+        let mut wired = Wired::new(name).await;
+        wired.stage.offer.bond_sat = BOND;
+        let mut link = wired.seller_link().await;
+        let (mut seller, _buyer) = wired.stage.opened().await;
+        let hash = seller.contract().expect("contract").payment_hash.clone();
+        let canceled = wired.stage.canceled();
+        let owed = Action::LeaseBondClaim;
+        let owed = Message::new_order(Some(wired.stage.order_id), None, None, owed, None);
+        for message in [&canceled, &owed] {
+            let told = wired.stage.to_seller(&mut seller, message).await;
+            told.expect("a message of the instance");
+        }
+        wired.seller_store.save_seller(&seller).expect("save");
+        {
+            let mut world = wired.stage.world.lock().expect("world");
+            if before_the_claim {
+                world.lock_expiry.insert(hash, 200);
+                world.fail_cancels = 1;
+            } else {
+                world.fail_invoices = 1;
+            }
+        }
+
+        let (seller, problems) = wired.step_stored_seller(&mut link, NOW).await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(seller.bond_status(), "owed");
+
+        // The agent was off until the time to claim had passed.
+        let end = NOW + BOND_CLAIM_WINDOW_SECS;
+        let (seller, problems) = wired.step_stored_seller(&mut link, end).await;
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(
+            (seller.state(), seller.bond_status()),
+            (SellerState::Canceled, "owed"),
+            "before the claim: {before_the_claim}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
