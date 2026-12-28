@@ -187,7 +187,7 @@ async fn pay_until_in_flight(a: &dyn LightningBackend, invoice: &str) -> Payment
             }
             Ok(state) => return state,
             // It cannot tell yet: Core Lightning may still be looking for a route.
-            Err(BackendError::Unavailable(why)) => {
+            Err(BackendError::Undecided(why)) => {
                 println!("  attempt {attempt}: {why}; asking again");
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }

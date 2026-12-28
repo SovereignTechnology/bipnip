@@ -63,7 +63,7 @@ use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
-use bipnip_ln::{HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
+use bipnip_ln::{BackendError, HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::payout_sat;
 use mostro_core::lease::{LeaseContract, LeaseTerms};
@@ -1748,8 +1748,8 @@ struct BuyerRecord {
     /// reads only a record without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seller_key: Option<String>,
-    /// Left out in every state but `Paid`, the only one that needs it: an agent from before it was
-    /// kept cannot read a record that has it.
+    /// Left out in every state but `Paid`, and `Taking` in a lease with a bond after a try our node
+    /// could not tell the end of: an agent from before it was kept cannot read a record that has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upfront_invoice: Option<String>,
     channels_before: Vec<String>,
@@ -1804,7 +1804,7 @@ impl BuyerRun {
             upfront_invoice: self
                 .upfront_invoice
                 .clone()
-                .filter(|_| self.state == BuyerState::Paid),
+                .filter(|_| matches!(self.state, BuyerState::Taking | BuyerState::Paid)),
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),
@@ -2186,15 +2186,30 @@ impl BuyerRun {
                     self.waiting_on = None;
                     return Ok(Vec::new());
                 }
+                let hash = &self.lease.contract().payment_hash;
+                let known = backend.payment_lookup(hash).await;
+                let not_out = matches!(known, Ok(None | Some(PaymentState::Failed { .. })));
+                // With a bond at stake, a try our node could not tell the end of is not made again,
+                // as in `Paid` ([`Self::follow_upfront`]): what it says of it now decides.
+                if self.upfront_invoice.is_some() {
+                    if let Err(e) = known {
+                        self.waiting_on = Some(format!(
+                            "our node does not say yet what came of the upfront payment: {e}"
+                        ));
+                        return Err(RunError::PaymentFailed(e.to_string()));
+                    }
+                    if not_out {
+                        self.upfront_invoice = None;
+                        self.state = BuyerState::Canceled;
+                        self.waiting_on = None;
+                        return Ok(Vec::new());
+                    }
+                }
                 // One that has expired cannot be paid any more, and the seller makes no other. It
                 // is given up once our node says that no payment of it is out.
                 let expires = Bolt11Invoice::from_str(&invoice.invoice).ok();
                 let expires = expires.and_then(|parsed| parsed.expires_at());
-                let hash = &self.lease.contract().payment_hash;
-                if expires.is_some_and(|at| at.as_secs() <= now)
-                    && let Ok(None | Some(PaymentState::Failed { .. })) =
-                        backend.payment_lookup(hash).await
-                {
+                if expires.is_some_and(|at| at.as_secs() <= now) && not_out {
                     self.waiting_on =
                         Some("the upfront invoice expired unpaid: the lease cannot go on".into());
                     return Err(LeaseStepError::Invoice("it has expired".into()).into());
@@ -2213,6 +2228,9 @@ impl BuyerRun {
                 // looked at again: a payment that is out is found then, and paying again would
                 // not pay twice.
                 if let Err(LeaseStepError::Node(e)) = paid {
+                    if self.bond_terms.is_some() && matches!(e, BackendError::Undecided(_)) {
+                        self.upfront_invoice = Some(invoice.invoice);
+                    }
                     let why = format!("our node gave an error for the upfront payment: {e}");
                     self.waiting_on = Some(why);
                     return Err(RunError::PaymentFailed(e.to_string()));

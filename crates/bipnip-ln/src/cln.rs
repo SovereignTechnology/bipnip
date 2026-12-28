@@ -185,7 +185,7 @@ impl ClnBackend {
         })?;
         let pay = pays.last();
         if still_paying && pay.is_none_or(|pay| pay["status"] == "failed") {
-            return Err(BackendError::Unavailable(
+            return Err(BackendError::Undecided(
                 "Core Lightning is still looking for a route for the payment".into(),
             ));
         }
@@ -789,7 +789,7 @@ mod tests {
         let node = ClnBackend::connect(&socket);
         let unknown = |answer: Result<Option<PaymentState>, BackendError>| {
             assert!(
-                matches!(answer, Err(BackendError::Unavailable(_))),
+                matches!(answer, Err(BackendError::Undecided(_))),
                 "{answer:?}"
             );
         };

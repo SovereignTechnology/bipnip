@@ -34,6 +34,9 @@ pub enum BackendError {
     Unavailable(String),
     /// The node refused the request (bad arguments, insufficient funds, unknown peer…).
     Rejected(String),
+    /// The node was given the payment and cannot tell yet whether it goes out: it may, or it may
+    /// come to nothing. Asked again later, it can.
+    Undecided(String),
     /// This backend cannot do this at all (for example, hold invoices on CLN without the plugin).
     Unsupported(&'static str),
 }
@@ -43,6 +46,7 @@ impl std::fmt::Display for BackendError {
         match self {
             BackendError::Unavailable(e) => write!(f, "lightning node unavailable: {e}"),
             BackendError::Rejected(e) => write!(f, "lightning node rejected the request: {e}"),
+            BackendError::Undecided(e) => write!(f, "lightning node cannot tell yet: {e}"),
             BackendError::Unsupported(what) => write!(f, "not supported by this backend: {what}"),
         }
     }
@@ -299,7 +303,8 @@ pub trait LightningBackend: Send + Sync {
     /// hold invoice stays [`PaymentState::InFlight`] until the payee settles or cancels, so callers
     /// follow it with [`LightningBackend::payment_state`]. Returning `InFlight` never cancels the
     /// payment. A node that cannot tell yet whether anything was sent, while it looks for a route,
-    /// is an error, here and in the lookups: the payment may still go out.
+    /// is an error ([`BackendError::Undecided`]), here and in the lookups: the payment may still go
+    /// out.
     ///
     /// Paying an invoice again is safe and is not an error: while its payment is still under
     /// way, or once it has succeeded, no second payment is started and the answer is where that
