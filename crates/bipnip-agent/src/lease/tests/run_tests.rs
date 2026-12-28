@@ -3198,7 +3198,7 @@ async fn undecided_upfront(bond: bool) -> (Stage, SellerRun, BuyerRun, Message) 
 async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
     for bond in [true, false] {
         for found in [Some(no_route()), None] {
-            let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
+            let (stage, _seller, mut buyer, invoice) = undecided_upfront(bond).await;
             // While our node cannot say what came of it, nothing is paid and nothing ends.
             stage.world.lock().expect("world").fail_payment_lookups = 1;
             let looked = buyer.tick(&stage.buyer_node, NOW + 10).await;
@@ -3214,10 +3214,30 @@ async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
             }
             let tick = buyer.tick(&stage.buyer_node, NOW + 20).await;
             assert!(tick.expect("tick").is_empty());
-            let paid = stage.payment(&buyer).await == PaymentState::InFlight;
-            let state = [BuyerState::Paid, BuyerState::Canceled][usize::from(bond)];
-            assert_eq!((buyer.state(), paid), (state, !bond));
+            if bond && found.is_none() {
+                // Without a record it may still go out after our restart, so the lease waits for as
+                // long as the invoice can be paid.
+                let expires_at = upfront_expiry(&invoice);
+                buyer
+                    .tick(&stage.buyer_node, expires_at - 1)
+                    .await
+                    .expect("tick");
+                assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 0));
+                let why = buyer.waiting_on().expect("a reason");
+                assert!(why.contains("no record"), "{why}");
+                buyer
+                    .tick(&stage.buyer_node, expires_at)
+                    .await
+                    .expect("tick");
+            }
             assert_eq!(buyer.waiting_on(), None);
+            if bond {
+                assert_eq!(buyer.state(), BuyerState::Canceled);
+                assert_eq!(stage.payments(), usize::from(found.is_some()));
+            } else {
+                assert_eq!(buyer.state(), BuyerState::Paid);
+                assert_eq!(stage.payment(&buyer).await, PaymentState::InFlight);
+            }
         }
     }
 }
@@ -3226,6 +3246,10 @@ async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
 async fn an_undecided_upfront_payment_that_goes_out_carries_the_lease() {
     for bond in [true, false] {
         let (stage, mut seller, mut buyer, invoice) = undecided_upfront(bond).await;
+        if bond {
+            // A look before it goes out finds no record of it.
+            buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        }
         // It locks at the seller, who does not send the invoice again after that. The channel
         // report may come before the next look at our node.
         let Ok(Incoming::UpfrontInvoice { invoice, .. }) = lease_wire::read(&invoice) else {
@@ -3235,6 +3259,7 @@ async fn an_undecided_upfront_payment_that_goes_out_carries_the_lease() {
         assert_eq!(out, Ok(PaymentState::InFlight));
         let report = stage.open(&mut seller).await;
         if bond {
+            assert!(buyer.waiting_on().is_some());
             buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
             assert_eq!(
                 (buyer.state(), buyer.waiting_on()),

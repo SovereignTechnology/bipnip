@@ -2292,8 +2292,8 @@ impl BuyerRun {
         }
     }
 
-    /// Where the upfront payment stands in `Paid`. The preimage has never left us by then, so a
-    /// payment that our node has no record of cannot have been made: it counts as one that failed.
+    /// Where the upfront payment stands in `Paid` as the instance cancels the lease. The preimage has
+    /// never left us by then, so one that our node has no record of was not made: it counts as failed.
     async fn unreleased_payment(
         &self,
         backend: &dyn LightningBackend,
@@ -2314,17 +2314,28 @@ impl BuyerRun {
     ///
     /// In a lease with a bond nothing is paid again. A payment that gets through late can leave the
     /// channel too little time before the bond's window ends, and the instance takes the bond then.
-    /// A lease that ends before a channel is reported gives it back.
+    /// A lease that ends before a channel is reported gives it back. While our node has no record of
+    /// the payment, such a lease goes on until the invoice has expired: after a restart of ours the
+    /// node may still be looking for a route for it.
     async fn follow_upfront(
         &mut self,
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<(), RunError> {
-        let PaymentState::Failed { reason } = self.unreleased_payment(backend).await? else {
-            self.waiting_on = None;
-            return Ok(());
+        let known = backend
+            .payment_lookup(&self.lease.contract().payment_hash)
+            .await
+            .map_err(LeaseStepError::from)?;
+        let failed = match known {
+            None => None,
+            Some(PaymentState::Failed { reason }) => Some(reason),
+            Some(_) => {
+                self.waiting_on = None;
+                return Ok(());
+            }
         };
-        let kept = (self.upfront_invoice.clone()).filter(|_| self.bond_terms.is_none());
+        let bonded = self.bond_terms.is_some();
+        let kept = (self.upfront_invoice.clone()).filter(|_| !bonded || failed.is_none());
         let latest = (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS);
         let expires_at = kept
             .as_deref()
@@ -2336,6 +2347,13 @@ impl BuyerRun {
             self.waiting_on = None;
             return Ok(());
         };
+        let reason = failed.unwrap_or_else(|| "our node has no record of it".into());
+        if bonded {
+            self.waiting_on = Some(format!(
+                "the upfront payment may still go out, or the lease ends with its invoice: {reason}"
+            ));
+            return Ok(());
+        }
         let (max_fee_msat, max_cltv_delta) = (self.config.max_fee_msat, self.config.max_cltv_delta);
         let again = self
             .lease
