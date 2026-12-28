@@ -14,8 +14,8 @@ Threads:
 
 Money findings (a run stuck past its deadline, an HTLC run into its own expiry, a run that spent or opened
 more than its grant) fail the soak. Other findings (a preimage stored unsealed, a secret in a log, a
-process that died) are reported, and fail it too. The journal is $W/soak/journal.jsonl; the report
-$W/soak/report.json.
+process that died) are reported, and fail it too. A soak without findings passes only if everything in it has ended
+too; otherwise it is incomplete (exit code 3). The journal is $W/soak/journal.jsonl; the report $W/soak/report.json.
 """
 
 import json
@@ -36,7 +36,7 @@ NET = os.environ["NET"]
 BCLI = shlex.split(os.environ["BCLI"])
 MADDR = os.environ["MADDR"]
 MINUTES = int(os.environ["SOAK_MINUTES"])
-DRAIN = int(os.environ.get("SOAK_DRAIN_SECS", "3600"))
+DRAIN = int(os.environ.get("SOAK_DRAIN_SECS", "86400"))
 BLOCK = int(os.environ["SOAK_BLOCK_SECS"])
 AUDIT = int(os.environ["SOAK_AUDIT_SECS"])
 FAULT = int(os.environ["SOAK_FAULT_SECS"])
@@ -365,11 +365,18 @@ INSTANCE_HOUSEKEEPING_SECS = 60
 RING_ANSWER_GRACE_SECS = 3600
 
 
+def ring_window():
+    """How long the members of a ring have to open their channels. An LDK member counts the one it receives only after
+    six blocks, and the instance's graph shows a channel after as many (#79): room for three times that, so
+    that a bond taken in spite of it is worth a look. A ring with bonds may ask for 48 hours at most."""
+    return min(max(1800, 3 * 6 * BLOCK), 48 * 3600)
+
+
 def ring():
     members = rng.sample(AGENTS, rng.choice([2, 3, 4]))
     creator = members[0]
     create = {"capacity_sat": 250_000, "slots": len(members), "feerate_sat_vb": 2,
-              "open_window_secs": 1800, "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
+              "open_window_secs": ring_window(), "expires_in_secs": RING_SLOTS_SECS, "node_address": ADDRS[creator]}
     if rng.random() < 0.3:
         create["bond_sat"] = 20_000  # every member's bond, held by the instance's node
     answer = ask(creator, "ring.create", create)
@@ -408,6 +415,12 @@ def ring():
 def under_way():
     with runs_lock:
         return sum(1 for r in runs if not r.get("done"))
+
+
+def still_open(starting):
+    """What the end of a soak waits for: every run, and `starting`, the thread that starts them. One it is
+    starting is not among the runs before its agent has answered, so the thread is looked at first."""
+    return int(starting.is_alive()) + under_way()
 
 
 def workload():
@@ -535,6 +548,8 @@ def faults(procs):
 # confirms, and a bond for the length of a lease.
 HTLC_EXPIRY_MARGIN = 10
 htlc_reported = set()
+bonds_reported = set()
+db_misses = 0  # audits in a row that could not read the instance's database
 
 
 def lnd_htlcs(node):
@@ -560,6 +575,7 @@ def cln_htlcs():
 # runs as a daemon that the VM's first process never reaps, so a dead node lingers as a zombie.
 # A node is alive when it answers, and each audit asks every one (#97).
 NODE_DOWN_AUDITS = 2  # audits in a row a node may not answer before it counts as down
+DB_UNREAD_AUDITS = 3  # audits in a row the instance's database may not be readable
 
 
 def node_probes():
@@ -690,6 +706,39 @@ def audit_safely(procs, final=False):
         finding("driver-error", False, where="audit", error=repr(e)[:300])
 
 
+def check_ring_end(r, seen):
+    """A ring that was filled and has ended. Every agent here keeps its word, so each member opened its channel. Not
+    money in itself: where it costs a bond, that is a finding of its own. Run 11 had 20 and reported none (#140)."""
+    if r["kind"] == "ring" and seen.get("state") in ("success", "partial") and not seen.get("channel"):
+        finding("ring-not-opened", False, agent=r["agent"], run=r["run"], order=seen.get("order_id"))
+
+
+def audit_db(final):
+    """What the instance's database shows. Each audit reads all of it, so one that could not is made up for by the next;
+    but if several in a row cannot, or the last, nobody knows whether a bond was taken: a finding."""
+    global db_misses
+    try:
+        with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10) as db:
+            # Bonds: every agent here keeps its word, so the instance took none (once per bond; #140).
+            taken = "SELECT id, kind, order_id FROM liquidity_bonds WHERE slashed_at IS NOT NULL"
+            for bond, kind, order in db.execute(taken):
+                if bond not in bonds_reported:
+                    bonds_reported.add(bond)
+                    finding("bond-taken", True, bond_of=kind, order=str(order))
+            # Preimages at rest: every one sealed.
+            for table in ("orders", "bonds", "liquidity_bonds"):
+                n = db.execute(f"SELECT COUNT(*) FROM {table} WHERE preimage IS NOT NULL "
+                               "AND preimage NOT LIKE 'sealed1:%'").fetchone()[0]
+                if n:
+                    finding("preimage-unsealed", False, table=table, rows=n)
+        db_misses = 0
+    except sqlite3.Error as e:
+        db_misses += 1
+        note("audit-db-error", error=str(e)[:200])
+        if final or db_misses == DB_UNREAD_AUDITS:
+            finding("db-unread", False, audits=db_misses, error=str(e)[:200])
+
+
 def audit(procs, final=False):
     now = time.time()
     # Processes: one that died outside a fault is a finding, and is started again.
@@ -706,10 +755,12 @@ def audit(procs, final=False):
                 lists[(agent, r.get("run"))] = r
     with runs_lock:
         for r in runs:
-            if r.get("done"):
-                continue
             seen = lists.get((r["agent"], r["run"]))
             finished = bool(seen and seen.get("finished"))
+            if r.get("done"):
+                if finished and r.pop("overdue", False):  # reported as stuck, and ended after all
+                    check_ring_end(r, seen)
+                continue
             state = (seen or {}).get("state")
             # A take or a join is saved and sent before its answer, which a restart can lose: a
             # run marked untaken or unfilled may be taken or filled after all. It gets its extra
@@ -734,8 +785,9 @@ def audit(procs, final=False):
                 r["done"] = True
                 key = f"{r['kind']}-{seen.get('state')}"
                 stats["finished"][key] = stats["finished"].get(key, 0) + 1
+                check_ring_end(r, seen)
             elif now > r["deadline"]:
-                r["done"] = True
+                r["done"] = r["overdue"] = True
                 state = (seen or {}).get("state")
                 # A lease still offering, or a seller's offer listed and not taken, holds nothing:
                 # no invoice is made before a take. Stuck, but not money. The agent ends either
@@ -772,21 +824,24 @@ def audit(procs, final=False):
             if paid > allowance or grant.get("opened_sat", 0) > ask_.get("capacity_sat", 0):
                 finding("over-grant", True, agent=agent, run=grant.get("run"), paid_msat=paid,
                         allowance_msat=allowance, opened=grant.get("opened_sat"))
-    # Preimages at rest: every one sealed.
-    try:
-        with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10) as db:
-            for table in ("orders", "bonds", "liquidity_bonds"):
-                n = db.execute(f"SELECT COUNT(*) FROM {table} WHERE preimage IS NOT NULL "
-                               "AND preimage NOT LIKE 'sealed1:%'").fetchone()[0]
-                if n:
-                    finding("preimage-unsealed", False, table=table, rows=n)
-    except sqlite3.Error as e:
-        note("audit-db-error", error=str(e)[:200])
+    audit_db(final)
     # Secrets in logs: no nsec in any log.
     for log in list(Path(f"{W}/soak").glob("*.log")) + [Path(f"{W}/carol/lnd.log")]:
         if "nsec1" in log.read_text(errors="replace"):
             finding("secret-in-log", False, log=log.name)
     note("audit", final=final, runs=len(runs), under_way=under_way(), findings=len(findings))
+
+
+def verdict(unfinished):
+    """The soak's last line and its exit code. One that ends with something still open is not a clean one: what that
+    comes to is not known."""
+    if findings:
+        return f"SOAK FAIL: {len(findings)} findings, {sum(f['money'] for f in findings)} about money", 1
+    ran = (f"{MINUTES} min, {stats['blocks']} blocks, {stats['leases']} leases, {stats['rings']} rings, "
+           f"fiat {stats['fiat']}, faults {stats['faults']}, no findings")
+    if unfinished:
+        return f"SOAK INCOMPLETE: {unfinished} runs had not ended after {DRAIN} s more; {ran}", 3
+    return f"SOAK PASS: {ran}", 0
 
 
 def main():
@@ -799,9 +854,10 @@ def main():
             print(f"[soak] FAIL: {name} did not start", flush=True)
             sys.exit(1)
     note("start", chain=NET, minutes=MINUTES, block_secs=BLOCK, fault_secs=FAULT, seed=SEED)
+    starting = threading.Thread(target=workload, daemon=True)
     threads = [threading.Thread(target=t, args=a, daemon=True) for t, a in
-               [(miner, ()), (workload, ()), (fiat, ()), (faults, (procs,))]]
-    for t in threads:
+               [(miner, ()), (fiat, ()), (faults, (procs,))]]
+    for t in [starting, *threads]:
         t.start()
     end = time.time() + MINUTES * 60
     while time.time() < end:
@@ -810,24 +866,22 @@ def main():
     stop.set()
     # Let what is under way finish: mine on, without faults, for up to SOAK_DRAIN_SECS.
     drain_end = time.time() + DRAIN
-    while under_way() and time.time() < drain_end:
+    while still_open(starting) and time.time() < drain_end:
         with chain_lock:
             mine(1)
         time.sleep(30)
         audit_safely(procs)
     audit_safely(procs, final=True)
-    money = [f for f in findings if f["money"]]
+    unfinished = still_open(starting)
     report = {"chain": NET, "seed": SEED, "minutes": MINUTES, "block_secs": BLOCK, "stats": stats,
-              "findings": findings, "unfinished": under_way()}
+              "findings": findings, "unfinished": unfinished}
     Path(f"{W}/soak/report.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report), flush=True)
     for proc in procs.values():
         proc.kill(signal.SIGTERM)
-    if findings:
-        print(f"[soak] SOAK FAIL: {len(findings)} findings, {len(money)} about money", flush=True)
-        sys.exit(1)
-    print(f"[soak] SOAK PASS: {MINUTES} min, {stats['blocks']} blocks, {stats['leases']} leases, "
-          f"{stats['rings']} rings, fiat {stats['fiat']}, faults {stats['faults']}, no findings", flush=True)
+    line, code = verdict(unfinished)
+    print(f"[soak] {line}", flush=True)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
