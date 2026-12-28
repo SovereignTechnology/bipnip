@@ -992,7 +992,8 @@ impl RingRun {
                 .map_err(|_| corrupt("a message that is owed"))?,
             sent_at: self.sent_at.clone(),
             outcome_sent: self.outcome_sent,
-            open_asked_at: self.open_asked_at,
+            // Only an open ring asks again: once it is over, an older agent may have the file.
+            open_asked_at: self.open_asked_at.filter(|_| self.state == RingState::Open),
         };
         serde_json::to_string(&record).map_err(|e| StoreError::Corrupt(e.to_string()))
     }
@@ -1598,8 +1599,9 @@ impl RingRun {
             }
         } else {
             // The window is over, or the channel opened: no look for it comes any more, and an
-            // open of ours not settled yet holds nothing back (#124).
+            // open of ours not settled yet holds nothing back (#124), and is not asked for again.
             self.open_under_way = None;
+            self.open_asked_at = None;
             if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
                 // Nor does the wait.
                 self.waiting_on = None;

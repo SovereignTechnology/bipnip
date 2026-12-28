@@ -1069,8 +1069,14 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
         NoneComes,
         ItOpens,
         TheLockRunsOut,
+        ThePaymentIsBack,
     }
-    for then in [Then::NoneComes, Then::ItOpens, Then::TheLockRunsOut] {
+    for then in [
+        Then::NoneComes,
+        Then::ItOpens,
+        Then::TheLockRunsOut,
+        Then::ThePaymentIsBack,
+    ] {
         let stage = Stage::new();
         let (mut seller, mut buyer, invoice) = stage.taken().await;
         stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
@@ -1094,10 +1100,19 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
         assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
 
         // Stopped and taken up again, it still knows.
+        let marked = |seller: &SellerRun| {
+            let json = seller.to_json().expect("json");
+            json.contains("open_asked_at")
+        };
+        assert!(marked(&seller), "{then:?}");
         let mut seller = SellerRun::from_json(&seller.to_json().expect("json")).expect("run");
         if then == Then::TheLockRunsOut {
             stage.lock_expires_at(&buyer, 1_000);
             stage.at_height(1_000);
+        }
+        if then == Then::ThePaymentIsBack {
+            let hash = &buyer.contract().payment_hash;
+            node.cancel_hold_invoice(hash).await.expect("given back");
         }
         assert!(
             seller
@@ -1107,9 +1122,10 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
                 .is_empty()
         );
         let (state, hold) = match then {
-            Then::NoneComes => (SellerState::Opening, HoldState::Accepted),
-            Then::ItOpens => (SellerState::Opened, HoldState::Accepted),
-            Then::TheLockRunsOut => (SellerState::Canceled, HoldState::Canceled),
+            Then::NoneComes | Then::ItOpens => (SellerState::Opening, HoldState::Accepted),
+            Then::TheLockRunsOut | Then::ThePaymentIsBack => {
+                (SellerState::Canceled, HoldState::Canceled)
+            }
         };
         assert_eq!(seller.state(), state);
         assert_eq!(stage.hold_state(&buyer).await, hold, "{then:?}");
@@ -1120,12 +1136,76 @@ async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
                 .expect("tick")
                 .is_empty()
         );
-        if then == Then::NoneComes {
-            assert_eq!(seller.state(), SellerState::Canceled);
-            assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
-        }
+        let (state, hold) = match then {
+            Then::ItOpens => (SellerState::Opened, HoldState::Accepted),
+            _ => (SellerState::Canceled, HoldState::Canceled),
+        };
+        assert_eq!(seller.state(), state);
+        assert_eq!(stage.hold_state(&buyer).await, hold, "{then:?}");
+        // An older agent, which knows no such mark, can have it back.
+        assert!(!marked(&seller), "{then:?}");
         assert_eq!(stage.world.lock().expect("world").opens_asked, 1);
         assert_eq!(stage.channels(), usize::from(then == Then::ItOpens));
+    }
+}
+
+/// Two leases of one capacity to one buyer, and neither open is answered (#154). One is canceled,
+/// then a channel shows up: it goes to the one that is paid for it, whoever looks first.
+#[tokio::test]
+async fn a_canceled_lease_leaves_the_channel_to_the_one_that_is_paid_for_it() {
+    for looked in [true, false] {
+        let first = Stage::new();
+        let second = first.beside();
+        let held = HeldChannels::default();
+        let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+        let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+        one.set_held(held.clone());
+        two.set_held(held.clone());
+        let invoiced = first.to_buyer(&mut one_buyer, &one_invoice).await;
+        invoiced.expect("invoice");
+        let invoiced = second.to_buyer(&mut two_buyer, &two_invoice).await;
+        invoiced.expect("invoice");
+        let node = &first.seller_node;
+        assert!(one.tick(node, NOW).await.expect("tick").is_empty());
+        assert!(two.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = first.world.lock().expect("world");
+            world.open_ends_after = Some(std::time::Duration::from_secs(1_800));
+            world.unanswered_opens = 1;
+        }
+        assert!(one.tick(node, NOW).await.is_err(), "no answer");
+        if looked {
+            assert!(one.tick(node, NOW).await.expect("tick").is_empty());
+        }
+        let out = first.to_seller(&mut one, &first.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        // Stopped and taken up again, it keeps nobody off the buyer's node.
+        let mut one = SellerRun::from_json(&one.to_json().expect("json")).expect("run");
+        one.take_up_held(held.clone());
+        assert!(!held.opening_to(&first.buyer_node.id()));
+
+        {
+            let mut world = first.world.lock().expect("world");
+            world.lose_open_answers = 1;
+            world.hide_channel_lists = 0;
+        }
+        assert!(two.tick(node, NOW + 1).await.is_err(), "lost");
+        first.world.lock().expect("world").hide_channel_lists = 1;
+        assert!(two.tick(node, NOW + 1).await.expect("tick").is_empty());
+
+        // The channel shows up. The canceled one looks first, and is canceled a second time.
+        assert!(one.tick(node, NOW + 2).await.expect("tick").is_empty());
+        let out = first.to_seller(&mut one, &first.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        assert_eq!(one.state(), SellerState::Opening);
+        to_instance(two.tick(node, NOW + 2).await.expect("tick"));
+        assert_eq!(two.state(), SellerState::Opened);
+
+        assert!(one.tick(node, NOW + 1_800).await.expect("tick").is_empty());
+        assert_eq!(one.state(), SellerState::Canceled);
+        assert_eq!(first.hold_state(&one_buyer).await, HoldState::Canceled);
+        assert_eq!(second.hold_state(&two_buyer).await, HoldState::Accepted);
+        assert_eq!(first.channels(), 1);
     }
 }
 

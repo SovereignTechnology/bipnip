@@ -3625,6 +3625,40 @@ async fn a_member_finds_the_channel_that_opens_after_all() {
     assert!(!json.contains("open_asked_at"), "settled: {json}");
 }
 
+/// An older agent refuses a file that says that an open may still go through (#154). Once the ring's
+/// window is over, or the ring itself, none is asked for again: that agent can have it back.
+#[tokio::test]
+async fn a_ring_that_asks_for_no_channel_any_more_leaves_no_mark_of_an_open() {
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let marked = |run: &RingRun| run.to_json().expect("json").contains("open_asked_at");
+    for i in [0, 1] {
+        table.world.lock().expect("world").unanswered_opens = 1;
+        let asked = runs[i].tick(&table.members[i].node, NOW + 10).await;
+        assert!(asked.is_err() && marked(&runs[i]), "no answer");
+    }
+    let closed = RingIncoming::Closed {
+        order_id: table.order_id,
+        closed: RingClosed {
+            ring_id: ring.id(),
+            verified: vec![],
+            slashed: vec![],
+        },
+    };
+    table
+        .deliver(&mut runs[0], 0, closed)
+        .await
+        .expect("closed");
+    assert!(runs[0].ended() && !marked(&runs[0]));
+
+    let node = &table.members[1].node;
+    let last = ring.window_ends_at() - 1;
+    assert!(runs[1].tick(node, last).await.expect("tick").is_empty());
+    assert!(marked(&runs[1]));
+    let _ = runs[1].tick(node, last + 1).await;
+    assert!(!runs[1].ended() && !marked(&runs[1]));
+}
+
 #[tokio::test]
 async fn an_open_that_was_refused_or_cannot_be_kept_leaves_nothing_to_wait_for() {
     let table = Table::new(3);
