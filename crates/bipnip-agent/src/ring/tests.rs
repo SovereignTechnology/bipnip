@@ -26,7 +26,7 @@ use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
     JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
-    RingRun, RingRunError, RingState,
+    RingRun, RingRunError, RingState, open_retry_secs,
 };
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -86,6 +86,8 @@ struct Table {
     order_id: Uuid,
     /// The bond the ring asks of every member; 0 for none.
     bond_sat: u64,
+    /// How long the members have to open their channels.
+    window_secs: u64,
     /// The instance's own node, which bond invoices come from.
     house: Node,
     /// Whether the members were given the instance's node when they joined.
@@ -119,6 +121,7 @@ impl Table {
             instance: Keys::generate(),
             order_id: Uuid::new_v4(),
             bond_sat: 0,
+            window_secs: 48 * 3_600,
             house,
             know_house: true,
             rules: Default::default(),
@@ -143,7 +146,7 @@ impl Table {
             network: Network::Regtest,
             capacity_sat: CAPACITY,
             announce: true,
-            open_window_secs: 48 * 3_600,
+            open_window_secs: self.window_secs,
             bond_sat: self.bond_sat,
             rules: self.rules,
         }
@@ -185,7 +188,7 @@ impl Table {
             capacity_sat: CAPACITY,
             slots,
             announce: true,
-            open_window_secs: 48 * 3_600,
+            open_window_secs: self.window_secs,
             bond_sat: self.bond_sat,
             expires_at: NOW + 86_400,
             seat: self.members[0].seat(),
@@ -3402,6 +3405,118 @@ async fn a_member_whose_open_lost_its_answer_keeps_the_open_its_own() {
     assert!(runs[1].opened_outpoint().is_some());
     assert!(!held.opening_to(&next));
     assert_eq!(channels(), before + 1, "opened once");
+}
+
+#[tokio::test]
+async fn a_refused_ring_open_is_tried_again_after_a_growing_wait() {
+    // Soak run 11 (#140): a next member's node with a channel already pending refused the open at
+    // every look, about every 2 s.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let node = &table.members[1].node;
+    table.world.lock().expect("world").refuse_opens = 3;
+    let left = || table.world.lock().expect("world").refuse_opens;
+
+    // Refused at once: nothing is tried for 30 s, then 60, then 120.
+    let start = NOW + 10;
+    assert!(runs[1].tick(node, start).await.is_err());
+    for (wait_ends, still) in [(start + 30, 2), (start + 90, 1), (start + 210, 0)] {
+        let out = runs[1].tick(node, wait_ends - 1).await.expect("waiting");
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(left(), still, "no open tried while waiting");
+        if still > 0 {
+            assert!(runs[1].tick(node, wait_ends).await.is_err(), "refused");
+        }
+    }
+    assert!(table.channels().is_empty());
+
+    // The next try goes through.
+    let out = runs[1].tick(node, start + 210).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+    assert!(runs[1].opened_outpoint().is_some());
+    assert_eq!(table.channels().len(), 1);
+}
+
+#[tokio::test]
+async fn the_wait_after_a_refused_ring_open_starts_at_the_refusal() {
+    // The look at the node before the open takes a second here: the wait does not start before it.
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let node = &table.members[1].node;
+    let takes = |time| table.world.lock().expect("world").channel_lists_take = time;
+    table.world.lock().expect("world").refuse_opens = 1;
+    takes(std::time::Duration::from_secs(1));
+    let start = NOW + 10;
+    assert!(runs[1].tick(node, start).await.is_err(), "refused");
+    takes(std::time::Duration::ZERO);
+
+    let out = runs[1].tick(node, start + 30).await.expect("waiting");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(table.channels().is_empty());
+    let out = runs[1].tick(node, start + 90).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+}
+
+#[tokio::test]
+async fn a_member_goes_on_asking_a_node_that_refuses_until_close_to_the_end_of_the_window() {
+    // #140: the wait after a refusal grows, and in a short window it must not grow past the end:
+    // what stands in the way passes with a block.
+    for (window_secs, longest, look) in [(60, 2, 1), (1_800, 60, 2)] {
+        let table = Table {
+            window_secs,
+            ..Table::new(3)
+        };
+        let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+        let node = &table.members[1].node;
+        table.world.lock().expect("world").refuse_opens = u32::MAX;
+        let tried = || u32::MAX - table.world.lock().expect("world").refuse_opens;
+
+        let end = ring.window_ends_at();
+        let mut tries = Vec::new();
+        for now in (NOW + 2..end + 6).step_by(look) {
+            let before = tried();
+            let _ = runs[1].tick(node, now).await;
+            if tried() > before {
+                tries.push(now);
+            }
+        }
+        let gaps: Vec<u64> = tries.windows(2).map(|two| two[1] - two[0]).collect();
+        assert_eq!(gaps.iter().max(), Some(&longest), "window {window_secs}");
+        let last = *tries.last().expect("tries");
+        assert!(
+            last < end && end - last <= longest,
+            "window {window_secs}: the last at {last}, the end at {end}"
+        );
+    }
+    // The shortest window outside regtest, one from which on it is as a lease's, and the longest.
+    let longest = |window_secs| open_retry_secs(u32::MAX, window_secs);
+    assert_eq!(longest(3_600), 120);
+    assert_eq!(longest(6 * 3_600), 600);
+    assert_eq!(longest(14 * 86_400), 600);
+}
+
+#[tokio::test]
+async fn a_member_that_waits_after_a_failed_open_still_finds_its_channel() {
+    // #140: the wait holds back the next open, never the look for a channel that the failed one
+    // funded all the same (an answer lost).
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let next = table.members[2].node.id();
+    let node = &table.members[1].node;
+    table.world.lock().expect("world").refuse_opens = 1;
+    assert!(runs[1].tick(node, NOW + 10).await.is_err(), "refused");
+    // Looked for at the next look, so it holds back no other run's open to that node.
+    assert!(held.opening_to(&next));
+    assert!(runs[1].tick(node, NOW + 12).await.expect("tick").is_empty());
+    assert!(!held.opening_to(&next), "settled while waiting");
+
+    table.world.lock().expect("world").lose_open_answers = 1;
+    assert!(runs[1].tick(node, NOW + 40).await.is_err(), "lost");
+    let out = runs[1].tick(node, NOW + 41).await.expect("tick");
+    assert_eq!(out.len(), 1, "the edge reported");
+    assert_eq!(table.channels().len(), 1, "opened once");
 }
 
 #[tokio::test]
