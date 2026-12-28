@@ -1321,19 +1321,20 @@ impl SellerRun {
                 {
                     return Ok(Vec::new());
                 }
-                let existing = match self.already_opened(&lease, backend).await? {
-                    OwnChannel::Found(outpoint) => Some(outpoint),
-                    OwnChannel::Nothing => None,
-                    // Looked at again once the other open is over (#124). The deadline does not
-                    // wait for that: the payment goes back now, and the look that can tell ends
-                    // the run, as `Opened` if our node has a channel of ours for it after all.
-                    OwnChannel::Unknown => {
+                let existing = match self.already_opened(&lease, backend).await {
+                    Ok(OwnChannel::Found(outpoint)) => Some(outpoint),
+                    Ok(OwnChannel::Nothing) => None,
+                    // Looked at again once the other open is over (#124), or once our node says
+                    // what channels it has. The deadline does not wait for that: the payment goes
+                    // back now, and the look that can tell ends the run, as `Opened` if our node
+                    // has a channel of ours for it after all.
+                    cannot_tell => {
                         if !lease.given_back(backend).await?
                             && lease.lock_running_out(backend).await?
                         {
                             lease.cancel(backend).await?;
                         }
-                        return Ok(Vec::new());
+                        return cannot_tell.map(|_| Vec::new());
                     }
                 };
                 if existing.is_none()

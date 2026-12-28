@@ -1601,7 +1601,10 @@ impl RingRun {
             // The window is over, or the channel opened: no look for it comes any more, and an
             // open of ours not settled yet holds nothing back (#124), and is not asked for again.
             self.open_under_way = None;
-            self.open_asked_at = None;
+            if self.open_asked_at.take().is_some() {
+                // On disk now: a look further down that fails ends the step unsaved.
+                keep(self).map_err(RingRunError::Store)?;
+            }
             if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
                 // Nor does the wait.
                 self.waiting_on = None;

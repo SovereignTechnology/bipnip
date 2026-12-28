@@ -3655,7 +3655,22 @@ async fn a_ring_that_asks_for_no_channel_any_more_leaves_no_mark_of_an_open() {
     let last = ring.window_ends_at() - 1;
     assert!(runs[1].tick(node, last).await.expect("tick").is_empty());
     assert!(marked(&runs[1]));
-    let _ = runs[1].tick(node, last + 1).await;
+    // On disk too, although the step then ends in an error: the node does not show the channel that
+    // the member before it reported.
+    let outpoint = table.channel(0, 1, ring.terms.capacity_sat).await;
+    let report = table.edge_report(&ring, &outpoint);
+    table
+        .deliver(&mut runs[1], 1, report)
+        .await
+        .expect("report");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    let kept = Kept::default();
+    let keep = |run: &RingRun| kept.note(0, run);
+    let looked = runs[1].step(node, last + 1, &keep).await;
+    assert!(matches!(looked, Err(RingRunError::Node(_))), "{looked:?}");
+    let kept = kept.all();
+    let (_, stored) = kept.last().expect("kept");
+    assert!(!stored.contains("open_asked_at"), "{stored}");
     assert!(!runs[1].ended() && !marked(&runs[1]));
 }
 

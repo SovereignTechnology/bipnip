@@ -1209,6 +1209,42 @@ async fn a_canceled_lease_leaves_the_channel_to_the_one_that_is_paid_for_it() {
     }
 }
 
+/// A node that does not list its channels, whether or not the instance has canceled the lease: the
+/// buyer's payment still goes back before its lock runs out.
+#[tokio::test]
+async fn a_payment_goes_back_in_time_although_the_node_lists_no_channels() {
+    for canceled in [false, true] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        stage.world.lock().expect("world").unanswered_opens = 1;
+        assert!(seller.tick(node, NOW).await.is_err(), "no answer");
+        if canceled {
+            let out = stage.to_seller(&mut seller, &stage.canceled()).await;
+            assert!(out.expect("canceled").is_empty());
+        }
+        stage.world.lock().expect("world").fail_channel_lists = u32::MAX;
+        let expiry = 400;
+        stage.lock_expires_at(&buyer, expiry);
+        stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+        let _ = seller.tick(node, NOW + 1).await;
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+
+        stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+        assert!(seller.tick(node, NOW + 2).await.is_err(), "still said");
+        let hold = stage.hold_state(&buyer).await;
+        assert_eq!(hold, HoldState::Canceled, "canceled: {canceled}");
+        assert_eq!(seller.state(), SellerState::Opening);
+
+        // The look that can tell ends the run.
+        stage.world.lock().expect("world").fail_channel_lists = 0;
+        assert!(seller.tick(node, NOW + 3).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Canceled);
+    }
+}
+
 #[tokio::test]
 async fn a_disk_that_fails_after_an_unanswered_open_does_not_end_the_run() {
     let stage = Stage::new();
