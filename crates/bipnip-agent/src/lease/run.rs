@@ -111,9 +111,9 @@ const _: () = assert!(OFFER_ANSWER_GRACE_SECS >= lease_wire::MAX_CONTRACT_AGE_SE
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
 /// [`OPEN_RETRY_MAX_SECS`] (#73).
-const OPEN_RETRY_FIRST_SECS: u64 = 30;
+pub(crate) const OPEN_RETRY_FIRST_SECS: u64 = 30;
 /// The longest wait between tries of a refused open.
-const OPEN_RETRY_MAX_SECS: u64 = 600;
+pub(crate) const OPEN_RETRY_MAX_SECS: u64 = 600;
 
 /// The wait before the next repeat, after `again` repeats in the same state.
 fn send_again_wait(again: u32) -> u64 {

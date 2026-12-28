@@ -50,6 +50,7 @@ pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{check_bond_invoice, payment_hash_of};
 use crate::config::Repeats;
 use crate::held::{HeldChannels, Opening};
+use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS};
 use crate::lease::store::StoreError;
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -213,6 +214,15 @@ const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
 /// much slack before it costs anything.
 pub const RING_OF_TWO_WAIT_SECS: u64 = 120;
 
+/// How long a member waits before it tries an open again that came back as an error, the
+/// `failed`th of its ring: as long as a lease's seller (#73), but never more than a thirtieth of
+/// the ring's window, so that it goes on asking until close to the window's end (#140).
+pub(crate) fn open_retry_secs(failed: u32, window_secs: u64) -> u64 {
+    (OPEN_RETRY_FIRST_SECS << failed.saturating_sub(1).min(5))
+        .min(OPEN_RETRY_MAX_SECS)
+        .min(window_secs / 30)
+}
+
 /// One member's part in one ring.
 #[derive(Debug)]
 pub struct RingRun {
@@ -282,6 +292,9 @@ pub struct RingRun {
     /// stopped. Until then no other run takes a channel to that node or opens one beside it.
     /// Not stored.
     open_under_way: Option<Opening>,
+    /// Until when an open that came back as an error is not tried again, and how many did so far
+    /// (#140). Not stored.
+    open_wait: Option<(u64, u32)>,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -408,6 +421,7 @@ impl RingRun {
             look_gap: 0,
             held: HeldChannels::default(),
             open_under_way: None,
+            open_wait: None,
         }
     }
 
@@ -1058,6 +1072,7 @@ impl RingRun {
             look_gap: 0,
             held: HeldChannels::default(),
             open_under_way: None,
+            open_wait: None,
         })
     }
 
@@ -1424,6 +1439,7 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        let started = std::time::Instant::now();
         if let Some(last) = self.last_look.replace(now) {
             self.look_gap = now.saturating_sub(last);
         }
@@ -1488,6 +1504,9 @@ impl RingRun {
                 Some(outpoint) => Some(outpoint),
                 // Nor do we open beside another run's open to the same node (#124).
                 None if holds || other_opening || self.held.opening_to(&next_node) => None,
+                // Nor again right after a refusal (#140). The look above comes first all the
+                // same: an open that came back as an error may have funded the channel.
+                None if self.open_wait.is_some_and(|(until, _)| now < until) => None,
                 None => {
                     let address = ring
                         .position(&next)
@@ -1496,7 +1515,7 @@ impl RingRun {
                     // Kept until the next look if the open comes back as an error: it may have
                     // funded the channel all the same (an answer lost) (#124).
                     self.open_under_way = Some(self.held.opening(&next_node));
-                    let opened = backend
+                    let opened = match backend
                         .open_channel(&OpenRequest {
                             remote_pubkey: next_node.clone(),
                             remote_addr: address,
@@ -1504,7 +1523,19 @@ impl RingRun {
                             announce: ring.terms.announce,
                             feerate_sat_vb: self.feerate_sat_vb,
                         })
-                        .await?;
+                        .await
+                    {
+                        Ok(opened) => opened,
+                        Err(e) => {
+                            // The wait counts from the refusal: the look before the open and the
+                            // open itself can take a while after `now` was read.
+                            let failed_at = now.saturating_add(started.elapsed().as_secs());
+                            let failed = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
+                            let wait = open_retry_secs(failed, ring.terms.open_window_secs);
+                            self.open_wait = Some((failed_at.saturating_add(wait), failed));
+                            return Err(e.into());
+                        }
+                    };
                     // Held before the open counts as over, with nothing between.
                     self.held.hold_opened(&opened);
                     self.open_under_way = None;

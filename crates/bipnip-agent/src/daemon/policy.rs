@@ -1500,6 +1500,23 @@ mod tests {
         assert_eq!(ours.world.lock().expect("world").channels.len(), 1);
         assert_eq!(guard.into_grant().opened_sat, 500_000);
 
+        // The other node refuses the channel: nothing was opened, so the grant comes back and the
+        // run may ask again (#140).
+        let grant = Grant::new("ring-0e".into(), 10, at_2(500_000), false);
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        ours.world.lock().expect("world").refuse_opens = 1;
+        let refused = guard.open_channel(&open(500_000, &theirs.id())).await;
+        assert!(
+            matches!(refused, Err(BackendError::Rejected(_))),
+            "{refused:?}"
+        );
+        assert_eq!(guard.snapshot().opened_sat, 0);
+        guard
+            .open_channel(&open(500_000, &theirs.id()))
+            .await
+            .expect("asked again");
+        assert_eq!(guard.into_grant().opened_sat, 500_000);
+
         // With a list of peers, a node outside it gets no channel, whatever was granted.
         policy.allowed_peers = vec![theirs.id()];
         let grant = Grant::new("ring-0d".into(), 10, at_2(500_000), true);

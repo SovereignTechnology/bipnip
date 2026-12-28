@@ -27,7 +27,10 @@
 //! - **`graph_channels` is not supported**: the server's graph names channels by short channel
 //!   id, never by funding outpoint. Only an instance needs it.
 //! - **Channel opens** take the node's own fee estimate; the request's fee rate is not used.
-//!   The peer's address is required.
+//!   The peer's address is required. Whether a channel got its funding or the other node refused
+//!   it is told only by the event stream, so the macaroon needs `events:read`. Without it a
+//!   refused channel counts as one that may have been opened, which uses up what the owner allowed
+//!   the run to open (#140).
 //!
 //! Every RPC has a deadline. Errors carry the server's own text only; the macaroon and
 //! invoices are never put in one.
@@ -38,7 +41,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ldk_server_client::client::LdkServerClient;
+use ldk_server_client::client::{EventStream, LdkServerClient};
 use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::open_channel_request::Amount;
 use ldk_server_client::ldk_server_grpc::api::{
@@ -47,6 +50,8 @@ use ldk_server_client::ldk_server_grpc::api::{
     GraphGetNodeRequest, ListChannelsRequest, ListPaymentsRequest, ListPeersRequest,
     OpenChannelRequest, SignMessageRequest,
 };
+use ldk_server_client::ldk_server_grpc::events::event_envelope::Event;
+use ldk_server_client::ldk_server_grpc::events::{ChannelState, EventEnvelope};
 use ldk_server_client::ldk_server_grpc::types::bolt11_invoice_description::Kind as DescriptionKind;
 use ldk_server_client::ldk_server_grpc::types::payment_kind::Kind as PaymentKindOf;
 use ldk_server_client::ldk_server_grpc::types::{
@@ -68,6 +73,9 @@ use crate::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a new channel's funding outpoint to show in the channel list.
 const FUNDING_WAIT: Duration = Duration::from_secs(60);
+/// How long an open waits for the server's event stream before it goes ahead without one. Short,
+/// since the open itself waits for it.
+const EVENTS_WAIT: Duration = Duration::from_secs(10);
 /// How often a payment or a new channel is looked at while waiting for it.
 const POLL: Duration = Duration::from_millis(500);
 /// Most pages of the payment list read when looking for an inbound payment.
@@ -87,13 +95,109 @@ async fn call<T, F>(fut: F) -> Result<T, BackendError>
 where
     F: Future<Output = Result<T, LdkServerError>>,
 {
-    match tokio::time::timeout(RPC_TIMEOUT, fut).await {
+    call_within(RPC_TIMEOUT, fut).await
+}
+
+async fn call_within<T, F>(wait: Duration, fut: F) -> Result<T, BackendError>
+where
+    F: Future<Output = Result<T, LdkServerError>>,
+{
+    match tokio::time::timeout(wait, fut).await {
         Ok(Ok(answer)) => Ok(answer),
         Ok(Err(e)) => Err(server_error(e)),
         Err(_) => Err(BackendError::Unavailable(
             "LDK Server did not answer in time".into(),
         )),
     }
+}
+
+/// What the node's events tell of a channel it was asked to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Told {
+    /// It has a funding, on its way to the chain: the outpoint.
+    Funded(String),
+    /// It is gone.
+    Gone,
+}
+
+/// What `event` tells of the channel the node calls `user_channel_id`, if anything.
+fn told_by(event: &EventEnvelope, user_channel_id: &str) -> Option<Told> {
+    let Some(Event::ChannelStateChanged(change)) = &event.event else {
+        return None;
+    };
+    if change.user_channel_id != user_channel_id {
+        return None;
+    }
+    if let Some(outpoint) = &change.funding_txo {
+        return Some(Told::Funded(outpoint.clone()));
+    }
+    [ChannelState::OpenFailed, ChannelState::Closed]
+        .iter()
+        .any(|gone| change.state == *gone as i32)
+        .then_some(Told::Gone)
+}
+
+/// The first thing `events` tell of the channel `user_channel_id`. `None` if the stream was not
+/// there or ends before that: a missing event says nothing about the channel.
+async fn told(events: Option<EventStream>, user_channel_id: &str) -> Option<Told> {
+    let mut events = events?;
+    while let Some(Ok(event)) = events.next_message().await {
+        if let Some(told) = told_by(&event, user_channel_id) {
+            return Some(told);
+        }
+    }
+    None
+}
+
+/// The funding outpoint of a channel the node was just asked to open, from what its events have
+/// `told` first of the channel. Only where they tell nothing any more (`None`), from one `look` at
+/// its channel list after another (the outpoint, once the list has it).
+///
+/// The server answers an open before the other node does. If that node refuses the channel (LND
+/// does while another one with the same peer waits for its first confirmation), or the connection
+/// to it is lost, the channel is gone without ever having had a funding. Nothing was opened then,
+/// and the answer is [`BackendError::Rejected`], on which a caller may ask again (#140).
+///
+/// The list shows neither for sure. A node that takes the channel, lets us pay for its funding and
+/// drops it at once is missing from it just as well, and would be paid for again and again. And the
+/// list has an outpoint as soon as ours is sent to the other node, before that node has signed: if
+/// it never does, nothing is broadcast, and a caller that took it for a channel would not ask
+/// again. The events do show both: the node tells of a funding when it sends the transaction, and
+/// of the end of the channel after that.
+///
+/// With no word of either it stays open whether there is a channel: [`BackendError::Unavailable`].
+async fn funding_outpoint<F, Fut>(
+    mut look: F,
+    told: impl Future<Output = Option<Told>>,
+) -> Result<String, BackendError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<String>, BackendError>>,
+{
+    let deadline = tokio::time::Instant::now() + FUNDING_WAIT;
+    match tokio::time::timeout_at(deadline, told).await {
+        Ok(Some(Told::Funded(outpoint))) => return Ok(outpoint),
+        Ok(Some(Told::Gone)) => {
+            return Err(BackendError::Rejected(
+                "the channel ended before it was funded: the other node refused it, or the \
+                 connection to it was lost"
+                    .into(),
+            ));
+        }
+        // The events broke off, or there were none: the looks have what is left of the wait. If it
+        // went by without a word, that is nothing.
+        Ok(None) | Err(_) => {}
+    }
+    while tokio::time::Instant::now() < deadline {
+        // A look that fails, or takes too long, says nothing about the channel.
+        if let Ok(Ok(Some(outpoint))) = tokio::time::timeout_at(deadline, look()).await {
+            return Ok(outpoint);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Err(BackendError::Unavailable(
+        "the channel was asked for, but its funding outpoint did not show in time".into(),
+    ))
 }
 
 fn bolt11_preimage(payment: &Payment) -> Option<&str> {
@@ -447,28 +551,32 @@ impl LightningBackend for LdkBackend {
             disable_counterparty_reserve: false,
             amount: Some(Amount::ChannelAmountSats(req.capacity_sat)),
         };
+        // Before the open, since events are never sent again. A server that gives none (the
+        // macaroon needs `events:read`) still opens the channel.
+        let events = call_within(EVENTS_WAIT, self.client.subscribe_events()).await;
+        let silent = events.as_ref().err().map(ToString::to_string);
         let opened = call(self.client.open_channel(request)).await?;
-        // The answer names the channel, not its funding: that shows in the list once the
-        // funding transaction is made.
-        let deadline = tokio::time::Instant::now() + FUNDING_WAIT;
-        loop {
-            let channels = call(self.client.list_channels(ListChannelsRequest {})).await?;
-            let funding = channels
+        let id = opened.user_channel_id.as_str();
+        // The answer names the channel, not its funding: that shows once the funding transaction
+        // is made.
+        let look = || async {
+            Ok(call(self.client.list_channels(ListChannelsRequest {}))
+                .await?
                 .channels
                 .into_iter()
-                .find(|channel| channel.user_channel_id == opened.user_channel_id)
-                .and_then(|channel| channel.funding_txo);
-            if let Some(outpoint) = funding {
-                return Ok(format!("{}:{}", outpoint.txid, outpoint.vout));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(BackendError::Unavailable(
-                    "the channel was asked for, but its funding outpoint did not show in time"
-                        .into(),
-                ));
-            }
-            tokio::time::sleep(POLL).await;
-        }
+                .find(|channel| channel.user_channel_id == id)
+                .and_then(|channel| channel.funding_txo)
+                .map(|outpoint| format!("{}:{}", outpoint.txid, outpoint.vout)))
+        };
+        funding_outpoint(look, told(events.ok(), id))
+            .await
+            .map_err(|e| match (e, silent) {
+                (BackendError::Unavailable(why), Some(silent)) => BackendError::Unavailable(format!(
+                    "{why}; whether the other node refused it is not known without the server's \
+                     events, which take a macaroon with `events:read` ({silent})"
+                )),
+                (e, _) => e,
+            })
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
@@ -561,5 +669,175 @@ impl LightningBackend for LdkBackend {
         Err(BackendError::Unsupported(
             "LDK Server's graph names channels by short channel id, not by funding outpoint",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::future::{pending, ready};
+
+    use ldk_server_client::ldk_server_grpc::events::ChannelStateChanged;
+
+    use super::*;
+
+    const OUTPOINT: &str = "aa:0";
+    type Look = fn() -> Result<Option<String>, BackendError>;
+
+    /// What [`funding_outpoint`] answers when its looks show `looks`, one after another, and the
+    /// last of them from then on, and the node's events have `told`; and how long it took.
+    async fn asked(
+        looks: Vec<Look>,
+        told: impl Future<Output = Option<Told>>,
+    ) -> (Result<String, BackendError>, Duration) {
+        let left = RefCell::new(looks.into_iter());
+        let last = RefCell::new(None);
+        let start = tokio::time::Instant::now();
+        let look = || {
+            if let Some(next) = left.borrow_mut().next() {
+                *last.borrow_mut() = Some(next);
+            }
+            let shown = last.borrow().expect("a look")();
+            async move { shown }
+        };
+        let answer = funding_outpoint(look, told).await;
+        (answer, start.elapsed())
+    }
+
+    fn funded() -> Result<Option<String>, BackendError> {
+        Ok(Some(OUTPOINT.into()))
+    }
+    fn unfunded() -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
+    fn refused_look() -> Result<Option<String>, BackendError> {
+        Err(BackendError::Rejected("no".into()))
+    }
+
+    /// The node's word that channel `id` is in `state`.
+    fn event(id: &str, state: ChannelState, funding_txo: Option<&str>) -> EventEnvelope {
+        EventEnvelope {
+            event: Some(Event::ChannelStateChanged(ChannelStateChanged {
+                user_channel_id: id.into(),
+                state: state as i32,
+                funding_txo: funding_txo.map(Into::into),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_the_other_node_refuses_was_not_opened() {
+        // Soak run 11 (#140): the other node had a channel of ours pending and refused the next.
+        // A plain refusal, as soon as the node says that the channel is gone.
+        for after in [Duration::ZERO, Duration::from_secs(3)] {
+            let (answer, took) = asked(vec![unfunded], async {
+                tokio::time::sleep(after).await;
+                Some(Told::Gone)
+            })
+            .await;
+            assert!(
+                matches!(answer, Err(BackendError::Rejected(_))),
+                "{answer:?}"
+            );
+            assert_eq!(took, after);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_that_is_dropped_right_after_its_funding_was_opened() {
+        // No look saw it, and we have paid for it: asked for again, it would be paid for again.
+        let events = [
+            event("7", ChannelState::Pending, Some(OUTPOINT)),
+            event("7", ChannelState::Closed, None),
+        ];
+        let first = events.iter().find_map(|e| told_by(e, "7")).expect("told");
+        assert_eq!(first, Told::Funded(OUTPOINT.into()));
+        let (answer, _) = asked(vec![unfunded], ready(Some(first))).await;
+        assert_eq!(answer.expect("funded"), OUTPOINT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outpoint_in_the_list_is_no_funding_while_the_node_tells() {
+        // The list has the outpoint before the other node has signed for it. Here that node never
+        // does: nothing was broadcast, and the caller may ask again.
+        let (answer, _) = asked(vec![funded], async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Some(Told::Gone)
+        })
+        .await;
+        assert!(
+            matches!(answer, Err(BackendError::Rejected(_))),
+            "{answer:?}"
+        );
+        // It keeps us waiting for its signature: there may be a channel yet.
+        let (answer, took) = asked(vec![funded], pending()).await;
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert_eq!(took, FUNDING_WAIT);
+        // The events break off: the list is all there is.
+        let (answer, _) = asked(vec![unfunded, funded], ready(None)).await;
+        assert_eq!(answer.expect("funded"), OUTPOINT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_word_from_the_node_a_channel_may_still_open() {
+        // Not in the list with a funding, and no event: refused, or funded and dropped.
+        let (answer, took) = asked(vec![unfunded], ready(None)).await;
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert!(took >= FUNDING_WAIT, "{took:?}");
+        // Nor does a server without events tell anything.
+        assert_eq!(told(None, "7").await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_fails_says_nothing_about_the_channel() {
+        // It shows up after all.
+        let looks: Vec<Look> = vec![unfunded, refused_look, refused_look, funded];
+        let (answer, _) = asked(looks, ready(None)).await;
+        assert_eq!(answer.expect("funded"), OUTPOINT);
+        // It never does: there may be a channel, so this is no refusal, though each look was one.
+        let (answer, took) = asked(vec![refused_look], ready(None)).await;
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert!(took >= FUNDING_WAIT, "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_look_does_not_outlast_the_wait() {
+        let start = tokio::time::Instant::now();
+        let look = || async {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            unfunded()
+        };
+        let answer = funding_outpoint(look, ready(None)).await;
+        let took = start.elapsed();
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{answer:?}"
+        );
+        assert!(took <= FUNDING_WAIT + POLL, "{took:?}");
+    }
+
+    #[test]
+    fn only_the_end_of_this_channel_is_its_end() {
+        for gone in [ChannelState::OpenFailed, ChannelState::Closed] {
+            assert_eq!(told_by(&event("7", gone, None), "7"), Some(Told::Gone));
+            assert_eq!(told_by(&event("8", gone, None), "7"), None);
+        }
+        // Another channel's funding, a state that says neither, and an event of another kind.
+        let other = event("8", ChannelState::Pending, Some(OUTPOINT));
+        assert_eq!(told_by(&other, "7"), None);
+        for neither in [ChannelState::Unspecified, ChannelState::Pending] {
+            assert_eq!(told_by(&event("7", neither, None), "7"), None);
+        }
+        assert_eq!(told_by(&EventEnvelope { event: None }, "7"), None);
     }
 }

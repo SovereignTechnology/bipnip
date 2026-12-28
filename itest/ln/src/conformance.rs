@@ -51,8 +51,33 @@ fn step(name: &str) {
     println!("STEP {name}");
 }
 
+/// Reads the channel funded at `outpoint` on one side until either side has `seen` it not active,
+/// `failed` is set, or two minutes are over.
+async fn watch_down(
+    node: &dyn LightningBackend,
+    peer: &str,
+    outpoint: &str,
+    seen: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !seen.load(Ordering::Relaxed)
+        && !failed.load(Ordering::Relaxed)
+        && Instant::now() < deadline
+    {
+        let down = node.channels_with(peer).await.is_ok_and(|c| {
+            c.iter()
+                .any(|c| c.funding_outpoint == outpoint && !c.active)
+        });
+        if down {
+            seen.store(true, Ordering::Relaxed);
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Runs `act` (a reconnect and what follows it) while both sides' views of the channel funded at
-/// `outpoint` are read every 10 ms, and requires one of them to show it not active before
+/// `outpoint` are read every few ms, and requires one of them to show it not active before
 /// `act`'s answer counts: a reconnect that dropped nothing fails here, however fast a backend
 /// dials again (CodeRabbit on #96). An `act` that fails is answered at once.
 async fn drops(
@@ -65,24 +90,6 @@ async fn drops(
 ) -> Result<(), BackendError> {
     let seen = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
-    let watch = async {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !seen.load(Ordering::Relaxed)
-            && !failed.load(Ordering::Relaxed)
-            && Instant::now() < deadline
-        {
-            for (node, peer) in [(a, b_key), (b, a_key)] {
-                let down = node.channels_with(peer).await.is_ok_and(|c| {
-                    c.iter()
-                        .any(|c| c.funding_outpoint == outpoint && !c.active)
-                });
-                if down {
-                    seen.store(true, Ordering::Relaxed);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
     let run = async {
         let done = act.await;
         if done.is_err() {
@@ -90,7 +97,13 @@ async fn drops(
         }
         done
     };
-    let ((), done) = tokio::join!(watch, run);
+    // Each side by itself: the channel can be back within a tenth of a second, and one side's slow
+    // answer must not hide the other's.
+    let ((), (), done) = tokio::join!(
+        watch_down(a, b_key, outpoint, &seen, &failed),
+        watch_down(b, a_key, outpoint, &seen, &failed),
+        run
+    );
     if done.is_ok() {
         assert!(
             seen.load(Ordering::Relaxed),
@@ -132,18 +145,22 @@ where
     panic!("timed out waiting for: {what}");
 }
 
-/// The node behind `prefix` (`A` or `B`), through the backend `<prefix>_BACKEND` names, or else
-/// `BACKEND`, or else `lnd`. For `lnd`: `<prefix>_ADDR` (https://host:port), `_CERT` (tls.cert),
-/// `_MAC` (a macaroon file). For `ldk`: `_ADDR` (host:port of the LDK Server's gRPC service),
-/// `_CERT` (its tls.crt), `_MAC` (its hex macaroon file). For `cln`: `_ADDR` (the path of the
-/// node's `lightning-rpc` socket).
-async fn node(prefix: &str) -> Box<dyn LightningBackend> {
-    let backend = std::env::var(format!("{prefix}_BACKEND"))
+/// The backend of the node behind `prefix` (`A` or `B`): what `<prefix>_BACKEND` names, or else
+/// `BACKEND`, or else `lnd`.
+fn backend(prefix: &str) -> String {
+    std::env::var(format!("{prefix}_BACKEND"))
         .or_else(|_| std::env::var("BACKEND"))
-        .unwrap_or_else(|_| "lnd".into());
+        .unwrap_or_else(|_| "lnd".into())
+}
+
+/// The node behind `prefix` (`A` or `B`), through its [`backend`]. For `lnd`: `<prefix>_ADDR`
+/// (https://host:port), `_CERT` (tls.cert), `_MAC` (a macaroon file). For `ldk`: `_ADDR`
+/// (host:port of the LDK Server's gRPC service), `_CERT` (its tls.crt), `_MAC` (its hex macaroon
+/// file). For `cln`: `_ADDR` (the path of the node's `lightning-rpc` socket).
+async fn node(prefix: &str) -> Box<dyn LightningBackend> {
     let addr = env(&format!("{prefix}_ADDR"));
     let file = |what: &str| env(&format!("{prefix}_{what}"));
-    match backend.as_str() {
+    match backend(prefix).as_str() {
         "lnd" => Box::new(
             LndBackend::connect(&addr, Path::new(&file("CERT")), Path::new(&file("MAC")))
                 .await
@@ -436,6 +453,36 @@ async fn main() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].funding_outpoint, outpoint);
     assert!(pending[0].local_initiator && !pending[0].active && pending[0].confirmations == 0);
+
+    // LND allows one channel with a peer to wait for its first confirmation, and refuses the next
+    // one until then. LDK Server has answered the open by the time that refusal comes (#140).
+    if backend("B") == "lnd" {
+        step("open_channel: the other node refuses, which is a plain refusal, and soon");
+        let asked = std::time::Instant::now();
+        let refused = a
+            .open_channel(&OpenRequest {
+                remote_pubkey: ib.node_pubkey.clone(),
+                remote_addr: Some(env("B_P2P")),
+                capacity_sat: 300_000,
+                announce: true,
+                feerate_sat_vb: 2,
+            })
+            .await;
+        println!("  answered after {:?}: {refused:?}", asked.elapsed());
+        // The other node's own refusal, and not, say, that A has no coin left. LDK Server does not
+        // pass on what the other node said.
+        let why = match backend("A").as_str() {
+            "ldk" => "ended before it was funded",
+            _ => "pending channels exceed maximum",
+        };
+        assert!(
+            matches!(&refused, Err(BackendError::Rejected(said)) if said.contains(why)),
+            "{refused:?}"
+        );
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        let after = a.channels_with(&ib.node_pubkey).await.expect("channels");
+        assert_eq!(after.len(), 1, "{after:?}");
+    }
     mine(6);
     until("channel active on A", 120, || async {
         a.channels_with(&ib.node_pubkey)
