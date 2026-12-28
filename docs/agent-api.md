@@ -106,6 +106,14 @@ A run that finished more than 30 days ago is put away: its files move into a `do
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
 
+`lease.cancel` ends a buyer's lease until its upfront payment is out, and in a lease without a bond also after
+that payment failed, while the agent makes it again.
+
+Updating an agent from before a grant noted which payments were seen out, on Core Lightning: stop it only while
+no payment of a lease is being made. It took a payment for out while the node still looked for a route. If none
+went out after all, this version ends a lease whose upfront payment that was, and pays nothing more for one whose
+completion payment it was.
+
 Going back to an older agent: it cannot read a record that holds something it does not know, and one such
 grant in `<data_dir>/policy/` stops it from starting any lease or ring, also when that run is over. An agent
 from before a grant noted which payments were seen out needs every run that paid to be over, and

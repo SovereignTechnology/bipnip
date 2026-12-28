@@ -353,7 +353,8 @@ async fn finished_runs_are_put_away_once_they_are_old_and_nothing_is_deleted() {
         .expect("cancel");
     store.save_seller(&withdrawn).expect("save");
     let (mut backed_out, _) = stage.take(stage.take_request()).await;
-    backed_out.cancel(9).expect("cancel");
+    let node = &stage.buyer_node;
+    backed_out.cancel(node, 9).await.expect("cancel");
     store.save_buyer(&backed_out).expect("save");
     let (waiting, _) = SellerRun::offer(stage.instance_key(), stage.offer.clone(), 5, 9, SELLER);
     store.save_seller(&waiting).expect("save");

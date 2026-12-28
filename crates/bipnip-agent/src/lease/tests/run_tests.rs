@@ -2911,14 +2911,15 @@ async fn either_side_can_back_out_only_before_money_or_a_channel_is_at_stake() {
 
     // The buyer backs out before paying.
     let (mut buyer, _) = stage.take(stage.take_request()).await;
-    let cancel = to_instance(buyer.cancel(9).expect("cancel"));
+    let cancel = to_instance(buyer.cancel(&stage.buyer_node, 9).await.expect("cancel"));
     assert_eq!(cancel.get_inner_message_kind().id, Some(stage.order_id));
     assert_eq!(buyer.state(), BuyerState::Canceled);
 
     // The seller backs out after the buyer paid and before opening: the payment goes back.
     let (mut seller, mut buyer, invoice) = stage.taken().await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
-    assert!(buyer.cancel(9).is_err(), "nothing for the buyer to cancel");
+    let again = buyer.cancel(&stage.buyer_node, 9).await;
+    assert!(again.is_err(), "nothing for the buyer to cancel");
     seller.cancel(&stage.seller_node, 9).await.expect("cancel");
     assert!(matches!(
         stage.payment(&buyer).await,
@@ -3200,12 +3201,13 @@ async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
         for found in [Some(no_route()), None] {
             let (stage, _seller, mut buyer, invoice) = undecided_upfront(bond).await;
             // While our node cannot say what came of it, nothing is paid and nothing ends.
-            stage.world.lock().expect("world").fail_payment_lookups = 1;
+            stage.world.lock().expect("world").fail_payment_lookups = 2;
             let looked = buyer.tick(&stage.buyer_node, NOW + 10).await;
             assert!(looked.is_err(), "{looked:?}");
             assert_eq!((buyer.state(), stage.payments()), (BuyerState::Paid, 0));
             // Nor can its owner back out of a payment that may be out.
-            assert!(buyer.cancel(9).is_err());
+            assert!(buyer.cancel(&stage.buyer_node, 9).await.is_err());
+            assert_eq!(buyer.state(), BuyerState::Paid);
 
             // It came to nothing: made again, unless a bond is at stake.
             let hash = buyer.contract().payment_hash.clone();
@@ -3238,6 +3240,36 @@ async fn an_undecided_upfront_payment_is_followed_without_its_invoice() {
                 assert_eq!(buyer.state(), BuyerState::Paid);
                 assert_eq!(stage.payment(&buyer).await, PaymentState::InFlight);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_buyer_can_back_out_while_its_upfront_payment_keeps_failing() {
+    for (known, bond, ends) in [
+        (Some(no_route()), false, true),
+        (None, false, true),
+        // Out, or a bond is at stake and it may be.
+        (Some(PaymentState::InFlight), false, false),
+        (None, true, false),
+    ] {
+        let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
+        if let Some(state) = known {
+            stage.set_payment(&buyer.contract().payment_hash, state);
+        }
+        let out = buyer.cancel(&stage.buyer_node, 9).await;
+        if ends {
+            // The instance is told, so the seller need not wait for a payment.
+            let notice = to_instance(out.expect("cancel"));
+            let action = &notice.get_inner_message_kind().action;
+            assert_eq!(*action, Action::Cancel);
+            stage.no_route(true);
+            let tick = buyer.tick(&stage.buyer_node, NOW + 60).await;
+            assert!(tick.expect("tick").is_empty());
+            assert_eq!((buyer.state(), stage.tries()), (BuyerState::Canceled, 1));
+        } else {
+            assert!(matches!(out, Err(RunError::OutOfOrder(_))), "{out:?}");
+            assert_eq!(buyer.state(), BuyerState::Paid);
         }
     }
 }

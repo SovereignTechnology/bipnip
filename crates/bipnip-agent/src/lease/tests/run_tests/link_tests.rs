@@ -1509,7 +1509,9 @@ async fn a_cancel_the_buyers_node_failed_at_is_looked_at_again() {
     for (state, problems) in [(BuyerState::Paid, 1), (BuyerState::Canceled, 0)] {
         let (node, store) = (&stage.buyer_node, &wired.buyer_store);
         let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
-        let told = report.expect("step").problems;
+        let report = report.expect("step");
+        assert_eq!(report.handled, 1 - problems);
+        let told = report.problems;
         assert_eq!(told.len(), problems, "told once: {told:?}");
         assert_eq!(buyer.state(), state);
     }

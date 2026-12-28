@@ -302,9 +302,9 @@ pub trait LightningBackend: Send + Sync {
     /// Starts paying a BOLT 11 invoice and waits up to `wait_secs` for it to finish. A payment to a
     /// hold invoice stays [`PaymentState::InFlight`] until the payee settles or cancels, so callers
     /// follow it with [`LightningBackend::payment_state`]. Returning `InFlight` never cancels the
-    /// payment. A node that cannot tell yet whether anything was sent, while it looks for a route,
-    /// is an error ([`BackendError::Undecided`]), here and in the lookups: the payment may still go
-    /// out.
+    /// payment. LND and LDK Server also say so while they still look for a route. Core Lightning has
+    /// no record of the payment then: that is an error ([`BackendError::Undecided`]), here and in the
+    /// lookups, as the payment may still go out.
     ///
     /// Paying an invoice again is safe and is not an error: while its payment is still under
     /// way, or once it has succeeded, no second payment is started and the answer is where that

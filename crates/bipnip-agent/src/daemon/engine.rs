@@ -1763,7 +1763,8 @@ impl Engine {
             }
             Run::Buyer(run) => {
                 let out = run
-                    .cancel(request_id)
+                    .cancel(self.backend.as_ref(), request_id)
+                    .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
                 self.leases.save_buyer(run).map_err(internal)?;
                 for message in &out {

@@ -1636,7 +1636,8 @@ pub struct CompletionPayment {
     /// (#139). A payment that went out just before the agent stopped, and whose record the node
     /// deleted before the agent looked again, was never seen out and counts as never made. Core
     /// Lightning can delete the try of a payment that got through and keep one that failed: its
-    /// record then says that the payment failed, and is believed.
+    /// record then says that the payment failed, and is believed. On Core Lightning an agent from
+    /// before this was told apart set it when its wait ran out, whether or not anything was sent.
     pub sent: bool,
 }
 
@@ -2292,8 +2293,9 @@ impl BuyerRun {
         }
     }
 
-    /// Where the upfront payment stands in `Paid` as the instance cancels the lease. The preimage has
-    /// never left us by then, so one that our node has no record of was not made: it counts as failed.
+    /// Where the upfront payment stands in `Paid` as the lease is canceled. The preimage has never
+    /// left us by then, and the seller takes no payment for a lease that was canceled: one that our
+    /// node has no record of counts as failed.
     async fn unreleased_payment(
         &self,
         backend: &dyn LightningBackend,
@@ -2315,8 +2317,8 @@ impl BuyerRun {
     /// In a lease with a bond nothing is paid again. A payment that gets through late can leave the
     /// channel too little time before the bond's window ends, and the instance takes the bond then.
     /// A lease that ends before a channel is reported gives it back. While our node has no record of
-    /// the payment, such a lease goes on until the invoice has expired: after a restart of ours the
-    /// node may still be looking for a route for it.
+    /// the payment, such a lease goes on until the invoice we kept has expired: after a restart of
+    /// ours the node may still be looking for a route for it.
     async fn follow_upfront(
         &mut self,
         backend: &dyn LightningBackend,
@@ -2800,13 +2802,27 @@ impl BuyerRun {
         Ok(())
     }
 
-    /// Backs out before paying. After the payment is locked there is nothing for the buyer to
-    /// cancel: the seller gives the payment back, or it times out.
-    pub fn cancel(&mut self, request_id: u64) -> Result<Vec<Outgoing>, RunError> {
-        if self.state != BuyerState::Taking {
+    /// Backs out before paying, or once our node says that the upfront payment failed: without a
+    /// bond that one is made again until this. After the payment is locked there is nothing for the
+    /// buyer to cancel: the seller gives the payment back, or it times out.
+    pub async fn cancel(
+        &mut self,
+        backend: &dyn LightningBackend,
+        request_id: u64,
+    ) -> Result<Vec<Outgoing>, RunError> {
+        let nothing_out = match self.state {
+            BuyerState::Taking => true,
+            BuyerState::Paid if self.bond_terms.is_none() => matches!(
+                self.unreleased_payment(backend).await?,
+                PaymentState::Failed { .. }
+            ),
+            _ => false,
+        };
+        if !nothing_out {
             return Err(RunError::OutOfOrder("nothing to cancel at this point"));
         }
         self.state = BuyerState::Canceled;
+        self.waiting_on = None;
         Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
             self.order_id,
             request_id,

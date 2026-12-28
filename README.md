@@ -86,7 +86,7 @@ On Core Lightning, `autoclean` must not delete succeeded payments before failed 
 to 0: that means never. If the succeeded ones go first, what is left of a payment that got through at its second
 try says that it failed, and the agent may pay that share again. Keep succeeded payments for longer than the agent
 is ever stopped as well: one that got through meanwhile and is deleted before the agent looks at it no longer
-counts against what the run may spend.
+counts against what the run may spend. On every node, delete no payments by hand while a lease is under way.
 
 ### Leases
 
