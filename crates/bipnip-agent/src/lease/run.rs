@@ -141,7 +141,7 @@ const COMPLETION_BILLING_SECS: u64 = 7 * 24 * 3_600;
 const COMPLETION_WAIT_SECS: u64 = 14 * 24 * 3_600;
 /// How long after the contract's date the seller's upfront invoice can still be good: made at the
 /// last moment a seller accepts the contract, for as long as we let it stay payable. The date in
-/// the invoice is the seller's to write, so one dated later is not paid again for longer.
+/// the invoice is the seller's to write, so one dated later is not paid for longer.
 const UPFRONT_GOOD_SECS: u64 =
     lease_wire::MAX_CONTRACT_AGE_SECS + mostro_core::lease::MAX_HOLD_SECS as u64;
 /// What a buyer's run says when nobody can tell any more whether the last share was paid (#139).
@@ -2189,10 +2189,9 @@ impl BuyerRun {
                 }
                 // One that has expired cannot be paid any more, and the seller makes no other. It
                 // is given up once our node says that no payment of it is out.
-                let expires = Bolt11Invoice::from_str(&invoice.invoice).ok();
-                let expires = expires.and_then(|parsed| parsed.expires_at());
+                let good_until = self.upfront_good_until(&invoice.invoice);
                 let hash = &self.lease.contract().payment_hash;
-                if expires.is_some_and(|at| at.as_secs() <= now)
+                if good_until.is_some_and(|at| at <= now)
                     && let Ok(None | Some(PaymentState::Failed { .. })) =
                         backend.payment_lookup(hash).await
                 {
@@ -2293,6 +2292,14 @@ impl BuyerRun {
         }
     }
 
+    /// When the seller's upfront invoice stops being good (unix seconds): when it says, and never
+    /// later than one made in time for this contract can be. `None` for one that cannot be read.
+    fn upfront_good_until(&self, bolt11: &str) -> Option<u64> {
+        let latest = (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS);
+        let expires_at = Bolt11Invoice::from_str(bolt11).ok()?.expires_at()?;
+        Some(expires_at.as_secs().min(latest))
+    }
+
     /// Where the upfront payment stands in `Paid` as the lease is canceled. The preimage has never
     /// left us by then, and the seller takes no payment for a lease that was canceled: one that our
     /// node has no record of counts as failed.
@@ -2338,13 +2345,8 @@ impl BuyerRun {
         };
         let bonded = self.bond_terms.is_some();
         let kept = (self.upfront_invoice.clone()).filter(|_| !bonded || failed.is_none());
-        let latest = (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS);
-        let expires_at = kept
-            .as_deref()
-            .and_then(|bolt11| Bolt11Invoice::from_str(bolt11).ok())
-            .and_then(|parsed| parsed.expires_at())
-            .map_or(0, |at| at.as_secs().min(latest));
-        let Some(invoice) = kept.filter(|_| now < expires_at) else {
+        let good = |bolt11: &String| self.upfront_good_until(bolt11).is_some_and(|at| now < at);
+        let Some(invoice) = kept.filter(good) else {
             self.state = BuyerState::Canceled;
             self.waiting_on = None;
             return Ok(());

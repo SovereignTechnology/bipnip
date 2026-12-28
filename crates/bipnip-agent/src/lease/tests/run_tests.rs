@@ -2792,6 +2792,45 @@ async fn an_upfront_invoice_dated_ahead_is_not_paid_again_for_longer() {
 }
 
 #[tokio::test]
+async fn an_upfront_invoice_dated_ahead_is_not_tried_for_longer() {
+    // As above for a payment that failed at once: its invoice is read again on every step, and is
+    // given up at the same time.
+    for bond in [false, true] {
+        let (stage, house) = bonded_stage();
+        stage.set_clock(NOW + 365 * 86_400);
+        let mut request = stage.take_request();
+        request.bond = bond.then(|| BondTerms {
+            instance_node: house.id(),
+            bond_sat: BOND,
+        });
+        let (_seller, mut buyer, invoice) = stage.taken_with(request).await;
+        stage.no_route(true);
+        let over = NOW + 49 * 3_600;
+        assert!(upfront_expiry(&invoice) > over);
+        for (at, tries) in [(NOW, 1), (over - 1, 2), (over, 2), (over + 3_600, 2)] {
+            let tried = stage.to_buyer_at(&mut buyer, &invoice, at).await;
+            let given_up = matches!(tried, Err(RunError::Step(LeaseStepError::Invoice(_))));
+            let failed = matches!(tried, Err(RunError::PaymentFailed(_)));
+            assert_eq!(
+                (given_up, failed),
+                (at >= over, at < over),
+                "at {at}: {tried:?}"
+            );
+            assert_eq!(
+                (buyer.state(), stage.tries()),
+                (BuyerState::Taking, tries),
+                "at {at}"
+            );
+        }
+        // One that is out by then is still found.
+        stage.set_payment(&buyer.contract().payment_hash, PaymentState::InFlight);
+        let found = stage.to_buyer_at(&mut buyer, &invoice, over).await;
+        assert!(found.is_ok(), "{found:?}");
+        assert_eq!((buyer.state(), stage.tries()), (BuyerState::Paid, 2));
+    }
+}
+
+#[tokio::test]
 async fn a_paid_run_stored_without_its_invoice_ends_when_its_payment_fails() {
     let stage = Stage::new();
     let (_seller, mut buyer, invoice) = stage.taken().await;

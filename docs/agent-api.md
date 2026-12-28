@@ -106,17 +106,21 @@ A run that finished more than 30 days ago is put away: its files move into a `do
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
 
-`lease.cancel` ends a buyer's lease until its upfront payment is out, and in a lease without a bond also after
-that payment failed, while the agent makes it again.
+`lease.cancel` ends a buyer's lease until the node has taken on its upfront payment, also when that payment
+failed at once. In a lease without a bond it also works later, while the agent makes a failed payment again:
+once the node says that none is out. It is refused while a payment is out or the node cannot tell yet whether
+it goes out, and in a lease with a bond from the moment the node has the payment.
 
 Updating an agent from before a grant noted which payments were seen out, on Core Lightning: stop it only while
 no payment of a lease is being made. It took a payment for out while the node still looked for a route. If none
-went out after all, this version ends a lease whose upfront payment that was, and pays nothing more for one whose
-completion payment it was.
+went out after all, this version ends a lease whose upfront payment that was. A completion payment is made again
+while its invoice is good if the node has it down as failed; if the node has no record of it, the agent pays
+nothing more.
 
 Going back to an older agent: it cannot read a record that holds something it does not know, and one such
 grant in `<data_dir>/policy/` stops it from starting any lease or ring, also when that run is over. An agent
-from before a grant noted which payments were seen out needs every run that paid to be over, and
+from before a grant noted which payments were seen out needs every run that paid or tried to pay to be over
+(also a buyer's whose node cannot tell yet whether its upfront payment goes out: no grant shows it), and
 `grep -l seen_out <data_dir>/policy/grant-*.json` to name no file: with the agent stopped, move those it
 names to `policy/done` by hand, once their runs are over and no sooner than a day after those runs began: a
 grant moved earlier no longer counts towards the day's limits.
