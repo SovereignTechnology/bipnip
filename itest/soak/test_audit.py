@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -589,6 +590,35 @@ def check_a_ring_has_time_for_six_blocks():
         driver.BLOCK = 600
         driver.ring()
         assert sent["open_window_secs"] == 3 * 3600, sent
+        # A ring with bonds may not ask for more than 48 hours, however slow the blocks are.
+        driver.BLOCK = 10_000
+        driver.ring()
+        assert sent["open_window_secs"] == 48 * 3600, sent
+
+
+def check_a_run_that_is_being_started_when_the_soak_ends_is_waited_for():
+    """The offer went out and its answer has not come: no run is listed yet, but there may be one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        driver = load_driver(Path(tmp))
+        asked, answer = threading.Event(), threading.Event()
+
+        def lease():
+            asked.set()
+            answer.wait(30)
+            driver.track("alice", {"result": {"run": "seller-1"}}, "lease", 3600)
+
+        driver.lease = driver.ring = lease
+        driver.rng.uniform = lambda *_: 0
+        starting = threading.Thread(target=driver.workload, daemon=True)
+        starting.start()
+        assert asked.wait(30)
+        driver.stop.set()
+        assert driver.under_way() == 0 and driver.still_open(starting) == 1
+        answer.set()
+        starting.join(30)
+        assert driver.under_way() == 1 and driver.still_open(starting) == 1
+        driver.runs[0]["done"] = True
+        assert driver.still_open(starting) == 0
 
 
 def plant_grant(work, agent, run, ask, paid_msat, opened_sat):
@@ -704,6 +734,7 @@ if __name__ == "__main__":
                   check_a_soak_with_something_open_does_not_pass,
                   check_a_late_ring_is_still_looked_at_when_it_ends,
                   check_a_ring_has_time_for_six_blocks,
+                  check_a_run_that_is_being_started_when_the_soak_ends_is_waited_for,
                   check_a_planted_overspent_grant_fails_the_soak,
                   check_a_payment_close_to_its_expiry_is_money,
                   check_an_unsealed_preimage_is_reported,

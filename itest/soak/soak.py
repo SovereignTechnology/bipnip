@@ -368,8 +368,8 @@ RING_ANSWER_GRACE_SECS = 3600
 def ring_window():
     """How long the members of a ring have to open their channels. An LDK member counts the one it receives only after
     six blocks, and the instance's graph shows a channel after as many (#79): room for three times that, so
-    that a bond taken in spite of it is worth a look."""
-    return max(1800, 3 * 6 * BLOCK)
+    that a bond taken in spite of it is worth a look. A ring with bonds may ask for 48 hours at most."""
+    return min(max(1800, 3 * 6 * BLOCK), 48 * 3600)
 
 
 def ring():
@@ -415,6 +415,12 @@ def ring():
 def under_way():
     with runs_lock:
         return sum(1 for r in runs if not r.get("done"))
+
+
+def still_open(starting):
+    """What the end of a soak waits for: every run, and `starting`, the thread that starts them. One it is
+    starting is not among the runs before its agent has answered, so the thread is looked at first."""
+    return int(starting.is_alive()) + under_way()
 
 
 def workload():
@@ -848,9 +854,10 @@ def main():
             print(f"[soak] FAIL: {name} did not start", flush=True)
             sys.exit(1)
     note("start", chain=NET, minutes=MINUTES, block_secs=BLOCK, fault_secs=FAULT, seed=SEED)
+    starting = threading.Thread(target=workload, daemon=True)
     threads = [threading.Thread(target=t, args=a, daemon=True) for t, a in
-               [(miner, ()), (workload, ()), (fiat, ()), (faults, (procs,))]]
-    for t in threads:
+               [(miner, ()), (fiat, ()), (faults, (procs,))]]
+    for t in [starting, *threads]:
         t.start()
     end = time.time() + MINUTES * 60
     while time.time() < end:
@@ -859,13 +866,13 @@ def main():
     stop.set()
     # Let what is under way finish: mine on, without faults, for up to SOAK_DRAIN_SECS.
     drain_end = time.time() + DRAIN
-    while under_way() and time.time() < drain_end:
+    while still_open(starting) and time.time() < drain_end:
         with chain_lock:
             mine(1)
         time.sleep(30)
         audit_safely(procs)
     audit_safely(procs, final=True)
-    unfinished = under_way()
+    unfinished = still_open(starting)
     report = {"chain": NET, "seed": SEED, "minutes": MINUTES, "block_secs": BLOCK, "stats": stats,
               "findings": findings, "unfinished": unfinished}
     Path(f"{W}/soak/report.json").write_text(json.dumps(report, indent=1))
