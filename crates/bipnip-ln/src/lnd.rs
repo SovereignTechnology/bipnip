@@ -592,8 +592,8 @@ impl LightningBackend for LndBackend {
         opened(call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await)
     }
 
-    fn unanswered_open_ends_after(&self) -> Option<Duration> {
-        Some(OPEN_ENDS_AFTER)
+    async fn may_still_open(&self, _: &str, ago: Duration) -> Result<bool, BackendError> {
+        Ok(ago < OPEN_ENDS_AFTER)
     }
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {

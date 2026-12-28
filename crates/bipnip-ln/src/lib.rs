@@ -37,9 +37,9 @@ pub enum BackendError {
     /// This backend cannot do this at all (for example, hold invoices on CLN without the plugin).
     Unsupported(&'static str),
     /// Only from [`LightningBackend::open_channel`]: the node was asked for the channel, and what
-    /// came of it is not known. It may have opened it, or still do so, for as long as
-    /// [`LightningBackend::unanswered_open_ends_after`] says. Asked again before that, it may
-    /// open two (#154).
+    /// came of it is not known. It may have opened it, or still do so, until
+    /// [`LightningBackend::may_still_open`] says no. Asked again before that, it may open two
+    /// (#154).
     MayOpen(String),
 }
 
@@ -380,11 +380,19 @@ pub trait LightningBackend: Send + Sync {
     /// other error it opens nothing more, and lists what it may have opened by then.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
 
-    /// How long after an open that ended in [`BackendError::MayOpen`] the node may still go
-    /// through with it. `None` if it never gives up on the other node by itself: a caller then
-    /// asks for no other channel in its place. A backend that wraps another passes this on.
-    fn unanswered_open_ends_after(&self) -> Option<Duration> {
-        None
+    /// Whether the node may still go through with an open to `remote_pubkey` that it was asked for
+    /// `ago` ago, if nobody heard what came of it ([`BackendError::MayOpen`], or a caller that
+    /// stopped). While it may, a caller asks for no other channel in its place. To be asked before
+    /// a look at [`LightningBackend::channels_with`]: an open that is over by now and funded the
+    /// channel is on that list. A backend that wraps another passes this on; one that cannot tell
+    /// keeps this answer.
+    async fn may_still_open(
+        &self,
+        remote_pubkey: &str,
+        ago: Duration,
+    ) -> Result<bool, BackendError> {
+        let _ = (remote_pubkey, ago);
+        Ok(true)
     }
 
     /// Pending and open channels with `remote_pubkey`. A channel that is closing is not here,

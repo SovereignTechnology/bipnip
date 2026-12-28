@@ -3538,6 +3538,7 @@ async fn a_member_asks_for_no_second_channel_while_its_node_may_still_open_the_f
         let (0, before) = &kept[0] else {
             panic!("asked before it was kept");
         };
+        assert_eq!((kept.len(), kept[1].0), (2, 1), "and once more after");
         let mut stopped = RingRun::from_json(before).expect("run");
         assert!(
             stopped
@@ -3648,6 +3649,20 @@ async fn an_open_that_was_refused_or_cannot_be_kept_leaves_nothing_to_wait_for()
     let mut resumed = RingRun::from_json(last).expect("run");
     assert_eq!(resumed.tick(node, NOW + 12).await.expect("tick").len(), 1);
     assert_eq!(table.channels().len(), 1);
+}
+
+#[tokio::test]
+async fn a_disk_that_fails_after_an_unanswered_open_does_not_end_the_members_run() {
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    table.world.lock().expect("world").unanswered_opens = 1;
+    let asked = || table.world.lock().expect("world").opens_asked;
+    let keep = |_: &RingRun| match asked() {
+        0 => Ok(()),
+        _ => Err(StoreError::Corrupt("the disk is full".into())),
+    };
+    let answer = runs[1].step(&table.members[1].node, NOW + 10, &keep).await;
+    assert!(matches!(answer, Err(RingRunError::Node(_))), "{answer:?}");
 }
 
 #[tokio::test]

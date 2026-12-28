@@ -590,8 +590,8 @@ impl LightningBackend for LdkBackend {
             })
     }
 
-    fn unanswered_open_ends_after(&self) -> Option<Duration> {
-        Some(OPEN_ENDS_AFTER)
+    async fn may_still_open(&self, _: &str, ago: Duration) -> Result<bool, BackendError> {
+        Ok(ago < OPEN_ENDS_AFTER)
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {

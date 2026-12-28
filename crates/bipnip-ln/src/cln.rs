@@ -45,6 +45,11 @@ use crate::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for opening a channel, which waits for the other node.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an open that Core Lightning goes on with may be missing from its list of channels: it
+/// is there from the first message to the other node on ([`OPENING_STATES`]), and before that
+/// Core Lightning only connects to that node, which takes it a minute at most for each address it
+/// knows of. We have connected by then, so there is seldom anything left to do.
+const OPEN_LISTED_AFTER: Duration = Duration::from_secs(30 * 60);
 /// How often a payment is looked at while waiting for it.
 const POLL: Duration = Duration::from_millis(500);
 /// The lock time the `hold` plugin's `holdinvoice` gives every invoice, in blocks. It cannot be
@@ -99,6 +104,15 @@ const LIVE_STATES: [&str; 5] = [
     "DUALOPEND_AWAITING_LOCKIN",
     "CHANNELD_NORMAL",
     "CHANNELD_AWAITING_SPLICE",
+];
+
+/// The states of a channel that is still being agreed on. Core Lightning waits for the other node
+/// in these for as long as it stays connected.
+const OPENING_STATES: [&str; 4] = [
+    "OPENINGD",
+    "DUALOPEND_OPEN_INIT",
+    "DUALOPEND_OPEN_COMMIT_READY",
+    "DUALOPEND_OPEN_COMMITTED",
 ];
 
 /// Who closed a channel, from a `closer` field (`local` or `remote`, absent when unknown).
@@ -458,7 +472,7 @@ impl LightningBackend for ClnBackend {
         // Core Lightning takes a fee rate per 1000 vbytes.
         let feerate = format!("{}perkb", req.feerate_sat_vb.saturating_mul(1000));
         // Without an answer the node goes on with it, for as long as the other node stays
-        // connected: [`LightningBackend::unanswered_open_ends_after`] is `None` here.
+        // connected ([`LightningBackend::may_still_open`]).
         let params = json!({
             "id": req.remote_pubkey,
             "amount": req.capacity_sat,
@@ -482,6 +496,29 @@ impl LightningBackend for ClnBackend {
             ));
         };
         Ok(format!("{txid}:{output}"))
+    }
+
+    async fn may_still_open(
+        &self,
+        remote_pubkey: &str,
+        ago: Duration,
+    ) -> Result<bool, BackendError> {
+        node_key(remote_pubkey)?;
+        if ago < OPEN_LISTED_AFTER {
+            return Ok(true);
+        }
+        let answer = self
+            .rpc("listpeerchannels", json!({"id": remote_pubkey}))
+            .await?;
+        let channels = answer["channels"].as_array().ok_or_else(|| {
+            BackendError::Unavailable("Core Lightning's answer has no channels".into())
+        })?;
+        Ok(channels.iter().any(|channel| {
+            channel["opener"].as_str() != Some("remote")
+                && channel["state"]
+                    .as_str()
+                    .is_none_or(|state| OPENING_STATES.contains(&state))
+        }))
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
@@ -685,7 +722,7 @@ mod tests {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let node = ClnBackend::connect(&socket);
         let request = OpenRequest {
-            remote_pubkey: format!("02{}", "11".repeat(32)),
+            remote_pubkey: "02".repeat(33),
             remote_addr: None,
             capacity_sat: 100_000,
             announce: true,
@@ -698,8 +735,60 @@ mod tests {
             matches!(answer, Err(BackendError::MayOpen(_))),
             "{answer:?}"
         );
-        // Core Lightning does not give up on the other node by itself.
-        assert_eq!(node.unanswered_open_ends_after(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_open_may_go_on_for_as_long_as_the_node_lists_it() {
+        // #154: what Core Lightning says of its channels with the other node, half an hour and
+        // more after an open that nobody heard of again.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bipnip-cln-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("dir");
+        let socket = dir.join("lightning-rpc");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let channel = |opener, state| json!([{"opener": opener, "state": state}]);
+        let cases = [
+            (json!([]), Ok(false)),
+            (channel("local", "OPENINGD"), Ok(true)),
+            (channel("local", "DUALOPEND_OPEN_INIT"), Ok(true)),
+            (channel("local", "DUALOPEND_OPEN_COMMIT_READY"), Ok(true)),
+            (channel("local", "DUALOPEND_OPEN_COMMITTED"), Ok(true)),
+            (channel("local", "CHANNELD_AWAITING_LOCKIN"), Ok(false)),
+            (channel("local", "ONCHAIN"), Ok(false)),
+            // The other node's own open to us.
+            (channel("remote", "OPENINGD"), Ok(false)),
+            // A state nobody can read.
+            (json!([{"opener": "local"}]), Ok(true)),
+            (Value::Null, Err(())),
+        ];
+        let answers = cases.clone().map(|(channels, _)| channels);
+        let answering = std::thread::spawn(move || {
+            for channels in answers {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut asked = serde_json::Deserializer::from_reader(&stream).into_iter::<Value>();
+                let asked = asked.next().expect("a request").expect("json");
+                assert_eq!(asked["method"], "listpeerchannels");
+                assert_eq!(asked["params"]["id"], "02".repeat(33));
+                let result = json!({"channels": channels});
+                let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+                std::io::Write::write_all(&mut &stream, format!("{answer}\n\n").as_bytes())
+                    .expect("answer");
+            }
+        });
+        let node = ClnBackend::connect(&socket);
+        let other = "02".repeat(33);
+        for (channels, may) in cases {
+            let said = node.may_still_open(&other, OPEN_LISTED_AFTER).await;
+            assert_eq!(said.map_err(|_| ()), may, "{channels}");
+        }
+        answering.join().expect("node");
+        // Before that it may be missing from the list, so the list is not asked for: nobody
+        // answers here.
+        let soon = OPEN_LISTED_AFTER - Duration::from_secs(1);
+        assert_eq!(node.may_still_open(&other, soon).await, Ok(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -715,7 +804,7 @@ mod tests {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let node = ClnBackend::connect(&socket);
         let request = OpenRequest {
-            remote_pubkey: format!("02{}", "11".repeat(32)),
+            remote_pubkey: "02".repeat(33),
             remote_addr: None,
             capacity_sat: 100_000,
             announce: true,

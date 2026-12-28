@@ -481,8 +481,13 @@ impl LightningBackend for Node {
         }
         Ok(outpoint)
     }
-    fn unanswered_open_ends_after(&self) -> Option<std::time::Duration> {
-        self.world.lock().expect("world").open_ends_after
+    async fn may_still_open(
+        &self,
+        _: &str,
+        ago: std::time::Duration,
+    ) -> Result<bool, BackendError> {
+        let w = self.world.lock().expect("world");
+        Ok(w.open_ends_after.is_none_or(|after| ago < after))
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
         let me = self.id();

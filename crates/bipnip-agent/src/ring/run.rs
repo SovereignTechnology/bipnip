@@ -1498,6 +1498,7 @@ impl RingRun {
             // The wait (below) counts from the first look, even one whose node did not answer.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let next_node = next.to_string();
+            let may_open = may_still_open(self.open_asked_at, backend, &next_node, now).await;
             let (channels, already, other_opening) =
                 self.own_channel(backend, &next_node, capacity).await?;
             // In a ring of two, the next member is also the previous one, and both opening at once
@@ -1535,7 +1536,7 @@ impl RingRun {
                 // same: an open that came back as an error may have funded the channel.
                 None if self.open_wait.is_some_and(|(until, _)| now < until) => None,
                 // Nor while our node may still open the one it was asked for (#154).
-                None if may_still_open(self.open_asked_at, backend, now) => None,
+                None if may_open => None,
                 None => {
                     let address = ring
                         .position(&next)
@@ -1570,6 +1571,9 @@ impl RingRun {
                             self.open_wait = Some((failed_at.saturating_add(wait), failed));
                             if matches!(e, BackendError::MayOpen(_)) {
                                 self.open_asked_at = Some(failed_at);
+                                // Not saved, the time from before the open is on disk still. That
+                                // is no reason to stop looking for the channel.
+                                let _ = keep(self);
                             } else {
                                 self.open_asked_at = None;
                                 keep(self).map_err(RingRunError::Store)?;

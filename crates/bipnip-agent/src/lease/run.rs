@@ -113,17 +113,20 @@ pub(crate) const OPEN_RETRY_FIRST_SECS: u64 = 30;
 /// The longest wait between tries of a refused open.
 pub(crate) const OPEN_RETRY_MAX_SECS: u64 = 600;
 
-/// True while the node may still open the channel it was asked for at `asked_at` without a word
-/// of what came of it: asked again, it may open two (#154).
-pub(crate) fn may_still_open(
+/// True while our node may still open the channel to `peer` that it was asked for at `asked_at`
+/// without a word of what came of it: asked again, it may open two (#154). A node that cannot say
+/// may. Asked before the look at the node's channels: an open that is over by now is among them.
+pub(crate) async fn may_still_open(
     asked_at: Option<u64>,
     backend: &dyn LightningBackend,
+    peer: &str,
     now: u64,
 ) -> bool {
-    asked_at.is_some_and(|at| {
-        let ends = backend.unanswered_open_ends_after();
-        ends.is_none_or(|after| now < at.saturating_add(after.as_secs()))
-    })
+    let Some(asked_at) = asked_at else {
+        return false;
+    };
+    let ago = std::time::Duration::from_secs(now.saturating_sub(asked_at));
+    backend.may_still_open(peer, ago).await.unwrap_or(true)
 }
 
 /// The wait before the next repeat, after `again` repeats in the same state.
@@ -1197,12 +1200,18 @@ impl SellerRun {
                 // has the channel, this is the case below; if not, nothing was opened and the
                 // buyer gets its payment back.
                 let lease = self.lease.clone().ok_or(RunError::OutOfOrder("no lease"))?;
+                let buyer = lease.contract().buyer_node.to_string();
+                let may_open = may_still_open(self.open_asked_at, backend, &buyer, now).await;
                 match self.already_opened(&lease, backend).await? {
                     OwnChannel::Found(outpoint) => {
                         self.outpoint = Some(outpoint);
                         self.state = SellerState::Opened;
                         self.canceled_by_instance = true;
                     }
+                    // The buyer would get for nothing the channel that our node may still open
+                    // (#154): the next steps end the lease, once it is known that none comes or
+                    // the payment has to go back.
+                    OwnChannel::Nothing if may_open => self.canceled_by_instance = true,
                     OwnChannel::Nothing => {
                         lease.cancel(backend).await?;
                         self.state = SellerState::Canceled;
@@ -1289,6 +1298,8 @@ impl SellerRun {
                 // A channel our node has for this lease is found at every look, during a wait too:
                 // an open can fund the channel and still come back as an error (an answer lost).
                 // One look decides both, so they cannot disagree.
+                let buyer = lease.contract().buyer_node.to_string();
+                let may_open = may_still_open(self.open_asked_at, backend, &buyer, now).await;
                 let existing = match self.already_opened(&lease, backend).await? {
                     OwnChannel::Found(outpoint) => Some(outpoint),
                     OwnChannel::Nothing => None,
@@ -1304,8 +1315,11 @@ impl SellerRun {
                         return Ok(Vec::new());
                     }
                 };
+                let over = self.canceled_by_instance && !may_open;
                 if existing.is_none()
-                    && (lease.given_back(backend).await? || lease.lock_running_out(backend).await?)
+                    && (over
+                        || lease.given_back(backend).await?
+                        || lease.lock_running_out(backend).await?)
                 {
                     lease.cancel(backend).await?;
                     self.state = SellerState::Canceled;
@@ -1320,12 +1334,11 @@ impl SellerRun {
                             return Ok(Vec::new());
                         }
                         // Nor while our node may still open the one it was asked for (#154).
-                        if may_still_open(self.open_asked_at, backend, now) {
+                        if may_open {
                             return Ok(Vec::new());
                         }
                         // One open to a node at a time: what another run's open gives is its
                         // own, and a node may refuse an open beside one under way (#124).
-                        let buyer = lease.contract().buyer_node.to_string();
                         if self.held.opening_to(&buyer) {
                             return Ok(Vec::new());
                         }
@@ -1361,6 +1374,9 @@ impl SellerRun {
                                 self.open_wait = Some((refused_at.saturating_add(wait), refused));
                                 if matches!(e, LeaseStepError::Node(BackendError::MayOpen(_))) {
                                     self.open_asked_at = Some(refused_at);
+                                    // Not saved, the time from before the open is on disk still.
+                                    // That is no reason to stop looking for the channel.
+                                    let _ = keep(self);
                                 } else {
                                     self.open_asked_at = None;
                                     keep(self).map_err(RunError::Store)?;
@@ -1374,6 +1390,10 @@ impl SellerRun {
                 self.open_asked_at = None;
                 self.state = SellerState::Opened;
                 self.outpoint = Some(outpoint.clone());
+                if self.canceled_by_instance {
+                    // As when the cancel comes in `Opened`: the instance has ended this lease.
+                    return Ok(Vec::new());
+                }
                 Ok(vec![Outgoing::ToInstance(lease_wire::channel_opened(
                     order_id,
                     lease.contract(),

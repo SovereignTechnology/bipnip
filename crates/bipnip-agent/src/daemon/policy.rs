@@ -666,8 +666,12 @@ impl LightningBackend for Guard<'_> {
 
     // Forwarded, not left to the trait's default: a run would never open again on a node that
     // gives an unanswered open up (#154).
-    fn unanswered_open_ends_after(&self) -> Option<std::time::Duration> {
-        self.inner.unanswered_open_ends_after()
+    async fn may_still_open(
+        &self,
+        remote_pubkey: &str,
+        ago: std::time::Duration,
+    ) -> Result<bool, BackendError> {
+        self.inner.may_still_open(remote_pubkey, ago).await
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
@@ -1323,9 +1327,10 @@ mod tests {
             "{unanswered:?}"
         );
         assert_eq!(guard.snapshot().opened_sat, 500_000);
-        for ends_after in [None, Some(std::time::Duration::from_secs(7))] {
+        let after = std::time::Duration::from_secs(7);
+        for (ends_after, may) in [(None, true), (Some(after), false)] {
             ours.world.lock().expect("world").open_ends_after = ends_after;
-            assert_eq!(guard.unanswered_open_ends_after(), ends_after);
+            assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(may));
         }
 
         // With a list of peers, a node outside it gets no channel, whatever was granted.
