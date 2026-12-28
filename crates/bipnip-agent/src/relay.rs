@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mostro_core::lease_order::{KIND_LEASE_ORDER, LeaseOrder};
 use mostro_core::node_binding::{
-    Action as BindingAction, KIND_NODE_BINDING, Network, SignedStatement,
+    Action as BindingAction, KIND_NODE_BINDING, Network, SignedStatement, latest_for_node,
 };
 use mostro_core::prelude::NOSTR_INFO_EVENT_KIND;
 use mostro_core::ring_order::RingOrder;
@@ -557,8 +557,8 @@ pub async fn fetch_statements(
 
 /// The node `instance` runs on `network`, by its own published binding (66 hex), if the relays
 /// hold one. Only statements that verify count: signed by the instance's key and by the node
-/// they name. The newest decides, so a revocation ends an older binding. A relay can withhold
-/// the binding, but cannot point it at another node.
+/// they name. For each node the newest decides, so a revocation ends an older binding of that
+/// node. A relay can withhold the binding, but cannot point it at another node.
 pub async fn fetch_instance_node(
     instance: &PublicKey,
     network: Network,
@@ -571,33 +571,45 @@ pub async fn fetch_instance_node(
     let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
     client.shutdown().await;
     let events = fetched.map_err(|e| format!("fetch: {e}"))?;
+    let statements: Vec<_> = events
+        .iter()
+        .filter(|event| event.pubkey == *instance)
+        .filter_map(|event| SignedStatement::from_event(event).ok())
+        .collect();
     Ok(newest_instance_node(
-        events
-            .iter()
-            .filter(|event| event.pubkey == *instance)
-            .filter_map(|event| SignedStatement::from_event(event).ok()),
+        &statements,
         instance,
         network,
+        Timestamp::now().as_secs(),
     ))
 }
 
-/// The node the newest of `statements` binds to `instance` on `network`; none if that newest
-/// statement is a revocation. Of one second a revocation wins, then the greater node key, so the
-/// order in which relays answer does not matter.
+/// The node that `statements` bind to `instance` on `network` at `now` (unix seconds). For each node
+/// its own newest statement decides ([`latest_for_node`]), so an instance that moved and revoked its
+/// old node has the new one. Of several nodes it is the one bound last, and of one second the one
+/// with the greater key, so the order in which relays answer does not matter.
 fn newest_instance_node(
-    statements: impl Iterator<Item = SignedStatement>,
+    statements: &[SignedStatement],
     instance: &PublicKey,
     network: Network,
+    now: u64,
 ) -> Option<String> {
     let instance = instance.to_hex();
-    statements
-        .map(|signed| signed.statement)
-        .filter(|statement| statement.nostr_pubkey == instance && statement.network == network)
-        .max_by_key(|statement| {
-            let revokes = statement.action == BindingAction::Revoke;
-            (statement.created_at, revokes, statement.node_pubkey)
+    let mut nodes: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for signed in statements {
+        let of_node = nodes.entry(signed.statement.node_pubkey).or_default();
+        of_node.push(signed);
+    }
+    nodes
+        .iter()
+        .filter_map(|(node, said)| latest_for_node(node, said.iter().copied(), now))
+        .map(|signed| &signed.statement)
+        .filter(|statement| {
+            statement.action == BindingAction::Bind
+                && statement.nostr_pubkey == instance
+                && statement.network == network
         })
-        .filter(|statement| statement.action == BindingAction::Bind)
+        .max_by_key(|statement| (statement.created_at, statement.node_pubkey))
         .map(|statement| statement.node_pubkey.to_string())
 }
 
@@ -1630,45 +1642,55 @@ mod tests {
     #[test]
     fn the_instances_node_is_the_one_its_newest_binding_names() {
         let instance = Keys::generate();
-        let statements = |events: &[Event]| {
-            events
-                .iter()
-                .map(|event| SignedStatement::from_event(event).expect("verifies"))
-                .collect::<Vec<_>>()
-                .into_iter()
+        let now = 1_000;
+        let read = |events: &[Event]| -> Vec<_> {
+            let read = events.iter().map(SignedStatement::from_event);
+            read.map(|signed| signed.expect("verifies")).collect()
         };
         let node = |n: u8| node_key(n).1.to_string();
+        // The same in whatever order the relays return them.
         let pick = |events: &[Event]| {
-            newest_instance_node(statements(events), &instance.public_key(), Network::Regtest)
+            let mut read = read(events);
+            let on = Network::Regtest;
+            let found = newest_instance_node(&read, &instance.public_key(), on, now);
+            read.reverse();
+            let other_way = newest_instance_node(&read, &instance.public_key(), on, now);
+            assert_eq!(found, other_way);
+            found
         };
         assert_eq!(pick(&[]), None);
         let first = binding(&instance, 1, Action::Bind, 100);
         assert_eq!(pick(std::slice::from_ref(&first)), Some(node(1)));
-        // A newer binding wins, whatever order the relays return them in.
+        // A newer binding wins.
         let moved = binding(&instance, 2, Action::Bind, 300);
-        assert_eq!(pick(&[moved.clone(), first.clone()]), Some(node(2)));
         assert_eq!(pick(&[first.clone(), moved.clone()]), Some(node(2)));
-        // A newer revocation leaves the instance without a node.
-        let revoked = binding(&instance, 2, Action::Revoke, 400);
-        assert_eq!(pick(&[first.clone(), moved, revoked]), None);
-        // Of one second, a revocation wins, and two bindings give one answer in either order.
-        let same = [Action::Bind, Action::Revoke].map(|action| binding(&instance, 2, action, 300));
-        assert_eq!(pick(&same), None);
-        assert_eq!(pick(&[same[1].clone(), same[0].clone()]), None);
+        // A revocation leaves the instance without that node, also one of the same second. Another
+        // node that is still bound to it is its node then: relays keep only the newest event of
+        // each node, so what the revoked one was bound for, and when, does not show.
+        for at in [300, 400] {
+            let revoked = binding(&instance, 2, Action::Revoke, at);
+            assert_eq!(pick(&[moved.clone(), revoked.clone()]), None);
+            assert_eq!(pick(std::slice::from_ref(&revoked)), None);
+            assert_eq!(pick(&[first.clone(), revoked]), Some(node(1)));
+        }
+        // So an instance that moved and revoked its old node, then or later, has the new one.
+        for at in [300, 400] {
+            let left = binding(&instance, 1, Action::Revoke, at);
+            assert_eq!(pick(&[moved.clone(), left]), Some(node(2)));
+        }
+        // Of one second two nodes give one answer.
         let two = [1, 2].map(|n| binding(&instance, n, Action::Bind, 300));
         assert_eq!(pick(&two), Some(node(1).max(node(2))));
-        assert_eq!(pick(&two), pick(&[two[1].clone(), two[0].clone()]));
-        // Someone else's binding and another network's do not count.
+        // Someone else's binding does not count, nor one too far ahead of our clock.
         let other = binding(&Keys::generate(), 3, Action::Bind, 900);
         assert_eq!(pick(&[first.clone(), other]), Some(node(1)));
-        assert_eq!(
-            newest_instance_node(
-                statements(&[first]),
-                &instance.public_key(),
-                Network::Signet
-            ),
-            None
-        );
+        let ahead = |secs| binding(&instance, 3, Action::Bind, now + secs);
+        assert_eq!(pick(&[first.clone(), ahead(601)]), Some(node(1)));
+        assert_eq!(pick(&[first.clone(), ahead(600)]), Some(node(3)));
+        // Nor another network's.
+        let on = Network::Signet;
+        let found = newest_instance_node(&read(&[first]), &instance.public_key(), on, now);
+        assert_eq!(found, None);
     }
 
     /// An info event (kind 38385) signed by `keys` at `at`, with `tags` as `[name, value]`.
