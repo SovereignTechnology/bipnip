@@ -142,7 +142,7 @@ log "fund alice (payer of run 1), erin (payer of run 2), bob (the lease's seller
 $BCLI -rpcwallet=miner sendtoaddress "$(ldkw dave address)" 1 >/dev/null
 $BCLI -rpcwallet=miner sendtoaddress "$(lnc alice newaddress p2wkh | jget address)" 5 >/dev/null
 $BCLI -rpcwallet=miner sendtoaddress "$(lnc bob newaddress p2wkh | jget address)" 5 >/dev/null
-$BCLI -rpcwallet=miner sendtoaddress "$(ldkw erin address)" 5 >/dev/null
+for sum in 5 1; do $BCLI -rpcwallet=miner sendtoaddress "$(ldkw erin address)" "$sum" >/dev/null; done  # two coins: it opens a second channel beside an unconfirmed one
 $BCLI generatetoaddress 6 "$MADDR" >/dev/null
 lnd_funded() { [ "$(lnc "$1" walletbalance | jget confirmed_balance)" -gt 0 ]; }
 ldk_funded() { [ "$(ldkw "$1" spendable)" -gt 0 ]; }
