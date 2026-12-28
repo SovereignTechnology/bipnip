@@ -580,10 +580,11 @@ pub async fn fetch_statements(
 ///
 /// What the instance's key published says which nodes those may be. Each is then read as it is
 /// right before a payment ([`crate::payee`]): everything that names it, and what the instance's key
-/// published of it. A run keeps the node it starts with, so a payment to one that no longer stands
-/// would wait for good. An error when a relay that answers does not give all it holds: no payment
-/// would go out then either, and an older node may not stand in for the one in the rest. A relay
-/// that gives nothing at all is left out, as it is before a payment.
+/// published. A run keeps the node it starts with, so a payment to one that no longer stands would
+/// wait until it is bound to the instance again. An error when a relay that answers does not give
+/// all it holds: no payment would go out then either, and an older node may not stand in for the
+/// one in the rest. A relay that gives nothing at all is left out, as it is before a payment. One
+/// that only missed the first question tells of a newer node when it is asked about an older one.
 ///
 /// The relays are those of `hub`, a client already connected, or `relays` when there is none.
 pub async fn fetch_instance_node(
@@ -666,6 +667,7 @@ async fn standing_node(
         }
         let found = found.statements(now());
         let shown = named && stands(&found);
+        // It may name a node that was bound later.
         said.extend(found);
         if stands(&said) {
             return if shown {
@@ -1879,9 +1881,15 @@ mod tests {
         half(found(vec![then(0, Way::BreaksOff), holds(1, 100)]).await, 0);
         let both = vec![then(ALL, Way::Refuses), holds(1, 100)];
         assert_eq!(found(both).await, node(2));
-        // One that gives nothing at all is left out, as it is before a payment.
-        let left_out = vec![then(0, Way::Refuses), holds(1, 100)];
-        assert_eq!(found(left_out).await, node(1));
+        // One that gave nothing at first tells of the newer node when it is asked about the older.
+        let late = vec![then(0, Way::Refuses), holds(1, 100)];
+        assert_eq!(found(late).await, node(2));
+        // One that never gives anything is left out, as it is before a payment.
+        let mute = Fake {
+            ways: vec![Way::Refuses],
+            ..holds(2, 200)
+        };
+        assert_eq!(found(vec![mute, holds(1, 100)]).await, node(1));
         // One that finds nothing by the node's name could miss a revocation as well, until another
         // shows the binding.
         let unnamed = || Fake {
