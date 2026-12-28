@@ -106,7 +106,8 @@ longer listed.
 Go back to an older agent only when every run that `lease.list` and `ring.list` show is `finished` or
 `watching`, none is `halted`, their `refused` lists (files the agent could not load) are empty, and no ring is
 still owed a bond (its `owed_bond` is `owed` or `claimed`; until its outcome is published such a ring counts
-as `watching`). `under_way` alone does not tell: it is also false for a run whose instance is not in the
+as `watching`). Ask on `agent.sock`: a paired page always gets an empty `refused` list, whatever the agent
+could not load. `under_way` alone does not tell: it is also false for a run whose instance is not in the
 configuration any more, or could not be read yet. An older agent refuses the file of a run that holds
 something it does not know yet: it leaves that file as it is, does not step that run, and does not know which
 channel belongs to it.
