@@ -44,15 +44,13 @@ const MIN_PAGE_CAP: usize = 100;
 /// first. An instance runs one node; the others are those it has moved away from.
 const MAX_INSTANCE_NODES: usize = 5;
 
-/// How long the lookup of an instance's node may take: no longer than to connect and to ask one
-/// question. The daemon looks at no run meanwhile, and a payment of another run may be on its last
-/// try ([`crate::payee`]), two minutes before its invoice expires.
-const NODE_TIMEOUT: Duration = Duration::from_secs(2 * RELAY_TIMEOUT.as_secs());
+/// How long the lookup of an instance's node may take over relays that are connected. The daemon
+/// looks at no run meanwhile, and a payment of another run may be on its last try
+/// ([`crate::payee`]), two minutes before its invoice expires.
+const NODE_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// How long that lookup waits for an answer about what the instance's key published. A relay that
-/// never answers is waited for once more when a node is looked at, for [`RELAY_TIMEOUT`], and that
-/// must leave time for the others. One that is only slow is asked again then.
-const NODE_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Why a request that got no answer in time ended.
+const TIMED_OUT: &str = "timed out";
 
 /// What one paged read brought back.
 #[derive(Debug, Default)]
@@ -69,6 +67,8 @@ pub struct Paged {
     /// left out, as an unreachable relay always was: what it holds is not in the read either
     /// way, and the offer's grace after its expiry is what covers an answer only it holds.
     pub complete: bool,
+    /// Of the relays left out, those that let the time run out.
+    silent: Vec<String>,
 }
 
 /// How one request to one relay ended.
@@ -206,7 +206,7 @@ where
     };
     let end = tokio::time::timeout(limit, collect)
         .await
-        .unwrap_or_else(|_| PageEnd::Cut("timed out".into()));
+        .unwrap_or_else(|_| PageEnd::Cut(TIMED_OUT.into()));
     Page {
         events: page.events,
         end,
@@ -239,7 +239,7 @@ async fn read_page(relay: &Relay, filter: Filter, max_events: usize, limit: Dura
         Err(_) => {
             return Page {
                 events: Vec::new(),
-                end: PageEnd::Cut("timed out".into()),
+                end: PageEnd::Cut(TIMED_OUT.into()),
                 strayed: false,
             };
         }
@@ -357,17 +357,6 @@ pub async fn fetch_paged(
     page: usize,
     max_pages: usize,
 ) -> Result<Paged, String> {
-    fetch_paged_within(RELAY_TIMEOUT, client, filter, page, max_pages).await
-}
-
-/// [`fetch_paged`], which waits for each page as long as `limit`.
-async fn fetch_paged_within(
-    limit: Duration,
-    client: &Client,
-    filter: Filter,
-    page: usize,
-    max_pages: usize,
-) -> Result<Paged, String> {
     let relays = client.relays().await;
     if relays.is_empty() {
         return Err("no relays".into());
@@ -377,7 +366,7 @@ async fn fetch_paged_within(
         let filter = filter.clone();
         reads.spawn(async move {
             let read = read_relay(&filter, page, max_pages, |one| {
-                read_page(&relay, one, page, limit)
+                read_page(&relay, one, page, RELAY_TIMEOUT)
             })
             .await;
             (index, url, read)
@@ -472,6 +461,7 @@ fn merge_reads(
     let mut paged = Paged {
         events: Vec::new(),
         complete: true,
+        silent: Vec::new(),
     };
     let mut seen = HashSet::new();
     let mut answered = 0usize;
@@ -482,6 +472,9 @@ fn merge_reads(
         }
         if !read.answered {
             // Unreachable this round: left out (see `Paged::complete`).
+            if read.error.as_deref() == Some(TIMED_OUT) {
+                paged.silent.push(url);
+            }
             continue;
         }
         answered += 1;
@@ -600,7 +593,9 @@ pub async fn fetch_statements(
 /// wait until it is bound to the instance again. An error when a relay that answers does not give
 /// all it holds: no payment would go out then either, and an older node may not stand in for the
 /// one in the rest. A relay that gives nothing at all is left out, as it is before a payment. One
-/// that only missed the first question tells of a newer node when it is asked about an older one.
+/// that only refused the first question tells of a newer node when it is asked about an older one.
+/// One that let it time out is not asked again: to wait for it at each node would take all the time
+/// there is.
 ///
 /// The relays are those of `hub`, a client already connected, or `relays` when there is none.
 pub async fn fetch_instance_node(
@@ -612,7 +607,7 @@ pub async fn fetch_instance_node(
     instance_node_within(NODE_TIMEOUT, instance, network, relays, hub).await
 }
 
-/// [`fetch_instance_node`], which may take as long as `limit`.
+/// [`fetch_instance_node`], which may take as long as `limit` once it is connected.
 async fn instance_node_within(
     limit: Duration,
     instance: &PublicKey,
@@ -620,29 +615,29 @@ async fn instance_node_within(
     relays: &[String],
     hub: Option<&Client>,
 ) -> Result<Option<String>, String> {
-    let deadline = Instant::now() + limit;
     let half =
         |why: &str| format!("the statements of the instance's node could not all be read ({why})");
     let late = |_| half("it took too long");
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_NODE_BINDING))
         .author(*instance);
-    let published = async |client: &Client| {
-        let filter = filter.clone();
-        let read = fetch_paged_within(NODE_LIST_TIMEOUT, client, filter, PAGE_EVENTS, MAX_PAGES);
-        let read = timeout_at(deadline, read).await.map_err(late)?;
-        read.map_err(|why| half(&why))
+    let client = match hub {
+        Some(hub) => hub.clone(),
+        None => connected(relays).await?,
     };
-    // A look needs only to know the relays: it has connections of its own.
-    let (read, client) = match hub {
-        Some(hub) => (published(hub).await?, hub.clone()),
-        None => {
-            let client = connected(relays).await?;
-            let read = published(&client).await;
-            client.shutdown().await;
-            (read?, knowing(relays).await?)
-        }
-    };
+    let deadline = Instant::now() + limit;
+    let published = fetch_paged(&client, filter, PAGE_EVENTS, MAX_PAGES);
+    let read = timeout_at(deadline, published).await;
+    let mut asked: Vec<String> = client
+        .relays()
+        .await
+        .keys()
+        .map(|r| r.to_string())
+        .collect();
+    if hub.is_none() {
+        client.shutdown().await;
+    }
+    let read = read.map_err(late)?.map_err(|why| half(&why))?;
     if !read.complete {
         return Err(half("a relay did not give all that its key published"));
     }
@@ -652,6 +647,9 @@ async fn instance_node_within(
         .filter(|event| event.pubkey == *instance)
         .filter_map(|event| SignedStatement::from_event(event).ok())
         .collect();
+    // A look needs only to know the relays: it has connections of its own.
+    asked.retain(|relay| !read.silent.contains(relay));
+    let client = knowing(&asked).await?;
     timeout_at(deadline, standing_node(&client, said, instance, network))
         .await
         .map_err(late)?
@@ -1523,6 +1521,7 @@ mod tests {
             Ok(Paged {
                 events: vec![answer.clone()],
                 complete,
+                silent: Vec::new(),
             })
         };
         let mail = InstanceMail::from([
@@ -1921,27 +1920,50 @@ mod tests {
         assert_eq!(found(vec![slow(1)]).await, node(2));
     }
 
-    /// A relay can take a connection and then never answer. It is waited for twice, and the others
-    /// must still have their time: a start that needs the node would fail for as long as it is so.
+    /// A relay can take a connection and then say nothing, or not even finish the handshake. It is
+    /// waited for once, not again at each node, so the others still have their time: every start
+    /// that needs the node would fail for as long as that relay is so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_that_never_answers_leaves_time_for_the_others() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let url = format!("ws://{}", silent.local_addr().expect("address"));
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((stream, _)) = silent.accept().await {
-                open.push(tokio_tungstenite::accept_async(stream).await);
-            }
-        });
+        let silent = async |shakes_hands: bool| {
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            let listener = bound.expect("bind");
+            let url = format!("ws://{}", listener.local_addr().expect("address"));
+            tokio::spawn(async move {
+                let (mut open, mut raw) = (Vec::new(), Vec::new());
+                while let Ok((stream, _)) = listener.accept().await {
+                    if shakes_hands {
+                        open.push(tokio_tungstenite::accept_async(stream).await);
+                    } else {
+                        raw.push(stream);
+                    }
+                }
+            });
+            url
+        };
         let instance = Keys::generate();
-        let bound = binding(&instance, 1, Action::Bind, 100);
-        let other = Fake::holding(vec![(100, bound.as_json())]);
-        let relays = [url, other.run().await];
         let key = instance.public_key();
-        let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
-        assert_eq!(found, Ok(Some(node_key(1).1.to_string())));
+        let bound = binding(&instance, 1, Action::Bind, 100);
+        let holds = || Fake::holding(vec![(100, bound.as_json())]);
+        let mute = [silent(true).await, holds().run().await];
+        let shut = [silent(false).await, holds().run().await];
+        // A hub keeps its connection open beside those of a look.
+        let relay = MockRelay::run().await.expect("relay");
+        let url = relay.url().await.to_string();
+        let sent = publish(&bound, std::slice::from_ref(&url)).await;
+        sent.expect("publish");
+        let hub = connected(&[silent(true).await, url]).await;
+        let hub = hub.expect("connected");
+        let find = |relays, hub| fetch_instance_node(&key, Network::Regtest, relays, hub);
+        let node = Ok(Some(node_key(1).1.to_string()));
+        let (mute, shut, by_hub) = tokio::join!(
+            find(&mute[..], None),
+            find(&shut[..], None),
+            find(&[][..], Some(&hub)),
+        );
+        assert_eq!(mute, node, "it says nothing");
+        assert_eq!(shut, node, "it does not finish the handshake");
+        assert_eq!(by_hub, node, "over connections that are open already");
     }
 
     /// Nodes cost nothing to make, so an instance's key can name any number of them.
