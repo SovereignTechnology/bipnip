@@ -38,7 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `net` and `io-util` for the daemon's unix socket, `sync` for its queues.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
-toml = "0.8"
+toml = "1.2"
 # bipnip-core main (#14, mostro-core 0.17.5 merged): Mostro's protocol types and transport, the
 # node binding, and leases and rings (terms, messages, order events).
 mostro-core = { git = "https://github.com/SovereignTechnology/bipnip-core", rev = "58de24af38e3fc0aaf0cb6c81b6f54d06d7719e9" }
