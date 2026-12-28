@@ -85,10 +85,11 @@ the end of the next section):
 ## Resolution and revocation
 
 The node key is the authority over its bindings. Among the valid events for one node, the statement with
-the greatest `created_at` decides; at equal `created_at` a `revoke` wins over a `bind`. Clients MUST ignore
-statements dated more than 600 seconds ahead of their own clock: otherwise a statement dated far in the
-future would outrank every later revocation. A node binds one
-Nostr key at a time: a newer `bind` to another key replaces the older one.
+the greatest `created_at` decides; at equal `created_at` a `revoke` wins over a `bind`, and between two
+`bind`s the greater `nostr-pubkey` wins, then the greater `network`, both compared as text. Clients MUST
+ignore statements dated more than 600 seconds ahead of their own clock: otherwise a statement dated far in
+the future would outrank every later revocation. A node binds one Nostr key at a time: a newer `bind` to
+another key replaces the older one.
 
 To revoke, the node signs a `revoke` statement and the Nostr key publishes it under the same `d`. Because
 the node signature is checked, a party holding only a stolen Nostr key cannot publish a revocation of a

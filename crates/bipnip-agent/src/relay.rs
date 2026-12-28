@@ -582,7 +582,8 @@ pub async fn fetch_instance_node(
 }
 
 /// The node the newest of `statements` binds to `instance` on `network`; none if that newest
-/// statement is a revocation.
+/// statement is a revocation. Of one second a revocation wins, then the greater node key, so the
+/// order in which relays answer does not matter.
 fn newest_instance_node(
     statements: impl Iterator<Item = SignedStatement>,
     instance: &PublicKey,
@@ -592,7 +593,10 @@ fn newest_instance_node(
     statements
         .map(|signed| signed.statement)
         .filter(|statement| statement.nostr_pubkey == instance && statement.network == network)
-        .max_by_key(|statement| statement.created_at)
+        .max_by_key(|statement| {
+            let revokes = statement.action == BindingAction::Revoke;
+            (statement.created_at, revokes, statement.node_pubkey)
+        })
         .filter(|statement| statement.action == BindingAction::Bind)
         .map(|statement| statement.node_pubkey.to_string())
 }
