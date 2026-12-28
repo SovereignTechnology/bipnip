@@ -107,7 +107,8 @@ pub(crate) async fn instance_node_for(
              (policy.max_bond_sat in the config)"
         ));
     }
-    let node = relay::fetch_instance_node(&instance.pubkey, config.network, &config.relays)
+    let (key, relays) = (&instance.pubkey, &config.relays);
+    let node = relay::fetch_instance_node(key, config.network, relays, session.hub)
         .await?
         .ok_or("the relays hold no standing binding of the instance's node, so a bond cannot be checked")?;
     Ok(Some(node))

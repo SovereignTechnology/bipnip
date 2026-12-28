@@ -19,6 +19,7 @@ use nostr_sdk::prelude::{
     Relay, RelayMessage, RelayNotification, RelayStatus, ReqExitPolicy, StreamExt,
     SubscribeAutoCloseOptions, SubscriptionId, Timestamp,
 };
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
@@ -42,6 +43,11 @@ const MIN_PAGE_CAP: usize = 100;
 /// How many nodes of one instance are looked at to find the one that still stands, the last bound
 /// first. An instance runs one node; the others are those it has moved away from.
 const MAX_INSTANCE_NODES: usize = 5;
+
+/// How long the lookup of an instance's node may take. The daemon looks at no run meanwhile, and a
+/// payment of another run may be on its last try ([`crate::payee`]), two minutes before its invoice
+/// expires.
+const NODE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What one paged read brought back.
 #[derive(Debug, Default)]
@@ -574,31 +580,76 @@ pub async fn fetch_statements(
 ///
 /// What the instance's key published says which nodes those may be. Each is then read as it is
 /// right before a payment ([`crate::payee`]): everything that names it, and what the instance's key
-/// published of it. A run keeps the node it starts with, so one that was revoked under another key
-/// would never be paid. An error when a node cannot be read to the end: no payment would go out
-/// then either, and an older node may not stand in for it.
+/// published of it. A run keeps the node it starts with, so a payment to one that no longer stands
+/// would wait for good. An error when a relay that answers does not give all it holds: no payment
+/// would go out then either, and an older node may not stand in for the one in the rest. A relay
+/// that gives nothing at all is left out, as it is before a payment.
+///
+/// The relays are those of `hub`, a client already connected, or `relays` when there is none.
 pub async fn fetch_instance_node(
     instance: &PublicKey,
     network: Network,
     relays: &[String],
+    hub: Option<&Client>,
 ) -> Result<Option<String>, String> {
-    let client = connected(relays).await?;
+    instance_node_within(NODE_TIMEOUT, instance, network, relays, hub).await
+}
+
+/// [`fetch_instance_node`], which may take as long as `limit`.
+async fn instance_node_within(
+    limit: Duration,
+    instance: &PublicKey,
+    network: Network,
+    relays: &[String],
+    hub: Option<&Client>,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + limit;
+    let half =
+        |why: &str| format!("the statements of the instance's node could not all be read ({why})");
+    let late = |_| half("it took too long");
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_NODE_BINDING))
         .author(*instance);
-    let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
-    client.shutdown().await;
-    let events = fetched.map_err(|e| format!("fetch: {e}"))?;
-    let mut said: Vec<_> = events
+    let published = async |client: &Client| {
+        let read = fetch_paged(client, filter.clone(), PAGE_EVENTS, MAX_PAGES);
+        let read = timeout_at(deadline, read).await.map_err(late)?;
+        read.map_err(|why| half(&why))
+    };
+    // A look needs only to know the relays: it has connections of its own.
+    let (read, client) = match hub {
+        Some(hub) => (published(hub).await?, hub.clone()),
+        None => {
+            let client = connected(relays).await?;
+            let read = published(&client).await;
+            client.shutdown().await;
+            (read?, knowing(relays).await?)
+        }
+    };
+    if !read.complete {
+        return Err(half("a relay did not give all that its key published"));
+    }
+    let said = read
+        .events
         .iter()
         .filter(|event| event.pubkey == *instance)
         .filter_map(|event| SignedStatement::from_event(event).ok())
         .collect();
-    // A look has connections of its own.
-    let client = knowing(relays).await?;
+    timeout_at(deadline, standing_node(&client, said, instance, network))
+        .await
+        .map_err(late)?
+        .map_err(|why| half(&why))
+}
+
+/// Of the nodes that `said`, which `instance`'s key published, binds to it on `network`, the one
+/// bound last that still stands when the relays of `client` are asked for all there is about it.
+/// An error, when that cannot be told, says why.
+async fn standing_node(
+    client: &Client,
+    mut said: Vec<SignedStatement>,
+    instance: &PublicKey,
+    network: Network,
+) -> Result<Option<String>, String> {
     let now = || Timestamp::now().as_secs();
-    let half =
-        |why: &str| format!("the statements of the instance's node could not all be read ({why})");
     for _ in 0..MAX_INSTANCE_NODES {
         let Some(node) = newest_instance_node(&said, instance, network, now()) else {
             return Ok(None);
@@ -606,23 +657,25 @@ pub async fn fetch_instance_node(
         let stands = |said: &[SignedStatement]| {
             newest_instance_node(said, instance, network, now()).as_ref() == Some(&node)
         };
-        let (look, found) = Look::at(&client, &node).await.map_err(|why| half(&why))?;
+        let (look, found) = Look::at(client, &node).await?;
+        // Where a search by the node's name misses the binding, it may miss a revocation as well.
+        let named = stands(&found.statements(now()));
         let found = Found::all([found, look.by(&[*instance]).await]);
-        if let Some(why) = &found.missing {
-            return Err(half(why));
+        if let Some(why) = found.missing {
+            return Err(why);
         }
         let found = found.statements(now());
-        let listed = stands(&found);
+        let shown = named && stands(&found);
         said.extend(found);
         if stands(&said) {
-            return if listed {
+            return if shown {
                 Ok(Some(node))
             } else {
-                Err(half("the relays that answered do not hold its binding"))
+                Err("the relays do not show its binding when asked for the node".into())
             };
         }
     }
-    Err("the instance's newest bindings are all of nodes that no longer stand by them".into())
+    Err("it was bound to too many nodes that it is not bound to any more".into())
 }
 
 /// The node that `statements` bind to `instance` on `network` at `now` (unix seconds). For each node
@@ -1750,7 +1803,14 @@ mod tests {
         let (instance, other) = (Keys::generate(), Keys::generate());
         let key = instance.public_key();
         let node = |n: u8| Some(node_key(n).1.to_string());
-        let found = || fetch_instance_node(&key, Network::Regtest, &relays);
+        // The same over a connection that is there already.
+        let hub = connected(&relays).await.expect("connect");
+        let found = async || {
+            let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
+            let shared = fetch_instance_node(&key, Network::Regtest, &[], Some(&hub)).await;
+            assert_eq!(found, shared);
+            found
+        };
         assert_eq!(found().await, Ok(None));
         let steps = [
             (binding(&instance, 1, Action::Bind, 100), node(1)),
@@ -1773,8 +1833,9 @@ mod tests {
             publish(&event, &relays).await.expect("publish");
             assert_eq!(found().await, Ok(now), "after {}", event.created_at);
         }
-        let network = Network::Signet;
-        assert_eq!(fetch_instance_node(&key, network, &relays).await, Ok(None));
+        hub.shutdown().await;
+        let none = fetch_instance_node(&key, Network::Regtest, &[], None).await;
+        assert!(none.is_err());
     }
 
     /// The instance's node is one that a payment would go to now, or none is given. An older node
@@ -1788,37 +1849,54 @@ mod tests {
             Fake::holding(vec![(at, event.as_json())])
         };
         let node = |n: u8| Ok(Some(node_key(n).1.to_string()));
-        let found = async |fakes: Vec<Fake>| {
+        let within = async |limit, fakes: Vec<Fake>| {
             let mut relays = Vec::new();
             for fake in fakes {
                 relays.push(fake.run().await);
             }
-            fetch_instance_node(&key, Network::Regtest, &relays).await
+            instance_node_within(limit, &key, Network::Regtest, &relays, None).await
         };
-        let half = |found: Result<Option<String>, String>| {
+        let found = async |fakes| within(NODE_TIMEOUT, fakes).await;
+        let half = |found: Result<Option<String>, String>, n: usize| {
             let why = found.expect_err("no node");
-            assert!(why.contains("could not all be read"), "{why}");
+            assert!(why.contains("could not all be read"), "{n}: {why}");
         };
-        // The first answer is to what the instance published. The rest is about the node.
-        let then = |way| Fake {
-            ways: vec![Way::Well, way],
+        // A relay that answers so many requests, and the next one in this `way`: two for what the
+        // instance published, three for all that names the node, two for what was published of it.
+        const ALL: usize = 7;
+        let then = |n, way| Fake {
+            ways: [vec![Way::Well; n], vec![way, Way::Well]].concat(),
             ..holds(2, 200)
         };
-        assert_eq!(found(vec![then(Way::Well)]).await, node(2));
-        // The relay gives nothing any more, or not all.
-        half(found(vec![then(Way::Refuses)]).await);
-        half(found(vec![then(Way::BreaksOff)]).await);
+        for n in 0..ALL {
+            half(found(vec![then(n, Way::Refuses)]).await, n);
+        }
+        assert_eq!(found(vec![then(ALL, Way::Refuses)]).await, node(2));
         // Another relay still answers, and knows only the node before.
-        assert_eq!(found(vec![then(Way::Well), holds(1, 100)]).await, node(2));
-        half(found(vec![then(Way::Refuses), holds(1, 100)]).await);
-        half(found(vec![then(Way::BreaksOff), holds(1, 100)]).await);
-        // One that finds nothing by the node's name has it under the instance's key.
-        let finds = Finds::Nothing;
-        let unnamed = Fake {
-            finds,
+        for n in 1..ALL {
+            half(found(vec![then(n, Way::Refuses), holds(1, 100)]).await, n);
+        }
+        half(found(vec![then(0, Way::BreaksOff), holds(1, 100)]).await, 0);
+        let both = vec![then(ALL, Way::Refuses), holds(1, 100)];
+        assert_eq!(found(both).await, node(2));
+        // One that gives nothing at all is left out, as it is before a payment.
+        let left_out = vec![then(0, Way::Refuses), holds(1, 100)];
+        assert_eq!(found(left_out).await, node(1));
+        // One that finds nothing by the node's name could miss a revocation as well, until another
+        // shows the binding.
+        let unnamed = || Fake {
+            finds: Finds::Nothing,
             ..holds(2, 200)
         };
-        assert_eq!(found(vec![unnamed]).await, node(2));
+        half(found(vec![unnamed()]).await, 0);
+        assert_eq!(found(vec![unnamed(), holds(2, 200)]).await, node(2));
+        // It takes no longer than it may.
+        let slow = |secs| Fake {
+            slow: Duration::from_secs(secs),
+            ..holds(2, 200)
+        };
+        half(within(Duration::from_secs(2), vec![slow(5)]).await, 0);
+        assert_eq!(found(vec![slow(1)]).await, node(2));
     }
 
     /// Nodes cost nothing to make, so an instance's key can name any number of them.
@@ -1837,10 +1915,10 @@ mod tests {
         for n in 3..=most + 1 {
             publish(&revoked(n), &relays).await.expect("publish");
         }
-        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
         assert_eq!(found, Ok(Some(node_key(2).1.to_string())));
         publish(&revoked(2), &relays).await.expect("publish");
-        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        let found = fetch_instance_node(&key, Network::Regtest, &relays, None).await;
         assert!(found.is_err(), "{found:?}");
     }
 

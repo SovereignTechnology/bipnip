@@ -78,8 +78,11 @@ after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lea
   node's signature alone, also in an event that has expired or is not valid: a relay may hold nothing
   better.
 - **A run with a bond reads the instance's node in this way when it starts, too.** It keeps the node it starts
-  with, so a node that was revoked under another key, or bound to another since, would never be paid. When
-  the node cannot be read to the end, the run does not start; an older node of the instance does not stand in.
+  with, so with one that was revoked under another key, or bound to another since, it would wait until that
+  node is bound to the instance again. When a relay that answers does not give all it holds, or none shows the
+  binding by the node's name, the run does not start, and an older node of the instance does not stand in. A
+  relay that gives nothing at all is left out here as well, so one that alone holds the newest binding is
+  missed.
 - **When no relay answers, or one that does cannot be read to the end, the payment waits.** Paying anyway
   would let whoever can cut the agent off from its relays, or flood one of them, hide a revocation. The
   relays are asked again after 30 seconds, and then after twice as long each time, up to ten minutes, and
