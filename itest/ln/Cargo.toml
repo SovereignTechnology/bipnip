@@ -35,8 +35,8 @@ path = "src/key.rs"
 nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 bipnip-ln = { path = "../../crates/bipnip-ln", features = ["lnd", "ldk", "cln"] }
 bipnip-agent = { path = "../../crates/bipnip-agent", features = ["lnd", "ldk", "cln"] }
-# bipnip-core main (#10): the same revision the agent uses.
-mostro-core = { git = "https://github.com/SovereignTechnology/bipnip-core", rev = "ce20878c2a65ffde4f66a52000c5d5182dad0a70" }
+# bipnip-core main (#14): the same revision the agent uses.
+mostro-core = { git = "https://github.com/SovereignTechnology/bipnip-core", rev = "58de24af38e3fc0aaf0cb6c81b6f54d06d7719e9" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
 # For `ldk-wallet` only: the harness asks an LDK Server for an address to fund. The same revision
 # bipnip-ln's `ldk` feature uses.

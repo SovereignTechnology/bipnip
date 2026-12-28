@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mostro_core::lease_order::{KIND_LEASE_ORDER, LeaseOrder};
 use mostro_core::node_binding::{
-    Action as BindingAction, KIND_NODE_BINDING, Network, SignedStatement,
+    Action as BindingAction, KIND_NODE_BINDING, Network, SignedStatement, latest_for_node,
 };
 use mostro_core::prelude::NOSTR_INFO_EVENT_KIND;
 use mostro_core::ring_order::RingOrder;
@@ -19,9 +19,11 @@ use nostr_sdk::prelude::{
     Relay, RelayMessage, RelayNotification, RelayStatus, ReqExitPolicy, StreamExt,
     SubscribeAutoCloseOptions, SubscriptionId, Timestamp,
 };
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
+use crate::statements::{CONNECT_TIMEOUT, Found, Look};
 
 /// How long to wait for relays to connect, accept an event or answer a query.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -38,6 +40,18 @@ pub const MAX_PAGES: usize = 8;
 /// of a flooded second without the read saying so. Relays cap pages in the hundreds.
 const MIN_PAGE_CAP: usize = 100;
 
+/// How many nodes of one instance are looked at to find the one that still stands, the last bound
+/// first. An instance runs one node; the others are those it has moved away from.
+const MAX_INSTANCE_NODES: usize = 5;
+
+/// How long the lookup of an instance's node may take. The daemon looks at no run meanwhile, and a
+/// payment of another run may be on its last try ([`crate::payee`]), two minutes before its invoice
+/// expires.
+const NODE_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Why a request that got no answer in time ended.
+const TIMED_OUT: &str = "timed out";
+
 /// What one paged read brought back.
 #[derive(Debug, Default)]
 pub struct Paged {
@@ -53,6 +67,8 @@ pub struct Paged {
     /// left out, as an unreachable relay always was: what it holds is not in the read either
     /// way, and the offer's grace after its expiry is what covers an answer only it holds.
     pub complete: bool,
+    /// Of the relays left out, those that let the time run out.
+    silent: Vec<String>,
 }
 
 /// How one request to one relay ended.
@@ -190,7 +206,7 @@ where
     };
     let end = tokio::time::timeout(limit, collect)
         .await
-        .unwrap_or_else(|_| PageEnd::Cut("timed out".into()));
+        .unwrap_or_else(|_| PageEnd::Cut(TIMED_OUT.into()));
     Page {
         events: page.events,
         end,
@@ -223,7 +239,7 @@ async fn read_page(relay: &Relay, filter: Filter, max_events: usize, limit: Dura
         Err(_) => {
             return Page {
                 events: Vec::new(),
-                end: PageEnd::Cut("timed out".into()),
+                end: PageEnd::Cut(TIMED_OUT.into()),
                 strayed: false,
             };
         }
@@ -445,6 +461,7 @@ fn merge_reads(
     let mut paged = Paged {
         events: Vec::new(),
         complete: true,
+        silent: Vec::new(),
     };
     let mut seen = HashSet::new();
     let mut answered = 0usize;
@@ -455,6 +472,9 @@ fn merge_reads(
         }
         if !read.answered {
             // Unreachable this round: left out (see `Paged::complete`).
+            if read.error.as_deref() == Some(TIMED_OUT) {
+                paged.silent.push(url);
+            }
             continue;
         }
         answered += 1;
@@ -490,8 +510,8 @@ pub struct PublishReport {
     pub failed: Vec<(String, String)>,
 }
 
-/// A client connected to `relays`, or an error when there are none.
-pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
+/// A client that knows `relays` and is not connected to them, or an error when there are none.
+async fn knowing(relays: &[String]) -> Result<Client, String> {
     if relays.is_empty() {
         return Err("no relays configured".into());
     }
@@ -502,6 +522,12 @@ pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
             .await
             .map_err(|e| format!("relay {url}: {e}"))?;
     }
+    Ok(client)
+}
+
+/// A client connected to `relays`, or an error when there are none.
+pub(crate) async fn connected(relays: &[String]) -> Result<Client, String> {
+    let client = knowing(relays).await?;
     client.connect().and_wait(RELAY_TIMEOUT).await;
     Ok(client)
 }
@@ -556,44 +582,146 @@ pub async fn fetch_statements(
 }
 
 /// The node `instance` runs on `network`, by its own published binding (66 hex), if the relays
-/// hold one. Only statements that verify count: signed by the instance's key and by the node
-/// they name. The newest decides, so a revocation ends an older binding. A relay can withhold
-/// the binding, but cannot point it at another node.
+/// hold one that still stands. Only statements that verify count: a binding is signed by the
+/// instance's key and by the node, a revocation by the node alone, whoever published it. For each
+/// node the newest decides, so a revocation ends an older binding of that node. A relay can
+/// withhold a statement, but cannot point the binding at another node.
+///
+/// What the instance's key published says which nodes those may be. Each is then read as it is
+/// right before a payment ([`crate::payee`]): everything that names it, and what the instance's key
+/// published. A run keeps the node it starts with, so a payment to one that no longer stands would
+/// wait until it is bound to the instance again. An error when a relay that answers does not give
+/// all it holds: no payment would go out then either, and an older node may not stand in for the
+/// one in the rest. A relay that gives nothing at all is left out, as it is before a payment. One
+/// that only refused the first question tells of a newer node when it is asked about an older one.
+/// One that let it time out is not asked again: to wait for it at each node would take all the time
+/// there is.
+///
+/// It makes its own connections, also in the daemon: one that is open for long may be dead already,
+/// and the relay behind it would be left out.
 pub async fn fetch_instance_node(
     instance: &PublicKey,
     network: Network,
     relays: &[String],
 ) -> Result<Option<String>, String> {
-    let client = connected(relays).await?;
+    instance_node_within(NODE_TIMEOUT, instance, network, relays).await
+}
+
+/// [`fetch_instance_node`], which may take as long as `limit`.
+async fn instance_node_within(
+    limit: Duration,
+    instance: &PublicKey,
+    network: Network,
+    relays: &[String],
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + limit;
+    let half =
+        |why: &str| format!("the statements of the instance's node could not all be read ({why})");
+    let late = |_| half("it took too long");
+    let client = knowing(relays).await?;
+    client.connect().and_wait(CONNECT_TIMEOUT).await;
+    let mut asked = Vec::new();
+    for (url, relay) in client.relays().await {
+        if relay.status().is_connected() {
+            asked.push(url.to_string());
+        } else {
+            // A question to it would wait for the connection.
+            client
+                .remove_relay(&url)
+                .await
+                .map_err(|e| format!("relay {url}: {e}"))?;
+        }
+    }
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_NODE_BINDING))
         .author(*instance);
-    let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
+    let published = fetch_paged(&client, filter, PAGE_EVENTS, MAX_PAGES);
+    let read = timeout_at(deadline, published).await;
     client.shutdown().await;
-    let events = fetched.map_err(|e| format!("fetch: {e}"))?;
-    Ok(newest_instance_node(
-        events
-            .iter()
-            .filter(|event| event.pubkey == *instance)
-            .filter_map(|event| SignedStatement::from_event(event).ok()),
-        instance,
-        network,
-    ))
+    if asked.is_empty() {
+        return Err(half("no relay could be reached"));
+    }
+    let read = read.map_err(late)?.map_err(|why| half(&why))?;
+    if !read.complete {
+        return Err(half("a relay did not give all that its key published"));
+    }
+    let said = read
+        .events
+        .iter()
+        .filter(|event| event.pubkey == *instance)
+        .filter_map(|event| SignedStatement::from_event(event).ok())
+        .collect();
+    // A look needs only to know the relays: it has connections of its own.
+    asked.retain(|relay| !read.silent.contains(relay));
+    let client = knowing(&asked).await?;
+    timeout_at(deadline, standing_node(&client, said, instance, network))
+        .await
+        .map_err(late)?
+        .map_err(|why| half(&why))
 }
 
-/// The node the newest of `statements` binds to `instance` on `network`; none if that newest
-/// statement is a revocation.
-fn newest_instance_node(
-    statements: impl Iterator<Item = SignedStatement>,
+/// Of the nodes that `said`, which `instance`'s key published, binds to it on `network`, the one
+/// bound last that still stands when the relays of `client` are asked for all there is about it.
+/// An error, when that cannot be told, says why.
+async fn standing_node(
+    client: &Client,
+    mut said: Vec<SignedStatement>,
     instance: &PublicKey,
     network: Network,
+) -> Result<Option<String>, String> {
+    let now = || Timestamp::now().as_secs();
+    for _ in 0..MAX_INSTANCE_NODES {
+        let Some(node) = newest_instance_node(&said, instance, network, now()) else {
+            return Ok(None);
+        };
+        let stands = |said: &[SignedStatement]| {
+            newest_instance_node(said, instance, network, now()).as_ref() == Some(&node)
+        };
+        let (look, walk) = Look::at(client, &node).await?;
+        let found = Found::all([walk.clone(), look.by(&[*instance]).await]);
+        if let Some(why) = found.missing {
+            return Err(why);
+        }
+        // It may name a node that was bound later.
+        said.extend(found.statements(now()));
+        if stands(&said) {
+            // Where a search by the node's name misses the binding, it may miss a revocation too.
+            return if stands(&walk.statements(now())) {
+                Ok(Some(node))
+            } else {
+                Err("the relays do not show its binding when asked for the node".into())
+            };
+        }
+    }
+    Err("it was bound to too many nodes that it is not bound to any more".into())
+}
+
+/// The node that `statements` bind to `instance` on `network` at `now` (unix seconds). For each node
+/// its own newest statement decides ([`latest_for_node`]), so an instance that moved and revoked its
+/// old node has the new one. Of several nodes it is the one bound last, and of one second the one
+/// with the greater key, so the order in which relays answer does not matter.
+fn newest_instance_node(
+    statements: &[SignedStatement],
+    instance: &PublicKey,
+    network: Network,
+    now: u64,
 ) -> Option<String> {
     let instance = instance.to_hex();
-    statements
-        .map(|signed| signed.statement)
-        .filter(|statement| statement.nostr_pubkey == instance && statement.network == network)
-        .max_by_key(|statement| statement.created_at)
-        .filter(|statement| statement.action == BindingAction::Bind)
+    let mut nodes: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for signed in statements {
+        let of_node = nodes.entry(signed.statement.node_pubkey).or_default();
+        of_node.push(signed);
+    }
+    nodes
+        .iter()
+        .filter_map(|(node, said)| latest_for_node(node, said.iter().copied(), now))
+        .map(|signed| &signed.statement)
+        .filter(|statement| {
+            statement.action == BindingAction::Bind
+                && statement.nostr_pubkey == instance
+                && statement.network == network
+        })
+        .max_by_key(|statement| (statement.created_at, statement.node_pubkey))
         .map(|statement| statement.node_pubkey.to_string())
 }
 
@@ -943,6 +1071,8 @@ mod tests {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use secp256k1::{Secp256k1, SecretKey};
 
+    use crate::statements::tests::{Fake, Finds, Way};
+
     fn node_key(n: u8) -> (SecretKey, secp256k1::PublicKey) {
         let mut b = [0u8; 32];
         b[31] = n;
@@ -952,6 +1082,11 @@ mod tests {
     }
 
     fn binding(keys: &Keys, node: u8, action: Action, at: u64) -> Event {
+        published(keys, keys, node, action, at)
+    }
+
+    /// What `node` says of `keys` at `at`, in an event of `publisher`.
+    fn published(publisher: &Keys, keys: &Keys, node: u8, action: Action, at: u64) -> Event {
         let (sk, pk) = node_key(node);
         let statement = Statement::new(
             action,
@@ -967,7 +1102,7 @@ mod tests {
             node_signature,
         }
         .to_event_builder()
-        .finalize(keys)
+        .finalize(publisher)
         .expect("sign")
     }
 
@@ -1390,6 +1525,7 @@ mod tests {
             Ok(Paged {
                 events: vec![answer.clone()],
                 complete,
+                silent: Vec::new(),
             })
         };
         let mail = InstanceMail::from([
@@ -1626,38 +1762,222 @@ mod tests {
     #[test]
     fn the_instances_node_is_the_one_its_newest_binding_names() {
         let instance = Keys::generate();
-        let statements = |events: &[Event]| {
-            events
-                .iter()
-                .map(|event| SignedStatement::from_event(event).expect("verifies"))
-                .collect::<Vec<_>>()
-                .into_iter()
+        let now = 1_000;
+        let read = |events: &[Event]| -> Vec<_> {
+            let read = events.iter().map(SignedStatement::from_event);
+            read.map(|signed| signed.expect("verifies")).collect()
         };
         let node = |n: u8| node_key(n).1.to_string();
+        // The same in whatever order the relays return them.
         let pick = |events: &[Event]| {
-            newest_instance_node(statements(events), &instance.public_key(), Network::Regtest)
+            let mut read = read(events);
+            let on = Network::Regtest;
+            let found = newest_instance_node(&read, &instance.public_key(), on, now);
+            read.reverse();
+            let other_way = newest_instance_node(&read, &instance.public_key(), on, now);
+            assert_eq!(found, other_way);
+            found
         };
         assert_eq!(pick(&[]), None);
         let first = binding(&instance, 1, Action::Bind, 100);
         assert_eq!(pick(std::slice::from_ref(&first)), Some(node(1)));
-        // A newer binding wins, whatever order the relays return them in.
+        // A newer binding wins.
         let moved = binding(&instance, 2, Action::Bind, 300);
-        assert_eq!(pick(&[moved.clone(), first.clone()]), Some(node(2)));
         assert_eq!(pick(&[first.clone(), moved.clone()]), Some(node(2)));
-        // A newer revocation leaves the instance without a node.
-        let revoked = binding(&instance, 2, Action::Revoke, 400);
-        assert_eq!(pick(&[first.clone(), moved, revoked]), None);
-        // Someone else's binding and another network's do not count.
+        // A revocation leaves the instance without that node, also one of the same second. Another
+        // node that is still bound to it is its node then: relays keep only the newest event of
+        // each node, so what the revoked one was bound for, and when, does not show.
+        for at in [300, 400] {
+            let revoked = binding(&instance, 2, Action::Revoke, at);
+            assert_eq!(pick(&[moved.clone(), revoked.clone()]), None);
+            assert_eq!(pick(std::slice::from_ref(&revoked)), None);
+            assert_eq!(pick(&[first.clone(), revoked]), Some(node(1)));
+        }
+        // So an instance that moved and revoked its old node, then or later, has the new one.
+        for at in [300, 400] {
+            let left = binding(&instance, 1, Action::Revoke, at);
+            assert_eq!(pick(&[moved.clone(), left]), Some(node(2)));
+        }
+        // Of one second two nodes give one answer.
+        let two = [1, 2].map(|n| binding(&instance, n, Action::Bind, 300));
+        assert_eq!(pick(&two), Some(node(1).max(node(2))));
+        // Someone else's binding does not count, nor one too far ahead of our clock.
         let other = binding(&Keys::generate(), 3, Action::Bind, 900);
         assert_eq!(pick(&[first.clone(), other]), Some(node(1)));
-        assert_eq!(
-            newest_instance_node(
-                statements(&[first]),
-                &instance.public_key(),
-                Network::Signet
+        let ahead = |secs| binding(&instance, 3, Action::Bind, now + secs);
+        assert_eq!(pick(&[first.clone(), ahead(601)]), Some(node(1)));
+        assert_eq!(pick(&[first.clone(), ahead(600)]), Some(node(3)));
+        // Nor another network's.
+        let on = Network::Signet;
+        let found = newest_instance_node(&read(&[first]), &instance.public_key(), on, now);
+        assert_eq!(found, None);
+    }
+
+    /// A node signs its revocation, and anyone may publish it. So may another key's holder publish a
+    /// newer binding of the node to that key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_left_under_another_key_is_not_the_instances() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let (instance, other) = (Keys::generate(), Keys::generate());
+        let key = instance.public_key();
+        let node = |n: u8| Some(node_key(n).1.to_string());
+        let found = async || fetch_instance_node(&key, Network::Regtest, &relays).await;
+        assert_eq!(found().await, Ok(None));
+        let steps = [
+            (binding(&instance, 1, Action::Bind, 100), node(1)),
+            (binding(&instance, 2, Action::Bind, 200), node(2)),
+            (binding(&instance, 3, Action::Bind, 300), node(3)),
+            // Another key's word that is older than the binding ends nothing.
+            (
+                published(&other, &instance, 3, Action::Revoke, 299),
+                node(3),
             ),
-            None
-        );
+            // The instance's own binding is still there each time, and the newest of its key.
+            (
+                published(&other, &instance, 3, Action::Revoke, 300),
+                node(2),
+            ),
+            (binding(&other, 2, Action::Bind, 400), node(1)),
+            (published(&other, &instance, 1, Action::Revoke, 400), None),
+        ];
+        for (event, now) in steps {
+            publish(&event, &relays).await.expect("publish");
+            assert_eq!(found().await, Ok(now), "after {}", event.created_at);
+        }
+        let none = fetch_instance_node(&key, Network::Regtest, &[]).await;
+        assert!(none.is_err());
+    }
+
+    /// The instance's node is one that a payment would go to now, or none is given. An older node
+    /// does not stand in for one that could not be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instances_node_that_cannot_be_read_again_is_an_error() {
+        let instance = Keys::generate();
+        let key = instance.public_key();
+        let holds = |node: u8, at: u64| {
+            let event = binding(&instance, node, Action::Bind, at);
+            Fake::holding(vec![(at, event.as_json())])
+        };
+        let node = |n: u8| Ok(Some(node_key(n).1.to_string()));
+        let within = async |limit, fakes: Vec<Fake>| {
+            let mut relays = Vec::new();
+            for fake in fakes {
+                relays.push(fake.run().await);
+            }
+            instance_node_within(limit, &key, Network::Regtest, &relays).await
+        };
+        let found = async |fakes| within(NODE_TIMEOUT, fakes).await;
+        let half = |found: Result<Option<String>, String>, n: usize| {
+            let why = found.expect_err("no node");
+            assert!(why.contains("could not all be read"), "{n}: {why}");
+        };
+        // A relay that answers so many requests, and the next one in this `way`: two for what the
+        // instance published, three for all that names the node, two for what was published of it.
+        const ALL: usize = 7;
+        let then = |n, way| Fake {
+            ways: [vec![Way::Well; n], vec![way, Way::Well]].concat(),
+            ..holds(2, 200)
+        };
+        for n in 0..ALL {
+            half(found(vec![then(n, Way::Refuses)]).await, n);
+        }
+        assert_eq!(found(vec![then(ALL, Way::Refuses)]).await, node(2));
+        // Another relay still answers, and knows only the node before.
+        for n in 1..ALL {
+            half(found(vec![then(n, Way::Refuses), holds(1, 100)]).await, n);
+        }
+        half(found(vec![then(0, Way::BreaksOff), holds(1, 100)]).await, 0);
+        let both = vec![then(ALL, Way::Refuses), holds(1, 100)];
+        assert_eq!(found(both).await, node(2));
+        // One that gave nothing at first tells of the newer node when it is asked about the older.
+        let late = vec![then(0, Way::Refuses), holds(1, 100)];
+        assert_eq!(found(late).await, node(2));
+        // One that never gives anything is left out, as it is before a payment.
+        let mute = Fake {
+            ways: vec![Way::Refuses],
+            ..holds(2, 200)
+        };
+        assert_eq!(found(vec![mute, holds(1, 100)]).await, node(1));
+        // One that finds nothing by the node's name could miss a revocation as well, until another
+        // shows the binding.
+        let unnamed = || Fake {
+            finds: Finds::Nothing,
+            ..holds(2, 200)
+        };
+        half(found(vec![unnamed()]).await, 0);
+        assert_eq!(found(vec![unnamed(), holds(2, 200)]).await, node(2));
+        // It takes no longer than it may.
+        let slow = |secs| Fake {
+            slow: Duration::from_secs(secs),
+            ..holds(2, 200)
+        };
+        half(within(Duration::from_secs(2), vec![slow(5)]).await, 0);
+        assert_eq!(found(vec![slow(1)]).await, node(2));
+    }
+
+    /// A relay can take a connection and then say nothing, or not even finish the handshake. Neither
+    /// is waited for again at each node, so the others still have their time: every start that needs
+    /// the node would fail for as long as that relay is so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_never_answers_leaves_time_for_the_others() {
+        let silent = async |shakes_hands: bool| {
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            let listener = bound.expect("bind");
+            let url = format!("ws://{}", listener.local_addr().expect("address"));
+            tokio::spawn(async move {
+                let (mut open, mut raw) = (Vec::new(), Vec::new());
+                while let Ok((stream, _)) = listener.accept().await {
+                    if shakes_hands {
+                        open.push(tokio_tungstenite::accept_async(stream).await);
+                    } else {
+                        raw.push(stream);
+                    }
+                }
+            });
+            url
+        };
+        let instance = Keys::generate();
+        let key = instance.public_key();
+        let bound = binding(&instance, 1, Action::Bind, 100);
+        let holds = || Fake::holding(vec![(100, bound.as_json())]);
+        let shut = [silent(false).await, holds().run().await];
+        let both = [silent(true).await, silent(false).await, holds().run().await];
+        let find = async |relays: &[String]| {
+            let began = Instant::now();
+            let found = fetch_instance_node(&key, Network::Regtest, relays).await;
+            assert_eq!(found, Ok(Some(node_key(1).1.to_string())));
+            began.elapsed()
+        };
+        let (shut, both) = tokio::join!(find(&shut), find(&both));
+        assert!(shut < CONNECT_TIMEOUT + RELAY_TIMEOUT / 2, "{shut:?}");
+        assert!(both < NODE_TIMEOUT, "{both:?}");
+        let none = fetch_instance_node(&key, Network::Regtest, &[silent(false).await]).await;
+        let why = none.expect_err("no relay");
+        assert!(why.contains("no relay could be reached"), "{why}");
+    }
+
+    /// Nodes cost nothing to make, so an instance's key can name any number of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_so_many_nodes_of_an_instance_are_looked_at() {
+        let relay = MockRelay::run().await.expect("relay");
+        let relays = vec![relay.url().await.to_string()];
+        let (instance, other) = (Keys::generate(), Keys::generate());
+        let key = instance.public_key();
+        let most = MAX_INSTANCE_NODES as u8;
+        for n in 1..=most + 1 {
+            let bound = binding(&instance, n, Action::Bind, 100 + u64::from(n));
+            publish(&bound, &relays).await.expect("publish");
+        }
+        let revoked = |n: u8| published(&other, &instance, n, Action::Revoke, 300);
+        for n in 3..=most + 1 {
+            publish(&revoked(n), &relays).await.expect("publish");
+        }
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        assert_eq!(found, Ok(Some(node_key(2).1.to_string())));
+        publish(&revoked(2), &relays).await.expect("publish");
+        let found = fetch_instance_node(&key, Network::Regtest, &relays).await;
+        assert!(found.is_err(), "{found:?}");
     }
 
     /// An info event (kind 38385) signed by `keys` at `at`, with `tags` as `[name, value]`.

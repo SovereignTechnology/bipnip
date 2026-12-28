@@ -77,6 +77,14 @@ after a revocation (`crates/bipnip-agent/src/payee.rs`; the rules are in the lea
   binding was under, which is where the agent's own `bind --revoke --publish` puts it. It counts by the
   node's signature alone, also in an event that has expired or is not valid: a relay may hold nothing
   better.
+- **A run with a bond reads the instance's node in this way when it starts, too.** It keeps the node it starts
+  with, so with one that was revoked under another key, or bound to another since, it would wait until that
+  node is bound to the instance again. When a relay that answers does not give all it holds, or none shows the
+  binding by the node's name, the run does not start, and an older node of the instance does not stand in. A
+  relay that gives nothing at all is left out here as well, so one that alone holds the newest binding, or a
+  revocation, is missed. That is a relay that is not connected within ten seconds, or lets the first question
+  time out. All of it may take 40 seconds, because the daemon looks at no other run meanwhile: a relay that
+  takes more than about five seconds for each answer can keep a run with a bond from starting.
 - **When no relay answers, or one that does cannot be read to the end, the payment waits.** Paying anyway
   would let whoever can cut the agent off from its relays, or flood one of them, hide a revocation. The
   relays are asked again after 30 seconds, and then after twice as long each time, up to ten minutes, and

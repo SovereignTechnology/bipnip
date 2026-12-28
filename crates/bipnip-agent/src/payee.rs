@@ -155,10 +155,24 @@ impl HeldBack {
 /// out for its date, since our clock may have been wrong when it was read.
 #[derive(Debug, Clone, Default)]
 struct Heard {
-    /// The newest reason not to pay that has counted so far: when it was signed, and what it is.
-    against: Option<(u64, &'static str)>,
-    /// When each statement since then was signed, and what it says.
-    said: BTreeSet<(u64, Said)>,
+    /// The newest reason not to pay that has counted so far: its place, and what it is.
+    against: Option<(Place, &'static str)>,
+    /// The place of each statement since then, and what it says.
+    said: BTreeSet<(Place, Said)>,
+}
+
+/// Where a statement stands among all of its node, the newest last, in the very order of
+/// [`latest_for_node`]: when it was signed, and of one second a revocation last, then the greater
+/// Nostr key, then the greater network name.
+type Place = (u64, bool, String, &'static str);
+
+fn place(statement: &Statement) -> Place {
+    (
+        statement.created_at,
+        statement.action == Action::Revoke,
+        statement.nostr_pubkey.clone(),
+        statement.network.as_str(),
+    )
 }
 
 /// What a statement says of whether its node may be paid.
@@ -166,8 +180,7 @@ struct Heard {
 enum Said {
     /// It is bound as it must be, to this Nostr key.
     Bound(String),
-    /// Why it is not to be paid. At the same second this outranks a binding, as in
-    /// [`latest_for_node`].
+    /// Why it is not to be paid.
     Against(&'static str),
 }
 
@@ -185,29 +198,29 @@ impl Heard {
         for statement in statements.iter().map(|signed| &signed.statement) {
             if statement.node_pubkey == *node {
                 self.said
-                    .insert((statement.created_at, wanted.reads(statement)));
+                    .insert((place(statement), wanted.reads(statement)));
             }
         }
         // What is from the future counts for nothing yet, as in `latest_for_node`. A reason not
         // to pay that did count still does when our clock goes back.
         let horizon = now.saturating_add(MAX_FUTURE_SKEW_SECS);
-        let counted = self.said.iter().filter(|(at, _)| *at <= horizon);
-        let reasons = counted.filter_map(|(at, said)| match said {
-            Said::Against(why) => Some((*at, *why)),
+        let counted = self.said.iter().filter(|((at, ..), _)| *at <= horizon);
+        let reasons = counted.filter_map(|(place, said)| match said {
+            Said::Against(why) => Some((place.clone(), *why)),
             Said::Bound(_) => None,
         });
-        self.against = self.against.max(reasons.max());
-        // Only a newer binding ends it, so what came before it is of no use any more. At the same
-        // second it stands, as in `latest_for_node`.
-        if let Some((against, _)) = self.against {
-            self.said.retain(|(at, _)| *at > against);
+        self.against = self.against.take().max(reasons.max());
+        // Only a binding after it ends it, so what came before it is of no use any more.
+        if let Some((against, _)) = &self.against {
+            self.said.retain(|(place, _)| place > against);
         }
         // What counts now is only bindings that fit. The newest is kept, for a revocation from
         // before it that is read later; the oldest, for a clock that goes back to before the
         // newest; and what is still to come. If both happen, only one from in between may allow
         // the payment, which then waits until such a one is read again or our clock gets to the
         // next one kept.
-        let bound = |(at, said): &&(u64, Said)| matches!(said, Said::Bound(_)) && *at <= horizon;
+        let bound =
+            |((at, ..), said): &&(Place, Said)| matches!(said, Said::Bound(_)) && *at <= horizon;
         let bound = self.said.iter().rfind(bound).cloned();
         while self.said.len() > MAX_SAID
             && let Some(second) = self.said.iter().nth(1).cloned()
@@ -217,10 +230,11 @@ impl Heard {
         }
         // Still too many: a revocation may be in what would have to go, so nothing ends this.
         if self.said.len() > MAX_SAID {
-            self.against = Some((u64::MAX, "its node signed too many statements to follow"));
+            let end = (u64::MAX, true, String::new(), "");
+            self.against = Some((end, "its node signed too many statements to follow"));
             self.said.clear();
         }
-        if let Some((_, why)) = self.against
+        if let Some((_, why)) = &self.against
             && !bound.is_some_and(|bound| self.said.contains(&bound))
         {
             return Err(why);
@@ -806,6 +820,7 @@ mod tests {
     /// counts for good from the first look at which it is not from the future. It stands until a
     /// binding that fits is newer, and that binding is not from the future by our clock now. What
     /// is owed waits as well while the newest of all is a reason not to pay, and no binding listed.
+    /// Two of them share a second, a binding and a revocation; the next test has the other pairs.
     #[test]
     fn no_order_of_reads_loses_what_stands_against_a_payment() {
         use Action::{Bind, Revoke};
@@ -876,6 +891,66 @@ mod tests {
                 if reads < 3 {
                     open.push((heard, known, reads + 1));
                 }
+            }
+        }
+        assert!(paid > 0);
+    }
+
+    /// Of one second the same statement decides here as in [`latest_for_node`], in whatever order
+    /// they are read, and also when the relays show only one of them at a time.
+    #[test]
+    fn of_one_second_the_statement_decides_that_decides_for_every_verifier() {
+        let (_, theirs) = nodes();
+        let node = secp256k1::PublicKey::from_str(&theirs.id()).expect("key");
+        let mut keys = [(); 3].map(|()| Keys::generate());
+        keys.sort_by_key(|key| key.public_key().to_hex());
+        // Each revocation has a binding of the same second that is greater but for the action.
+        let mut said = vec![
+            (Action::Revoke, Network::Regtest, &keys[0]),
+            (Action::Revoke, Network::Bitcoin, &keys[1]),
+        ];
+        for key in &keys {
+            // One name is less than the network's own, the other greater.
+            for network in [Network::Bitcoin, Network::Regtest, Network::Signet] {
+                said.push((Action::Bind, network, key));
+            }
+        }
+        let said: Vec<_> = said
+            .into_iter()
+            .map(|(action, network, key)| {
+                let event = event(&theirs, action, network, key, key, NOW - 50);
+                SignedStatement::from_event(&event).expect("verifies")
+            })
+            .collect();
+        let instance = keys[1].public_key();
+        // By a clock that is behind, all of them are still to come.
+        let behind = NOW - 5_000;
+        let mut paid = 0;
+        for key in [None, Some(&instance)] {
+            let wanted = |unlisted| Wanted {
+                network: Network::Regtest,
+                key,
+                unlisted,
+            };
+            for (a, b, c) in said
+                .iter()
+                .flat_map(|a| said.iter().map(move |b| (a, b)))
+                .flat_map(|(a, b)| said.iter().map(move |c| (a, b, c)))
+            {
+                let read = [a, b, c].map(Clone::clone);
+                let decides = latest_for_node(&node, &read, NOW).expect("one of them");
+                let fits = matches!(wanted(false).reads(&decides.statement), Said::Bound(_));
+                let at_once = Heard::default().hear(&node, &read, wanted(false), NOW);
+                assert_eq!(at_once.is_ok(), fits, "{read:?}");
+                for now in [NOW, behind] {
+                    let mut heard = Heard::default();
+                    let mut owed = false;
+                    for one in read.chunks(1) {
+                        owed = heard.hear(&node, one, wanted(true), now).is_ok();
+                    }
+                    assert_eq!(owed, fits, "at {now}: {read:?}");
+                }
+                paid += u32::from(fits);
             }
         }
         assert!(paid > 0);

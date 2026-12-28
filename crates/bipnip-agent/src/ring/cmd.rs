@@ -109,7 +109,7 @@ pub(crate) async fn instance_node_for(
     }
     let node = relay::fetch_instance_node(&instance.pubkey, config.network, &config.relays)
         .await?
-        .ok_or("the instance has published no node binding, so a bond cannot be checked")?;
+        .ok_or("the relays that answered hold no standing binding of the instance's node, so a bond cannot be checked")?;
     Ok(Some(node))
 }
 
