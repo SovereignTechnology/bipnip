@@ -376,8 +376,8 @@ pub trait LightningBackend: Send + Sync {
     }
 
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
-    /// [`BackendError::MayOpen`] when the node was asked and did not say what came of it; on any
-    /// other error there is no channel, and there will be none.
+    /// [`BackendError::MayOpen`] when the node was asked and did not say what came of it; after any
+    /// other error it opens nothing more, and lists what it may have opened by then.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
 
     /// How long after an open that ended in [`BackendError::MayOpen`] the node may still go

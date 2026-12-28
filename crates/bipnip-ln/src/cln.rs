@@ -151,16 +151,7 @@ impl ClnBackend {
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, BackendError> {
-        self.rpc_within(RPC_TIMEOUT, method, params).await
-    }
-
-    async fn rpc_within(
-        &self,
-        wait: Duration,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, BackendError> {
-        match tokio::time::timeout(wait, call_on(&self.socket, method, params)).await {
+        match tokio::time::timeout(RPC_TIMEOUT, call_on(&self.socket, method, params)).await {
             Ok(answer) => answer,
             Err(_) => Err(BackendError::Unavailable(
                 "Core Lightning did not answer in time".into(),
@@ -468,19 +459,21 @@ impl LightningBackend for ClnBackend {
         let feerate = format!("{}perkb", req.feerate_sat_vb.saturating_mul(1000));
         // Without an answer the node goes on with it, for as long as the other node stays
         // connected: [`LightningBackend::unanswered_open_ends_after`] is `None` here.
-        let answer = self
-            .rpc_within(
-                OPEN_TIMEOUT,
-                "fundchannel",
-                json!({
-                    "id": req.remote_pubkey,
-                    "amount": req.capacity_sat,
-                    "feerate": feerate,
-                    "announce": req.announce,
-                }),
-            )
-            .await
-            .map_err(BackendError::after_open)?;
+        let params = json!({
+            "id": req.remote_pubkey,
+            "amount": req.capacity_sat,
+            "feerate": feerate,
+            "announce": req.announce,
+        });
+        let asked = call_on(&self.socket, "fundchannel", params);
+        let Ok(answer) = tokio::time::timeout(OPEN_TIMEOUT, asked).await else {
+            return Err(BackendError::MayOpen(
+                "Core Lightning did not answer in time".into(),
+            ));
+        };
+        // A connection that fails or ends is a node that stopped: it opens nothing more, and lists
+        // what it had opened by then.
+        let answer = answer?;
         let txid =
             text(&answer, "txid", "funding transaction").map_err(BackendError::after_open)?;
         let Some(output) = answer["outnum"].as_u64() else {
@@ -707,6 +700,36 @@ mod tests {
         );
         // Core Lightning does not give up on the other node by itself.
         assert_eq!(node.unanswered_open_ends_after(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_stops_during_an_open_does_not_go_on_with_it() {
+        // #154: the run may ask again; `MayOpen` would keep it from that for good.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bipnip-cln-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("dir");
+        let socket = dir.join("lightning-rpc");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let node = ClnBackend::connect(&socket);
+        let request = OpenRequest {
+            remote_pubkey: format!("02{}", "11".repeat(32)),
+            remote_addr: None,
+            capacity_sat: 100_000,
+            announce: true,
+            feerate_sat_vb: 1,
+        };
+        let stops = std::thread::spawn(move || drop(listener.accept().expect("accept")));
+        for when in ["while it is asked", "before that"] {
+            let answer = node.open_channel(&request).await;
+            assert!(
+                matches!(answer, Err(BackendError::Unavailable(_))),
+                "{when}: {answer:?}"
+            );
+        }
+        stops.join().expect("node");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
