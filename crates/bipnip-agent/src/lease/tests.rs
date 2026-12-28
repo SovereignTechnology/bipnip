@@ -74,6 +74,8 @@ pub(crate) struct World {
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
+    /// How long a node takes for each channel list.
+    pub(crate) channel_lists_take: std::time::Duration,
     /// How many payment lookups to fail next, as a node that does not answer.
     pub(crate) fail_payment_lookups: u32,
     /// The same for the question where a payment stands.
@@ -489,6 +491,8 @@ impl LightningBackend for Node {
     }
     async fn channels_with(&self, remote: &str) -> Result<Vec<ChannelView>, BackendError> {
         let me = self.id();
+        let takes = self.world.lock().expect("world").channel_lists_take;
+        std::thread::sleep(takes);
         let mut w = self.world.lock().expect("world");
         if w.fail_channel_lists > 0 {
             w.fail_channel_lists -= 1;
