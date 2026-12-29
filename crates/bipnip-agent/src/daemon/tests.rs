@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mostro_core::lease_message::LeasePayload;
+use mostro_core::lease_message::{LeaseOffer, LeasePayload};
 use mostro_core::lease_order::{LeaseOrder, LeaseOrderStatus};
-use mostro_core::node_binding::{KIND_NODE_BINDING, Network};
+use mostro_core::node_binding::{Action as BindingAction, KIND_NODE_BINDING, Network};
 use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44};
 use mostro_core::ring_order::{RingOrder, RingOrderStatus};
 use mostro_core::rules::Rules;
@@ -25,11 +25,12 @@ use uuid::Uuid;
 use super::policy::{Ask, Parked, PolicyStore};
 use super::server::serve;
 use super::session::{KIND_WEB_REQUEST, START_EVERY_SECS};
+use crate::binding::make_binding_event;
 use crate::config::Config;
 use crate::keys::Wallet;
 use crate::lease::tests::{Node, World, secret};
 use crate::lease_wire;
-use crate::relay::{connected, fetch_lease_order};
+use crate::relay::{connected, fetch_lease_order, publish};
 use crate::secretfile;
 
 const POLL: Duration = Duration::from_millis(100);
@@ -1104,6 +1105,72 @@ async fn an_approved_slot_is_taken_only_in_the_ring_it_was_approved_for() {
     };
     tokio::select! {
         end = agent.run(&world, "slot") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// What the daemon asks its node about the seller comes after everything else about a take. An
+/// order that ran out meanwhile is refused: not taken, and not left waiting for an approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_that_ran_out_while_its_seller_was_looked_up_is_not_taken() {
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = [relay.url().await.to_string()];
+    let world = Arc::new(Mutex::new(World::default()));
+    let (seller, instance) = (Keys::generate(), Keys::generate());
+    let selling = Node {
+        world: world.clone(),
+        secret: secret(1),
+        network: "regtest",
+    };
+    let (bind, at) = (BindingAction::Bind, unix_now());
+    let binding = make_binding_event(&selling, &seller, bind, Network::Regtest, at).await;
+    let published = publish(&binding.expect("binding"), &relays).await;
+    published.expect("publish");
+    let graph = (selling.id(), (3, 10_000_000));
+    world.lock().expect("world").graph.extend([graph]);
+    let limits = "max_runs = 1\nmax_fee_per_lease_sat = 3000\nmax_fee_per_day_sat = 5000\n\
+                  min_seller_channels = 1";
+    let buyer = Agent::new("late", &relays[0], &instance.public_key(), limits, 2);
+    // What the daemon answers when it is to take an order that ends then.
+    let take = async |expires_at: u64| {
+        let offer: LeaseOffer = serde_json::from_value(json!({
+            "network": "regtest", "seller_node": selling.id(), "binding": "{}",
+            "min_capacity_sat": 500_000, "max_capacity_sat": 1_000_000,
+            "duration_blocks": 4_320, "fee_base_sat": 1_000, "fee_ppm": 2_500,
+            "upfront_percent": 100, "min_confirmations": 3, "announce": true,
+            "expires_at": expires_at, "bond_sat": 0,
+        }))
+        .expect("offer");
+        let order = LeaseOrder::from_offer(Uuid::new_v4(), LeaseOrderStatus::Pending, &offer);
+        let order = order.expect("order");
+        let event = order.to_event_builder().finalize(&instance).expect("sign");
+        publish(&event, &relays).await.expect("publish");
+        let params = json!({"order_id": order.id, "capacity_sat": 600_000});
+        let lines = ask(&buyer.socket(), "lease.take", params).await;
+        lines.last().expect("a final line").clone()
+    };
+    let checks = async {
+        // The daemon runs before the order's time begins.
+        ok(&buyer.socket(), "status", Value::Null).await;
+        let ends = unix_now() + 4;
+        world.lock().expect("world").graph_held_until = ends;
+        let late = take(ends).await;
+        assert_eq!(late["error"]["code"], json!("refused"), "{late}");
+        let why = "the order expired while its take was prepared";
+        assert_eq!(late["error"]["message"], json!(why), "{late}");
+        assert_eq!(lease_state(&buyer.socket()).await, None);
+        let waiting = ok(&buyer.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+
+        // The same question about an order that outlasts it.
+        let held = unix_now() + 1;
+        world.lock().expect("world").graph_held_until = held;
+        let taken = take(held + 3_600).await;
+        assert_eq!(taken["ok"], json!(true), "{taken}");
+        assert!(unix_now() >= held, "the seller was not looked up");
+    };
+    tokio::select! {
+        end = buyer.run(&world, "late") => panic!("the daemon ended: {end:?}"),
         () = checks => {}
     }
 }

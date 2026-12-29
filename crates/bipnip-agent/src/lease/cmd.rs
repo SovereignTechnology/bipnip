@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bipnip_ln::LightningBackend;
 use mostro_core::lease_message::LeaseOffer;
+use mostro_core::lease_order::LeaseOrder;
 use mostro_core::node_binding::Action;
 use mostro_core::rules::Rules;
 use nostr_sdk::prelude::PublicKey;
@@ -331,7 +332,7 @@ pub async fn take(
     params: TakeParams,
     buyer: BuyerConfig,
 ) -> Result<(BuyerRun, Link), String> {
-    let (mut run, first, link) = prepare_take(session, params, buyer).await?;
+    let (mut run, first, link, _) = prepare_take(session, params, buyer).await?;
     let store = store(session.config)?;
     let report = launch_buyer(&mut run, &first, &link, &store)
         .await
@@ -342,12 +343,13 @@ pub async fn take(
 
 /// Everything [`take`] does short of storing the run and sending the take: every check on the
 /// order, the seller and the bond, then the run, its first message and its link, and at last
-/// whether the order is still open. Nothing is committed.
+/// whether the order is still open. Nothing is committed. The order comes with them, for a caller
+/// that asks more before the take goes out: it looks at [`still_open`] again.
 pub async fn prepare_take(
     session: &Session<'_>,
     params: TakeParams,
     buyer: BuyerConfig,
-) -> Result<(BuyerRun, Outgoing, Link), String> {
+) -> Result<(BuyerRun, Outgoing, Link, LeaseOrder), String> {
     let config = session.config;
     let instance = &session.instance().await?;
     let now = unix_now();
@@ -413,11 +415,18 @@ pub async fn prepare_take(
         now.saturating_sub(NEW_RUN_LOOKBACK_SECS),
     )
     .await?;
-    // The questions to the relays and to our node can take more than a minute.
-    if !order.is_open(unix_now()) {
-        return Err("the order expired while its take was prepared".into());
+    still_open(&order)?;
+    Ok((run, first, link, order))
+}
+
+/// Whether an order whose take is being prepared can still be taken: the questions to the relays
+/// and to our node can take more than a minute.
+pub fn still_open(order: &LeaseOrder) -> Result<(), String> {
+    if order.is_open(unix_now()) {
+        Ok(())
+    } else {
+        Err("the order expired while its take was prepared".into())
     }
-    Ok((run, first, link))
 }
 
 fn name<T: Serialize>(state: &T) -> String {
@@ -658,8 +667,9 @@ mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use mostro_core::lease_order::{LeaseOrder, LeaseOrderStatus};
+    use mostro_core::lease_order::LeaseOrderStatus;
     use mostro_core::node_binding::{KIND_NODE_BINDING, Network};
     use mostro_core::ring_message::RingOffer;
     use mostro_core::ring_order::{RingOrder, RingOrderStatus};
@@ -674,7 +684,7 @@ mod tests {
 
     /// Makes a relay keep every question about a node's binding waiting until then (unix seconds).
     #[derive(Debug)]
-    struct HeldUntil(u64);
+    struct HeldUntil(Arc<AtomicU64>);
 
     impl QueryPolicy for HeldUntil {
         fn admit_query<'a>(
@@ -685,7 +695,7 @@ mod tests {
             let binding = Kind::Custom(KIND_NODE_BINDING);
             let held = (query.kinds.as_ref()).is_some_and(|kinds| kinds.contains(&binding));
             Box::pin(async move {
-                while held && unix_now() < self.0 {
+                while held && unix_now() < self.0.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 QueryPolicyResult::Accept
@@ -697,9 +707,9 @@ mod tests {
     /// no take, of a lease or of a place in a ring.
     #[tokio::test]
     async fn an_order_that_ran_out_while_its_take_was_prepared_is_not_taken() {
-        let now = unix_now();
-        let ends = now + 4;
-        let relay = LocalRelay::builder().query_policy(HeldUntil(ends)).build();
+        let held_until = Arc::new(AtomicU64::new(0));
+        let policy = HeldUntil(held_until.clone());
+        let relay = LocalRelay::builder().query_policy(policy).build();
         relay.run().await.expect("relay");
         let relays = [relay.url().await.to_string()];
         let node = |n| Node {
@@ -711,10 +721,10 @@ mod tests {
         let (selling, instances) = (node(1), node(2));
         let (seller, instance) = (Keys::generate(), Keys::generate());
         for (node, keys) in [(&selling, &seller), (&instances, &instance)] {
-            let binding = make_binding_event(node, keys, Action::Bind, Network::Regtest, now)
-                .await
-                .expect("binding");
-            relay::publish(&binding, &relays).await.expect("publish");
+            let (bind, at) = (Action::Bind, unix_now());
+            let binding = make_binding_event(node, keys, bind, Network::Regtest, at).await;
+            let published = relay::publish(&binding.expect("binding"), &relays).await;
+            published.expect("publish");
         }
         let dir = std::env::temp_dir().join(format!("bipnip-cmd-{}-late", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -780,6 +790,10 @@ mod tests {
         };
         let (open, taken) = (LeaseOrderStatus::Pending, LeaseOrderStatus::InProgress);
         let (filling, full) = (RingOrderStatus::Pending, RingOrderStatus::InProgress);
+        // Only now does the time of the orders begin: they are open when they are read, and every
+        // question after that waits until the first two have run out.
+        let ends = unix_now() + 4;
+        held_until.store(ends, Ordering::SeqCst);
         let (ran_out, lasting, gone) = tokio::join!(
             prepared(open, filling, ends),
             prepared(open, filling, ends + 3_600),

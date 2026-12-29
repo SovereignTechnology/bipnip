@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use bipnip_ln::LightningBackend;
 use mostro_core::lease::LeaseContract;
+use mostro_core::lease_order::LeaseOrder;
 use mostro_core::node_binding::Action as BindingAction;
 use mostro_core::prelude::Message;
 use mostro_core::rules::Rules;
@@ -1689,6 +1690,7 @@ impl Engine {
             first,
             link,
             binding,
+            order,
         } = match &request.call {
             Call::LeaseOffer(params) => prepare_offer(&session, params).await?,
             Call::LeaseTake(params) => prepare_take(&session, params).await?,
@@ -1714,6 +1716,11 @@ impl Engine {
                             .graph_node(&seller)
                             .await
                             .map_err(|e| ApiError::new(Code::Node, e.to_string()))?;
+                        // The order can run out during this question too. Then there is nothing
+                        // left to take, or to approve.
+                        if let Some(order) = &order {
+                            lease_cmd::still_open(order).map_err(refused)?;
+                        }
                         reasons.extend(seller_reasons(policy, graph));
                     }
                 }
@@ -1998,6 +2005,8 @@ struct Prepared {
     link: Link,
     /// An offer's node binding, published only once the request is allowed.
     binding: Option<Event>,
+    /// The order a lease is taken from.
+    order: Option<LeaseOrder>,
 }
 
 impl Prepared {
@@ -2007,6 +2016,7 @@ impl Prepared {
             first,
             link,
             binding: None,
+            order: None,
         }
     }
 }
@@ -2061,10 +2071,13 @@ async fn prepare_take(
         max_fee_msat: BUYER_MAX_ROUTING_FEE_MSAT,
         max_cltv_delta: DEFAULT_MAX_CLTV_DELTA,
     };
-    let (run, first, link) = lease_cmd::prepare_take(session, take, buyer)
+    let (run, first, link, order) = lease_cmd::prepare_take(session, take, buyer)
         .await
         .map_err(refused)?;
-    Ok(Prepared::new(Run::Buyer(run), First::Lease(first), link))
+    Ok(Prepared {
+        order: Some(order),
+        ..Prepared::new(Run::Buyer(run), First::Lease(first), link)
+    })
 }
 
 async fn prepare_create(
