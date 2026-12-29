@@ -1604,6 +1604,61 @@ async fn a_buyer_with_an_invoice_to_pay_waits_to_hear_from_the_seller() {
     assert!(seller.send_again_due(NOW + 600, Repeats::Answered));
 }
 
+/// Counts the reads that ask for what one key wrote.
+#[derive(Debug, Clone)]
+struct Reads(PublicKey, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl nostr_sdk::local_relay::QueryPolicy for Reads {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut nostr_sdk::prelude::Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = nostr_sdk::local_relay::QueryPolicyResult> + Send + 'a,
+        >,
+    > {
+        if (query.authors.as_ref()).is_some_and(|authors| authors.contains(&self.0)) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Box::pin(async { nostr_sdk::local_relay::QueryPolicyResult::Accept })
+    }
+}
+
+/// An instance can send many invoices for one lease, and name a key that never shows anything. The
+/// buyer reads that key's messages once a step, and lets go at once of an invoice that it would
+/// not pay: every other run waits until its step is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_invoices_cost_a_buyer_one_read_of_the_sellers_messages() {
+    use std::sync::atomic::Ordering;
+    let stranger = Keys::generate();
+    let reads = Reads(stranger.public_key(), std::sync::Arc::default());
+    let relay = LocalRelay::builder().query_policy(reads.clone()).build();
+    let wired = Wired::on("many-invoices", relay).await;
+    let stage = &wired.stage;
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let to = stage.buyer.trade.public_key();
+    wired.instance.send(to, stage.peer_key(&stranger)).await;
+    let named = format!("lnbcrt30u1{}", "q".repeat(200));
+    let bad = lease_wire::upfront_invoice(stage.order_id, buyer.contract(), named);
+    for _ in 0..20 {
+        wired.instance.send(to, invoice.clone()).await;
+        wired.instance.send(to, bad.clone()).await;
+    }
+    let mut link = wired.buyer_link().await;
+    let mut refused = Vec::new();
+    for round in 1..=3 {
+        let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+        refused.push(report.expect("step").problems.len());
+        assert_eq!(reads.1.load(Ordering::Relaxed), round, "one read a step");
+        assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
+    }
+    assert_eq!(refused, [20, 0, 0], "each is refused once");
+}
+
 /// An instance that names itself shows nothing either, and its messages are not taken for the
 /// seller's.
 #[tokio::test(flavor = "multi_thread")]

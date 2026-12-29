@@ -705,11 +705,15 @@ pub async fn step_buyer(
             // That the lease is canceled comes first: the seller's invoice, read again after a try
             // that failed, is not paid for a lease that is already over.
             received.sort_by_key(|m| !matches!(m.opened.incoming, Incoming::Canceled { .. }));
+            // Once a step, however many invoices wait: the instance says how many there are and
+            // whose messages these are, and every run waits until this step is over.
+            let mut heard = false;
             for message in received {
                 let Opened {
                     incoming, sender, ..
                 } = message.opened;
-                if matches!(incoming, Incoming::UpfrontInvoice { .. }) {
+                if matches!(incoming, Incoming::UpfrontInvoice { .. }) && !heard {
+                    heard = true;
                     hear_seller(run, link, &mut report).await;
                 }
                 match run.on_message(incoming, &sender, &checked, now).await {
