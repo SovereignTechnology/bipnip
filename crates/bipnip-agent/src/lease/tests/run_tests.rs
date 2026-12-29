@@ -814,6 +814,33 @@ async fn a_released_preimage_is_sent_again_after_a_restart_and_nothing_else_is()
 }
 
 #[tokio::test]
+async fn a_preimage_that_did_not_leave_is_sent_again_after_a_splice() {
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.opened().await;
+    stage.confirm(&seller);
+    let released = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(released.len(), 1, "the preimage");
+    // No relay took it, and the channel is spliced before the agent runs again.
+    let lease = stage.lease_of(&buyer);
+    let mut buyer = BuyerRun::from_json(&buyer.to_json().expect("json"), lease).expect("stored");
+    buyer.resumed();
+    stage.splice(2_000_000);
+    let again = buyer.pending(&stage.buyer_node).await.expect("pending");
+    assert_eq!(wire(&again), wire(&released));
+
+    // What it is spliced to is checked as the channel was before.
+    for (capacity_sat, confirmations) in [(2_000_000, 2), (1_999_999, 6)] {
+        stage.splice(capacity_sat);
+        stage.world.lock().expect("world").channels[0].confirmations = confirmations;
+        let refused = buyer.pending(&stage.buyer_node).await;
+        assert!(
+            matches!(refused, Err(RunError::Step(LeaseStepError::Channel(_)))),
+            "{capacity_sat} sat, {confirmations} confirmations: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn each_state_can_make_its_message_again() {
     let stage = Stage::new();
 
@@ -2011,6 +2038,48 @@ async fn a_channel_that_the_buyer_splices_before_it_pays_is_still_the_leased_one
         let read = stage.to_buyer(&mut buyer, &bill).await;
         read.expect("the bill, which the buyer finds due as well");
     }
+}
+
+#[tokio::test]
+async fn a_channel_spliced_while_the_buyer_waits_for_its_confirmations_is_paid_for() {
+    for restart in [false, true] {
+        let stage = Stage::new();
+        let (seller, mut buyer) = stage.opened().await;
+        confirm(
+            &stage.world,
+            seller.funding_outpoint().expect("an outpoint"),
+            2,
+        );
+        let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(buyer.waiting_on(), Some("2 of 3 confirmations"));
+        if restart {
+            let lease = stage.lease_of(&buyer);
+            buyer = BuyerRun::from_json(&buyer.to_json().expect("json"), lease).expect("stored");
+        }
+
+        stage.splice(2_000_000);
+        stage.at_height(210);
+        let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        assert_eq!(out.len(), 1, "the preimage: {:?}", buyer.waiting_on());
+        assert_eq!(buyer.state(), BuyerState::Released);
+        assert_eq!(buyer.watch().funding_height, Some(199));
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_closes_during_the_buyers_look_is_not_paid_for() {
+    let stage = Stage::new();
+    let (seller, mut buyer) = stage.opened().await;
+    stage.confirm(&seller);
+    stage.world.lock().expect("world").close_after_lists = Some(1);
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(buyer.state(), BuyerState::Verifying);
+    assert_eq!(
+        buyer.waiting_on(),
+        Some("our node has no channel at that funding outpoint")
+    );
 }
 
 #[tokio::test]

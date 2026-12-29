@@ -16,6 +16,8 @@ use bipnip_ln::{BackendError, ClosedChannel, Closer, LightningBackend};
 use mostro_core::lease::LeaseTerms;
 use serde::{Deserialize, Serialize};
 
+use crate::held;
+
 /// Looks in a row that must find the channel neither open nor known to be closing before it is
 /// taken as gone (a node that keeps no record of closed channels says nothing more).
 const MISSING_LOOKS: u8 = 2;
@@ -232,14 +234,7 @@ impl Watch {
             return Ok(());
         }
         let outpoint = self.spliced_to.as_deref().unwrap_or(outpoint);
-        let there = channels
-            .iter()
-            .find(|channel| channel.funding_outpoint == outpoint)
-            .or_else(|| {
-                channels.iter().find(|channel| {
-                    channel.channel_id.is_some() && channel.channel_id == self.channel_id
-                })
-            });
+        let there = held::find(&channels, outpoint, self.channel_id.as_deref());
         let Some(channel) = there else {
             let closed = match backend.closed_channel(peer, outpoint).await {
                 Ok(closed) => closed,
