@@ -169,11 +169,13 @@ pub async fn pay_bond(
     let state = match known {
         None if bond.sent => return Ok(None),
         None | Some(PaymentState::Failed { .. }) => {
-            bond.sent = false;
             let max_fee_msat = routing_reserve_sat(bond_sat).max(10).saturating_mul(1_000);
-            backend
+            let state = backend
                 .pay_invoice(&bond.invoice, max_fee_msat, BOND_PAY_WAIT_SECS)
-                .await?
+                .await?;
+            // Only once this try has an answer: one that ends in an error may have gone out.
+            bond.sent = false;
+            state
         }
         Some(state) => state,
     };

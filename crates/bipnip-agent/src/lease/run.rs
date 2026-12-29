@@ -2214,26 +2214,31 @@ impl BuyerRun {
                     self.lease.payment_state(backend).await,
                     Ok(PaymentState::InFlight)
                 ) {
-                    // Kept to be paid again only if it is the invoice we would have paid.
-                    let (contract, max_cltv) = (self.lease.contract(), self.config.max_cltv_delta);
-                    if super::check_upfront_invoice(&invoice.invoice, contract, max_cltv).is_ok() {
-                        self.upfront_invoice = Some(invoice.invoice);
-                    }
-                    self.state = BuyerState::Paid;
-                    self.waiting_on = None;
+                    self.upfront_is_out(invoice.invoice);
                     return Ok(Vec::new());
                 }
-                // One that has expired cannot be paid any more, and the seller makes no other. It
-                // is given up once our node says that no payment of it is out.
+                // One that has expired is not paid any more, and the seller makes no other. It is
+                // given up once our node says that no payment of it is out. While our node does
+                // not say, nothing is paid either, and it is asked again on the next step.
                 let good_until = self.upfront_good_until(&invoice.invoice);
-                let hash = &self.lease.contract().payment_hash;
-                if good_until.is_some_and(|at| at <= now)
-                    && let Ok(None | Some(PaymentState::Failed { .. })) =
-                        backend.payment_lookup(hash).await
-                {
-                    self.waiting_on =
-                        Some("the upfront invoice expired unpaid: the lease cannot go on".into());
-                    return Err(LeaseStepError::Invoice("it has expired".into()).into());
+                if good_until.is_some_and(|at| at <= now) {
+                    let hash = &self.lease.contract().payment_hash;
+                    let (why, error) = match backend.payment_lookup(hash).await {
+                        Ok(None | Some(PaymentState::Failed { .. })) => (
+                            "the upfront invoice expired unpaid: the lease cannot go on".into(),
+                            LeaseStepError::Invoice("it has expired".into()),
+                        ),
+                        Ok(Some(_)) => {
+                            self.upfront_is_out(invoice.invoice);
+                            return Ok(Vec::new());
+                        }
+                        Err(e) => (
+                            format!("our node gave an error for the upfront payment: {e}"),
+                            e.into(),
+                        ),
+                    };
+                    self.waiting_on = Some(why);
+                    return Err(error.into());
                 }
                 let paid = self
                     .lease
@@ -2326,6 +2331,17 @@ impl BuyerRun {
             }
             _ => Err(RunError::OutOfOrder("the message does not fit this lease")),
         }
+    }
+
+    /// Our node showed a payment of the seller's upfront invoice out: the lease follows it from now
+    /// on. The invoice is kept, to be paid again, only if it is the one we would have paid.
+    fn upfront_is_out(&mut self, bolt11: String) {
+        let (contract, max_cltv) = (self.lease.contract(), self.config.max_cltv_delta);
+        if super::check_upfront_invoice(&bolt11, contract, max_cltv).is_ok() {
+            self.upfront_invoice = Some(bolt11);
+        }
+        self.state = BuyerState::Paid;
+        self.waiting_on = None;
     }
 
     /// When the seller's upfront invoice stops being good (unix seconds): when it says, and never

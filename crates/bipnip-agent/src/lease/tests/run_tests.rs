@@ -2844,11 +2844,29 @@ async fn an_upfront_invoice_dated_ahead_is_not_tried_for_longer() {
                 "at {at}"
             );
         }
-        // One that is out by then is still found.
-        stage.set_payment(&buyer.contract().payment_hash, PaymentState::InFlight);
-        let found = stage.to_buyer_at(&mut buyer, &invoice, over).await;
-        assert!(found.is_ok(), "{found:?}");
-        assert_eq!((buyer.state(), stage.tries()), (BuyerState::Paid, 2));
+        // While our node does not say whether one is out, nothing is paid either.
+        stage.no_route(false);
+        stage.world.lock().expect("world").fail_payment_lookups = 1;
+        let unsaid = stage.to_buyer_at(&mut buyer, &invoice, over).await;
+        assert!(
+            matches!(unsaid, Err(RunError::Step(LeaseStepError::Node(_)))),
+            "{unsaid:?}"
+        );
+        let why = buyer.waiting_on().expect("a reason");
+        assert!(why.contains("our node gave an error"), "{why}");
+        assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
+        // One that is out by then is still found, also at the second question.
+        for unanswered in [0, 1] {
+            let mut buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
+            stage.set_payment(&buyer.contract().payment_hash, PaymentState::InFlight);
+            stage.world.lock().expect("world").fail_payment_states = unanswered;
+            stage.no_route(true);
+            let found = stage.to_buyer_at(&mut buyer, &invoice, over).await;
+            assert!(found.is_ok(), "{found:?}");
+            assert_eq!((buyer.state(), stage.tries()), (BuyerState::Paid, 2));
+            // Its invoice is kept with it.
+            assert!(buyer.to_json().expect("json").contains("upfront_invoice"));
+        }
     }
 }
 
@@ -3441,6 +3459,15 @@ async fn a_bond_whose_payment_failed_after_it_was_out_is_paid_again() {
     buyer.tick(&stage.buyer_node, NOW + 90).await.expect("tick");
     assert_eq!((buyer.bond_status(), buyer.waiting_on()), ("sent", None));
     assert_eq!(stage.payments(), 1);
+
+    // The same after a try that ended in an error: that one may have gone out.
+    stage.set_payment(&hash, no_route());
+    let stopped = BackendError::Unavailable("the node stopped".into());
+    stage.world.lock().expect("world").pays_nothing = Some(Err(stopped));
+    let tried = buyer.tick(&stage.buyer_node, NOW + 100).await;
+    assert!(tried.is_err(), "{tried:?}");
+    assert_eq!(buyer.bond_status(), "sent");
+    stage.no_route(false);
 
     // A bond that is out and that the node has no record of may have been paid.
     stage.forget_payment(&hash);
