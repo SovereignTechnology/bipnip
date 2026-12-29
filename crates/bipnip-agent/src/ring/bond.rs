@@ -171,21 +171,31 @@ pub fn check_bond_invoice(
 /// What a run waits on after [`pay_bond`] came out as `paid`, if on anything.
 pub fn waits_on(paid: &Result<Option<String>, BackendError>) -> Option<String> {
     match paid {
-        Ok(failure) => failure
-            .as_ref()
-            .map(|why| format!("the bond payment failed: {why}")),
+        Ok(why) => why.clone(),
         Err(e) => Some(format!("our node gave an error for the bond payment: {e}")),
     }
 }
 
 /// Pays a bond whose invoice passed [`check_bond_invoice`], unless a payment for it is already
 /// out: our node is asked first, so a restart, or a stop between paying and saving, never pays
-/// twice. Marks the bond sent once a payment is out. Returns why the payment failed, if it did;
-/// it is tried again on a later look.
+/// twice. Marks the bond sent once a payment is out. Returns why none is, if none is; it is tried
+/// again on a later look.
 pub async fn pay_bond(
     backend: &dyn LightningBackend,
     bond: &mut BondPayment,
     bond_sat: u64,
+) -> Result<Option<String>, BackendError> {
+    pay_bond_unless(backend, bond, bond_sat, std::future::ready(Ok(None))).await
+}
+
+/// [`pay_bond`] for a bond that something can hold back: `held_back` says what, if anything. It is
+/// asked right before a payment would go out, with nothing between, and only then; a payment that
+/// is out already is written down whatever it says.
+pub async fn pay_bond_unless(
+    backend: &dyn LightningBackend,
+    bond: &mut BondPayment,
+    bond_sat: u64,
+    held_back: impl Future<Output = Result<Option<&'static str>, BackendError>>,
 ) -> Result<Option<String>, BackendError> {
     if bond.sent {
         return Ok(None);
@@ -194,6 +204,9 @@ pub async fn pay_bond(
     let known = backend.payment_lookup(&bond.payment_hash).await?;
     let state = match known {
         None | Some(PaymentState::Failed { .. }) => {
+            if let Some(why) = held_back.await? {
+                return Ok(Some(why.to_string()));
+            }
             let max_fee_msat = routing_reserve_sat(bond_sat).max(10).saturating_mul(1_000);
             backend
                 .pay_invoice(&bond.invoice, max_fee_msat, BOND_PAY_WAIT_SECS)
@@ -202,7 +215,7 @@ pub async fn pay_bond(
         Some(state) => state,
     };
     match state {
-        PaymentState::Failed { reason } => Ok(Some(reason)),
+        PaymentState::Failed { reason } => Ok(Some(format!("the bond payment failed: {reason}"))),
         PaymentState::InFlight | PaymentState::Succeeded { .. } => {
             bond.sent = true;
             Ok(None)

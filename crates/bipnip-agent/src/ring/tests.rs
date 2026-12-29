@@ -1837,9 +1837,48 @@ async fn a_bond_waits_while_another_run_opens_a_channel_to_a_neighbour() {
         run.tick(node, NOW).await.expect("tick");
         assert_eq!(table.payments(), 0, "neighbour {neighbour}");
         drop(opening);
+        // Nor when it starts only while our node lists its channels.
+        let neighbour_id = table.members[neighbour].node.id();
+        table.world.lock().expect("world").opens_meanwhile = Some((held.clone(), neighbour_id));
+        run.tick(node, NOW + 5).await.expect("tick");
+        assert_eq!(table.payments(), 0, "neighbour {neighbour}, meanwhile");
+        table.world.lock().expect("world").opened_meanwhile.clear();
+        // Nor when it ends then: its channel may be missing from the list.
+        let opening = held.opening(&table.members[neighbour].node.id());
+        table.world.lock().expect("world").ends_meanwhile = Some(opening);
         run.tick(node, NOW + 10).await.expect("tick");
+        assert_eq!(table.payments(), 0, "neighbour {neighbour}, until then");
+        run.tick(node, NOW + 15).await.expect("tick");
         assert_eq!(table.payments(), 1, "neighbour {neighbour}");
     }
+}
+
+#[tokio::test]
+async fn a_bond_whose_payment_failed_waits_for_a_neighbours_channel_too() {
+    let table = Table::bonded(3);
+    let (mut run, _ring) = before_the_bond(&table).await;
+    let node = &table.members[0].node;
+    let hash = run.bond().expect("bond").payment_hash.clone();
+    let reason = "no route".into();
+    let failed = PaymentState::Failed { reason };
+    {
+        let mut world = table.world.lock().expect("world");
+        world.payments.insert(hash.clone(), failed.clone());
+    }
+    let pending = table.channel(1, 0, CAPACITY / 2).await;
+    run.tick(node, NOW).await.expect("tick");
+    let state = || table.world.lock().expect("world").payments[&hash].clone();
+    assert_eq!((run.bond_status(), state()), ("checked", failed));
+    assert!(
+        run.waiting_on()
+            .is_some_and(|why| why.contains("neighbour"))
+    );
+    confirm(&table.world, &pending, 1);
+    run.tick(node, NOW + 10).await.expect("tick");
+    assert_eq!(
+        (run.bond_status(), state()),
+        ("sent", PaymentState::InFlight)
+    );
 }
 
 #[tokio::test]
@@ -1851,6 +1890,8 @@ async fn a_bond_waits_for_a_node_that_does_not_list_its_channels_and_one_that_is
     table.world.lock().expect("world").fail_channel_lists = 1;
     assert!(run.tick(node, NOW).await.is_err());
     assert_eq!(table.payments(), 0, "not without knowing");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("bond payment"), "{why}");
     // Nor when it does not say whether the bond is out already.
     table.world.lock().expect("world").fail_payment_lookups = 1;
     assert!(run.tick(node, NOW + 5).await.is_err());
