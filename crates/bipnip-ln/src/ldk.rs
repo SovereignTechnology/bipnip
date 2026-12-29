@@ -607,6 +607,8 @@ impl LightningBackend for LdkBackend {
                 Some(ChannelView {
                     remote_pubkey: channel.counterparty_node_id,
                     funding_outpoint: format!("{}:{}", outpoint.txid, outpoint.vout),
+                    // Another one only until the funding is made, and that is made by now.
+                    channel_id: Some(channel.channel_id),
                     capacity_sat: channel.channel_value_sats,
                     local_initiator: channel.is_outbound,
                     announced: channel.is_announced,

@@ -293,13 +293,18 @@ pub fn check_channel(
 #[derive(Debug)]
 pub struct VerifiedChannel {
     lease_id: String,
-    funding_outpoint: String,
+    channel: ChannelView,
 }
 
 impl VerifiedChannel {
     /// The funding outpoint that was verified.
     pub fn funding_outpoint(&self) -> &str {
-        &self.funding_outpoint
+        &self.channel.funding_outpoint
+    }
+
+    /// The channel that was verified, as our node shows it.
+    pub fn channel(&self) -> &ChannelView {
+        &self.channel
     }
 }
 
@@ -450,18 +455,18 @@ impl BuyerLease {
     ) -> Result<VerifiedChannel, LeaseStepError> {
         let seller = self.contract.seller_node.to_string();
         let channels = backend.channels_with(&seller).await?;
-        let Some(view) = channels
-            .iter()
+        let Some(channel) = channels
+            .into_iter()
             .find(|c| c.funding_outpoint == funding_outpoint)
         else {
             return Err(LeaseStepError::Channel(
                 "our node has no channel at that funding outpoint".into(),
             ));
         };
-        check_channel(view, &self.contract, funding_outpoint)?;
+        check_channel(&channel, &self.contract, funding_outpoint)?;
         Ok(VerifiedChannel {
             lease_id: self.contract.id(),
-            funding_outpoint: funding_outpoint.to_string(),
+            channel,
         })
     }
 

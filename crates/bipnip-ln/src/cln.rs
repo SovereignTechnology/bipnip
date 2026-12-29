@@ -586,30 +586,7 @@ impl LightningBackend for ClnBackend {
         let channels = answer["channels"].as_array().cloned().unwrap_or_default();
         Ok(channels
             .iter()
-            .filter_map(|channel| {
-                // A channel that is closing or gone is not one a lease or a ring can count on.
-                let state = channel["state"].as_str()?;
-                if !LIVE_STATES.contains(&state) {
-                    return None;
-                }
-                let txid = channel["funding_txid"].as_str()?;
-                let output = channel["funding_outnum"].as_u64()?;
-                let confirmations = channel["short_channel_id"]
-                    .as_str()
-                    .and_then(scid_block)
-                    .map_or(0, |block| height.saturating_add(1).saturating_sub(block));
-                Some(ChannelView {
-                    remote_pubkey: remote_pubkey.to_string(),
-                    funding_outpoint: format!("{txid}:{output}"),
-                    capacity_sat: msat(&channel["total_msat"])? / 1000,
-                    local_initiator: channel["opener"].as_str() == Some("local"),
-                    announced: channel["private"].as_bool() == Some(false),
-                    confirmations,
-                    active: state == "CHANNELD_NORMAL"
-                        && channel["peer_connected"].as_bool() == Some(true),
-                    channel_type: channel_type(&channel["channel_type"]),
-                })
-            })
+            .filter_map(|channel| live_channel(channel, remote_pubkey, height))
             .collect())
     }
 
@@ -698,6 +675,32 @@ impl LightningBackend for ClnBackend {
     }
 }
 
+/// A channel with `remote_pubkey` in `listpeerchannels`, while our node's best block is `height`.
+/// `None` when it is closing or gone: a lease or a ring cannot count on it.
+fn live_channel(channel: &Value, remote_pubkey: &str, height: u32) -> Option<ChannelView> {
+    let state = channel["state"].as_str()?;
+    if !LIVE_STATES.contains(&state) {
+        return None;
+    }
+    let txid = channel["funding_txid"].as_str()?;
+    let output = channel["funding_outnum"].as_u64()?;
+    let confirmations = channel["short_channel_id"]
+        .as_str()
+        .and_then(scid_block)
+        .map_or(0, |block| height.saturating_add(1).saturating_sub(block));
+    Some(ChannelView {
+        remote_pubkey: remote_pubkey.to_string(),
+        funding_outpoint: format!("{txid}:{output}"),
+        channel_id: channel["channel_id"].as_str().map(str::to_string),
+        capacity_sat: msat(&channel["total_msat"])? / 1000,
+        local_initiator: channel["opener"].as_str() == Some("local"),
+        announced: channel["private"].as_bool() == Some(false),
+        confirmations,
+        active: state == "CHANNELD_NORMAL" && channel["peer_connected"].as_bool() == Some(true),
+        channel_type: channel_type(&channel["channel_type"]),
+    })
+}
+
 /// The channel type in `listpeerchannels`' `channel_type`: its feature bits. A channel without
 /// one (a node too old to say) is of a type not reported.
 fn channel_type(channel_type: &Value) -> ChannelType {
@@ -735,6 +738,45 @@ mod tests {
         );
         assert_eq!(channel_type(&Value::Null), ChannelType::Unknown);
         assert_eq!(channel_type(&json!({"bits": ["22"]})), ChannelType::Unknown);
+    }
+
+    /// Core Lightning lists a spliced channel under its new funding transaction, with the short
+    /// channel id and the capacity that go with it. Its `channel_id` stays.
+    #[test]
+    fn a_spliced_channel_keeps_its_id() {
+        let mut channel = json!({
+            "state": "CHANNELD_NORMAL", "peer_connected": true, "opener": "local",
+            "private": false, "total_msat": 2_000_000_000u64, "short_channel_id": "101x1x0",
+            "channel_id": "5a".repeat(32), "funding_txid": "ab".repeat(32), "funding_outnum": 0,
+        });
+        let view = |channel: &Value| live_channel(channel, "02", 210).expect("it is open");
+        let before = view(&channel);
+        assert_eq!(
+            (before.confirmations, before.capacity_sat),
+            (110, 2_000_000)
+        );
+        // While the splice waits for its confirmations the channel is open as before.
+        channel["state"] = json!("CHANNELD_AWAITING_SPLICE");
+        assert_eq!(view(&channel).channel_id, before.channel_id);
+        channel["state"] = json!("CHANNELD_NORMAL");
+        channel["funding_txid"] = json!("cd".repeat(32));
+        channel["short_channel_id"] = json!("201x4x0");
+        channel["total_msat"] = json!(3_000_000_000u64);
+        let after = view(&channel);
+        assert_eq!((after.confirmations, after.capacity_sat), (10, 3_000_000));
+        assert_ne!(after.funding_outpoint, before.funding_outpoint);
+        assert_eq!(after.channel_id, before.channel_id);
+        assert!(
+            after
+                .names()
+                .any(|name| before.names().any(|known| known == name))
+        );
+        // A node that gives no id is known by its outpoint alone.
+        channel["channel_id"] = Value::Null;
+        let names: Vec<_> = view(&channel).names().map(str::to_string).collect();
+        assert_eq!(names, [after.funding_outpoint]);
+        channel["state"] = json!("ONCHAIN");
+        assert_eq!(live_channel(&channel, "02", 210), None);
     }
 
     #[test]

@@ -114,3 +114,17 @@ the plan above, which had guessed two things wrong.
   transaction in another block (#104).
 - These are required of every backend (no default bodies), so a wrapper such as the agent's `Guard`
   cannot silently miss one.
+
+### Notes (2026-12-28): a spliced channel is the same channel
+
+- **`ChannelView::channel_id` is the id that a channel keeps through every splice.** Core Lightning and LDK
+  Server list a spliced channel under its new funding outpoint, with the capacity and the confirmations that
+  go with it. By its outpoint alone, a leased channel looked closed after a splice, and an old channel looked
+  like a new one. LND does not splice and gives no id: there a channel is known by its outpoint alone.
+- **Whoever notes a channel to know it again notes both names** (`ChannelView::names`): the channels that were
+  there before a lease or a ring, and the ones that a run of ours was promised or paid for.
+- **A look finds what is there when it looks.** When a channel is spliced and then closed between two looks,
+  the watch asks for the close at the outpoint it knew last. If the node does not know that one any more, the
+  lease ends without a word on who closed it or when.
+- **Runs written before this have no id.** They are read as before and note it at their next look. An older
+  agent refuses the state of a run that has one.

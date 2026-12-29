@@ -24,6 +24,8 @@ pub(crate) struct Channel {
     pub(crate) opener: String,
     pub(crate) peer: String,
     pub(crate) outpoint: String,
+    /// What the channel keeps through a splice. LND gives none.
+    pub(crate) channel_id: Option<String>,
     pub(crate) capacity_sat: u64,
     pub(crate) announced: bool,
     pub(crate) confirmations: u32,
@@ -530,6 +532,7 @@ impl LightningBackend for Node {
             opener: self.id(),
             peer: req.remote_pubkey.clone(),
             outpoint: outpoint.clone(),
+            channel_id: Some(sha256_hex(outpoint.as_bytes())),
             capacity_sat: req.capacity_sat,
             announced: req.announce,
             confirmations: 0,
@@ -574,6 +577,7 @@ impl LightningBackend for Node {
             .map(|c| ChannelView {
                 remote_pubkey: remote.to_string(),
                 funding_outpoint: c.outpoint.clone(),
+                channel_id: c.channel_id.clone(),
                 capacity_sat: c.capacity_sat,
                 local_initiator: c.opener == me,
                 announced: c.announced,
@@ -637,6 +641,21 @@ pub(crate) fn confirm(world: &Arc<Mutex<World>>, outpoint: &str, confirmations: 
     for c in w.channels.iter_mut().filter(|c| c.outpoint == outpoint) {
         c.confirmations = confirmations;
     }
+}
+
+/// Splices the channel at `outpoint` to `capacity_sat`, as both nodes show it once that is locked
+/// in: under the outpoint of its new funding transaction, which the confirmations count from. The
+/// new outpoint.
+pub(crate) fn splice(world: &Arc<Mutex<World>>, outpoint: &str, capacity_sat: u64) -> String {
+    let mut w = world.lock().expect("world");
+    let mut channels = w.channels.iter_mut();
+    let channel = channels
+        .find(|c| c.outpoint == outpoint)
+        .expect("an open channel");
+    channel.outpoint = format!("{}:1", sha256_hex(outpoint.as_bytes()));
+    channel.capacity_sat = capacity_sat;
+    channel.confirmations = 6;
+    channel.outpoint.clone()
 }
 
 /// Buyer and seller up to the point where the buyer's payment is locked.
@@ -851,6 +870,7 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
             opener: opener.to_string(),
             peer: peer.to_string(),
             outpoint: outpoint.clone(),
+            channel_id: None,
             capacity_sat,
             announced,
             confirmations: 6,

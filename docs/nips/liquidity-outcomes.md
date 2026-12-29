@@ -27,7 +27,7 @@ an outcome sent again after a restart is the same event.
 | `result` | how it ended (see below) |
 | `closer` | for `closed-early` only: the role of the node that closed, as the author's node saw it, or `unknown` |
 | `height` | optional: `["height", <funding block>, <close block>?]`, as the author's node saw them |
-| `outpoint` | optional, announced channels only: the funding outpoint `txid:vout` |
+| `outpoint` | optional, announced channels only: the funding outpoint `txid:vout`, the first one if the channel was spliced since |
 | `instance` | optional: the instance that coordinated, hex |
 
 A lease names its `seller` and its `buyer`; a ring edge names its `opener` (the member that owed the channel)
@@ -36,7 +36,7 @@ and its `receiver`. The author is one of the two, or an instance.
 | `k` | `result` | meaning |
 |---|---|---|
 | `lease` | `kept` | the channel stood until the lease had run its length |
-| `lease` | `closed-early` | the channel closed before the lease had run its length |
+| `lease` | `closed-early` | before the lease had run its length, the channel closed, or a splice left it with less than was leased (`closer` is then `unknown`) |
 | `lease` | `unpaid` | the lease ran its length and the buyer never paid the completion share it was billed |
 | `lease` | `slashed` | the buyer's bond was taken (instance only) |
 | `ring` | `opened` | the opener's channel to the receiver was there by the end of the window |

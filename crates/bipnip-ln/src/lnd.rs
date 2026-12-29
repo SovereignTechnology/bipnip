@@ -732,6 +732,7 @@ impl LightningBackend for LndBackend {
                 confirmations,
                 remote_pubkey: ch.remote_pubkey,
                 funding_outpoint: ch.channel_point,
+                channel_id: None,
                 capacity_sat: u64::try_from(ch.capacity).unwrap_or(0),
                 local_initiator: ch.initiator,
                 announced: !ch.private,
@@ -753,6 +754,7 @@ impl LightningBackend for LndBackend {
             out.push(ChannelView {
                 remote_pubkey: ch.remote_node_pub,
                 funding_outpoint: ch.channel_point,
+                channel_id: None,
                 capacity_sat: u64::try_from(ch.capacity).unwrap_or(0),
                 local_initiator: ch.initiator == Initiator::Local as i32,
                 announced: !ch.private,
