@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-use super::policy::PolicyStore;
+use super::policy::{Ask, Parked, PolicyStore};
 use super::server::serve;
 use super::session::{KIND_WEB_REQUEST, START_EVERY_SECS};
 use crate::config::Config;
@@ -703,6 +703,58 @@ async fn an_approved_request_that_cannot_start_yet_stays_approvable() {
     };
     tokio::select! {
         end = agent.run(&world, "retry") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// The person who approves reads the parameters by name. A list names none of them, so it is
+/// refused, and so is the approval of one that an earlier agent parked.
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_given_as_a_list_are_neither_parked_nor_approved() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate().public_key();
+    let agent = Agent::new("list", &url, &instance, "max_runs = 1", 5);
+    // Two years, 1 % of the fee upfront, 100 confirmations, not announced.
+    let offer = json!([500_000, 1_000_000, 105_120, 0, 85_000, 2, 1, 100, false]);
+    let checks = async {
+        let refused = error(&agent.socket(), "lease.offer", offer.clone()).await;
+        assert_eq!(refused["code"], json!("bad-request"), "{refused}");
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+
+        let store = PolicyStore::open(&agent.config.policy_dir()).expect("store");
+        store
+            .park(&Parked {
+                approval: "ab12".into(),
+                at: unix_now(),
+                method: "lease.offer".into(),
+                params: offer.clone(),
+                ask: Ask {
+                    capacity_sat: 1_000_000,
+                    feerate_sat_vb: 2,
+                    sale_ppb_per_block: Some(808),
+                    ..Ask::default()
+                },
+                over: vec!["max_runs".into()],
+                session: None,
+            })
+            .expect("park");
+        let approval = json!({"approval": "ab12"});
+        let refused = error(&agent.socket(), "approve", approval.clone()).await;
+        assert_eq!(refused["code"], json!("bad-request"), "{refused}");
+        assert_eq!(lease_state(&agent.socket()).await, None);
+        // It still waits, and can be denied.
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"][0]["params"], offer);
+        ok(&agent.socket(), "deny", approval).await;
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+    };
+    tokio::select! {
+        end = agent.run(&world, "list") => panic!("the daemon ended: {end:?}"),
         () = checks => {}
     }
 }

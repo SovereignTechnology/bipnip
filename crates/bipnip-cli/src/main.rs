@@ -503,10 +503,16 @@ fn describe_parked(parked: &Value) -> String {
         format!("approval {}", parked["approval"].as_str().unwrap_or("?")),
         format!("  asked for: {}", parked["method"].as_str().unwrap_or("?")),
     ];
-    if let Some(params) = parked["params"].as_object() {
-        for (key, value) in params {
-            lines.push(format!("    {key}: {value}"));
+    match &parked["params"] {
+        Value::Null => {}
+        Value::Object(params) => {
+            for (key, value) in params {
+                lines.push(format!("    {key}: {value}"));
+            }
         }
+        // The agent refuses such a request, but may have parked it before it did. Without names
+        // it cannot be put in words: it is shown as it is, rather than left out.
+        other => lines.push(format!("    {other}")),
     }
     let mut would = format!(
         "  it would: pay up to {} sat in fees, open up to {} sat of channels, lock {} sat of bond",
@@ -734,6 +740,24 @@ mod tests {
         }
         // A take opens nothing, and says nothing of fee rates.
         assert!(!describe_parked(&parked).contains("sat/vB"));
+    }
+
+    #[test]
+    fn parameters_parked_as_a_list_are_shown_too() {
+        // Two years, 1 % of the fee upfront, not announced: none of it is in `ask`.
+        let parked = json!({
+            "approval": "3f2a", "at": 5, "method": "lease.offer",
+            "params": [500_000, 1_000_000, 105_120, 0, 85_000, 2, 1, 100, false],
+            "ask": {"fee_sat": 0, "capacity_sat": 1_000_000, "bond_sat": 0, "peer": null,
+                    "feerate_sat_vb": 2, "sale_ppb_per_block": 808},
+            "over": ["asked from a paired web page"],
+            "asked_by": {"session": "5c0a", "label": "desk"},
+        });
+        let text = describe_parked(&parked);
+        assert!(
+            text.contains("\n    [500000,1000000,105120,0,85000,2,1,100,false]\n"),
+            "{text}"
+        );
     }
 
     #[test]

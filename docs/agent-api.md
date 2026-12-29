@@ -30,7 +30,8 @@ many connections, or a page asking too often), `node` (the Lightning node could 
 A client has ten seconds to send its request line. At most 16 connections are served at once. A client
 that reads slower than the agent writes loses lines; the agent never waits for a client.
 
-Unknown fields are errors. Amounts are integers in satoshi unless the name ends in `_msat`.
+Unknown fields are errors. `params` is an object that names each parameter; a list is an error. Amounts are
+integers in satoshi unless the name ends in `_msat`.
 
 ## What never crosses the socket
 
