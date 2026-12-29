@@ -683,7 +683,10 @@ pub async fn step_buyer(
     }
     match link.poll().await {
         Err(e) => report.problems.push(e),
-        Ok(received) => {
+        Ok(mut received) => {
+            // That the lease is canceled comes first: the seller's invoice, read again after a try
+            // that failed, is not paid for a lease that is already over.
+            received.sort_by_key(|m| !matches!(m.incoming, Incoming::Canceled { .. }));
             for message in received {
                 match run
                     .on_message(message.incoming, &message.sender, &checked, now)

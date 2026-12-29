@@ -3478,10 +3478,13 @@ async fn a_take_the_instance_ends_is_followed_while_its_payment_may_be_out() {
             // which is read again, is not paid any more.
             stage.world.lock().expect("world").fail_payment_lookups = 1;
             let unsaid = stage.to_buyer(&mut buyer, &end).await;
-            assert!(
-                matches!(unsaid, Err(RunError::Step(LeaseStepError::Node(_)))),
-                "{unsaid:?}"
-            );
+            // What was refused is told all the same.
+            let told = match &unsaid {
+                Err(RunError::Refused(_)) => refused,
+                Err(RunError::Step(LeaseStepError::Node(_))) => !refused,
+                _ => false,
+            };
+            assert!(told, "{unsaid:?}");
             let mut buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
             assert_eq!(buyer.state(), BuyerState::Paid);
             let again = stage.to_buyer(&mut buyer, &invoice).await;
@@ -3509,12 +3512,13 @@ async fn a_channel_reported_for_a_payment_the_node_does_not_know_does_not_hold_t
             let outpoint = format!("{}:0", "ab".repeat(32));
             lease_wire::channel_opened(stage.order_id, buyer.contract(), &outpoint).expect("report")
         };
-        // It ends with the invoice, and not before: the node may still be looking for a route.
-        let (stage, _seller, mut buyer, invoice) = undecided_upfront(bond).await;
+        // It ends once no invoice for it can be good any more, and not before: the node may still
+        // be looking for a route.
+        let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
         let message = report(&buyer, &stage);
         stage.to_buyer(&mut buyer, &message).await.expect("report");
         assert_eq!(buyer.state(), BuyerState::Verifying);
-        let over = upfront_expiry(&invoice);
+        let over = NOW + 49 * 3_600;
         for (at, state) in [
             (NOW, BuyerState::Verifying),
             (over - 1, BuyerState::Verifying),

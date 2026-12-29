@@ -2000,6 +2000,35 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     assert!(!buyer.to_json().expect("json").contains("seller_key"));
 }
 
+/// A seller's invoice whose payment failed is read again at every step. Once the instance's word
+/// that the lease is over is there too, it is not paid any more, although it was written first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upfront_invoice_is_not_paid_beside_a_cancel_of_its_lease() {
+    let wired = Wired::on("canceled-upfront", LocalRelay::builder().build()).await;
+    let stage = &wired.stage;
+    let (_, mut buyer, upfront) = stage.taken().await;
+    wired.seller_says(BindingAction::Bind, NOW - 60).await;
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+    let invoice = to_buyer(stage, &upfront, NOW);
+    stage.no_route(true);
+    link.deliver(vec![invoice.clone()], true);
+    let stepped = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+    stepped.expect("step");
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Taking, 1));
+
+    // After a restart nothing holds the next try back.
+    stage.no_route(false);
+    let mut buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let canceled = to_buyer(stage, &stage.canceled(), NOW + 60);
+    link.deliver(vec![invoice, canceled], true);
+    let stepped = step_buyer(&mut buyer, &mut link, node, store, NOW + 120).await;
+    assert_eq!(stepped.expect("step").problems, Vec::<String>::new());
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert_eq!((stage.tries(), stage.payments()), (1, 0));
+}
+
 /// An upfront invoice that our node could not pay in time is given up, and said to be, once the
 /// node says that no payment of it is out. Until then it may be.
 #[tokio::test(flavor = "multi_thread")]

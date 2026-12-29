@@ -2164,8 +2164,10 @@ impl BuyerRun {
             }
             // A refusal ends a take the instance never accepted. Once it sent us a bond invoice
             // it did accept it, and a refusal (of a take sent twice, say) changes nothing.
+            // While our node gives an error the next look (`tick`) follows it up and says so; what
+            // the instance refused is told now.
             if self.state == BuyerState::Taking && self.bond.is_none() {
-                self.end_unless_out(backend).await?;
+                let _ = self.end_unless_out(backend).await;
             }
             return Err(RunError::Refused(reason.clone()));
         }
@@ -2360,9 +2362,13 @@ impl BuyerRun {
     /// When the seller's upfront invoice stops being good (unix seconds): when it says, and never
     /// later than one made in time for this contract can be. `None` for one that cannot be read.
     fn upfront_good_until(&self, bolt11: &str) -> Option<u64> {
-        let latest = (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS);
         let expires_at = Bolt11Invoice::from_str(bolt11).ok()?.expires_at()?;
-        Some(expires_at.as_secs().min(latest))
+        Some(expires_at.as_secs().min(self.upfront_over_at()))
+    }
+
+    /// When no upfront invoice made in time for this contract is good any more (unix seconds).
+    fn upfront_over_at(&self) -> u64 {
+        (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS)
     }
 
     /// Where the upfront payment stands as the lease is canceled, up to `Verifying`. The preimage
@@ -2504,12 +2510,11 @@ impl BuyerRun {
                 return Ok(Vec::new());
             }
             // The seller reported a channel for a payment it cannot hold yet. As in `Paid`, one may
-            // still go out until the invoice has expired: after a restart of ours the node may
-            // still be looking for a route for it.
+            // still go out while its invoice is good: after a restart of ours the node may still be
+            // looking for a route for it. The invoice is not stored in this state, so the wait is
+            // for the latest time that any invoice of this contract can be good.
             None => {
-                let kept = self.upfront_invoice.as_deref();
-                let until = kept.and_then(|bolt11| self.upfront_good_until(bolt11));
-                if until.is_some_and(|at| now < at) {
+                if now < self.upfront_over_at() {
                     self.waiting_on = Some("our node has no record of the upfront payment".into());
                 } else {
                     self.state = BuyerState::Canceled;
