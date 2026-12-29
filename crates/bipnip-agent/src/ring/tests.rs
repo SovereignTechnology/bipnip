@@ -2365,6 +2365,21 @@ fn as_json(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
+/// Checks that `messages` is one commit to `ring`, signed by `identity`. Not the same bytes as the
+/// commit before it: each is signed anew.
+fn assert_one_commit(messages: &[Message], ring: &Ring, identity: &Keys) {
+    let [commit] = messages else {
+        panic!("expected the commit, got {messages:?}");
+    };
+    let Some(Payload::Ring(RingPayload::Commit(commit))) = &commit.get_inner_message_kind().payload
+    else {
+        panic!("not a commit");
+    };
+    commit
+        .verify(ring, &identity.public_key())
+        .expect("the commit verifies");
+}
+
 /// A commit goes out again after a growing wait until the ring opens: a relay took it, but an
 /// instance that was down then never reads it (#74). Also after a bond invoice, which shows that
 /// the instance has the commit: a repeat is answered with what we missed since.
@@ -2386,16 +2401,7 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let again = run
         .repeats(identity, NOW + FIRST, Repeats::Answered)
         .expect("repeats");
-    let [commit] = again.as_slice() else {
-        panic!("expected the commit, got {again:?}");
-    };
-    let Some(Payload::Ring(RingPayload::Commit(commit))) = &commit.get_inner_message_kind().payload
-    else {
-        panic!("not a commit");
-    };
-    commit
-        .verify(&ring, &identity.public_key())
-        .expect("the commit sent again verifies");
+    assert_one_commit(&again, &ring, identity);
     run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let run = restarted(run);
@@ -2426,7 +2432,7 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let again = run
         .repeats(identity, NOW + FIRST, Repeats::Answered)
         .expect("repeats");
-    assert_eq!(as_json(&again), as_json(&first));
+    assert_one_commit(&again, &ring, identity);
     // Once the ring is open there is nothing to ask for.
     table
         .deliver(&mut run, 0, table.opens(&[0, 1, 2], &ring))
@@ -4463,6 +4469,13 @@ async fn what_the_instance_says_again_changes_nothing() {
         assert!(out.is_empty());
         assert_eq!(run.state(), RingState::Open);
     }
+    // Another invoice is not a repeat.
+    let another = table.bond_invoice(&ring, &table.house, BOND, 300, 6).await;
+    let refused = table.deliver(run, 1, another).await;
+    assert!(
+        matches!(refused, Err(RingRunError::OutOfOrder(_))),
+        "{refused:?}"
+    );
     table.deliver(run, 1, closed.clone()).await.expect("closed");
     claimed_invoice(&run.tick(node, NOW + 10).await.expect("tick"), &ring);
     let before = run.to_json().expect("json");
