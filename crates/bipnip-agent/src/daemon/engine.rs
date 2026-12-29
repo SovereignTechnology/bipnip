@@ -30,7 +30,9 @@ use super::api::{
     self, ApiError, Call, Code, LeaseOfferParams, LeaseTakeParams, PairApprove, Request,
     RingCreateParams, RingJoinParams,
 };
-use super::policy::{Ask, Grant, Guard, Parked, PolicyStore, Usage, over, seller_reasons};
+use super::policy::{
+    Ask, AskedLease, AskedRing, Grant, Guard, Parked, PolicyStore, Usage, over, seller_reasons,
+};
 use super::reads::Reader;
 use super::session::{self, SessionStore, Signed};
 use crate::binding::make_binding_event;
@@ -274,21 +276,39 @@ impl Run {
             }
             // A buyer pays the lease's whole fee and, where the order asks, locks a bond. A fee
             // that cannot be computed is taken as the largest there is, so it passes no limit.
-            Run::Buyer(run) => Ask {
-                fee_sat: run.contract().terms.total_fee_sat().unwrap_or(u64::MAX),
-                capacity_sat: 0,
-                bond_sat: run.bond_sat(),
-                peer: Some(run.contract().seller_node.to_string()),
-                ..Ask::default()
-            },
+            Run::Buyer(run) => {
+                let terms = &run.contract().terms;
+                Ask {
+                    fee_sat: terms.total_fee_sat().unwrap_or(u64::MAX),
+                    capacity_sat: 0,
+                    bond_sat: run.bond_sat(),
+                    peer: Some(run.contract().seller_node.to_string()),
+                    lease: Some(AskedLease {
+                        duration_blocks: terms.duration_blocks,
+                        min_confirmations: terms.min_confirmations,
+                        upfront_percent: terms.upfront_percent,
+                        announce: terms.announce,
+                    }),
+                    ..Ask::default()
+                }
+            }
             // A ring member opens one channel, paying its funding fee, and, where the ring asks,
             // locks a bond.
-            Run::Ring(run) => Ask {
-                capacity_sat: run.terms().capacity_sat,
-                bond_sat: run.terms().bond_sat,
-                feerate_sat_vb: run.feerate_sat_vb(),
-                ..Ask::default()
-            },
+            Run::Ring(run) => {
+                let terms = run.terms();
+                Ask {
+                    capacity_sat: terms.capacity_sat,
+                    bond_sat: terms.bond_sat,
+                    feerate_sat_vb: run.feerate_sat_vb(),
+                    ring: Some(AskedRing {
+                        slots: run.slots(),
+                        open_window_secs: terms.open_window_secs,
+                        announce: terms.announce,
+                        rules: terms.rules,
+                    }),
+                    ..Ask::default()
+                }
+            }
         }
     }
 }
@@ -1620,12 +1640,12 @@ impl Engine {
                     return Err(self.park(request, ask, reasons, now, session));
                 }
             }
-            // An approval is for the request as it was shown. If the order now asks for more,
-            // it is a different request.
+            // An approval is for the request as it was shown. If the order now asks for more, or
+            // gives less for it, it is a different request.
             Some(parked) if !ask.within(&parked.ask) => {
                 return Err(ApiError::refused(
                     "what this request would do has changed since it was parked (the order \
-                     asks for more, or names another node); deny it and ask again",
+                     asks for more, has other terms, or names another node); deny it and ask again",
                 ));
             }
             Some(_) => {}

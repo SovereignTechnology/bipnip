@@ -531,6 +531,34 @@ fn describe_parked(parked: &Value) -> String {
         would.push_str(&format!(", sell at no less than {price} ppb per block"));
     }
     lines.push(would);
+    // What it gets for that. The approval is for these terms too; a request parked before the
+    // agent kept them has none.
+    let (lease, ring) = (&ask["lease"], &ask["ring"]);
+    if lease.is_object() {
+        lines.push(format!(
+            "  the lease: at least {} blocks, paid after at least {} confirmations, up to {}% of \
+             the fee upfront, announced: {}",
+            lease["duration_blocks"],
+            lease["min_confirmations"],
+            lease["upfront_percent"],
+            lease["announce"]
+        ));
+    }
+    if ring.is_object() {
+        let mut terms = format!(
+            "  the ring: {} members, {} s to open the channels, announced: {}",
+            ring["slots"], ring["open_window_secs"], ring["announce"]
+        );
+        for (rule, what) in [
+            ("min_channels", "public channels"),
+            ("min_capacity_sat", "sat of public capacity"),
+        ] {
+            if let Some(least) = ring["rules"][rule].as_u64() {
+                terms.push_str(&format!(", every node with at least {least} {what}"));
+            }
+        }
+        lines.push(terms);
+    }
     for reason in parked["over"].as_array().into_iter().flatten() {
         lines.push(format!("  parked: {}", reason.as_str().unwrap_or_default()));
     }
@@ -756,6 +784,47 @@ mod tests {
         let text = describe_parked(&parked);
         assert!(
             text.contains("\n    [500000,1000000,105120,0,85000,2,1,100,false]\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_terms_an_approval_is_for_are_shown_beside_the_amounts() {
+        let take = json!({
+            "approval": "3f2a", "method": "lease.take", "params": {"capacity_sat": 600_000},
+            "ask": {"fee_sat": 2_500, "capacity_sat": 0, "bond_sat": 0, "peer": "02ab",
+                    "feerate_sat_vb": 0,
+                    "lease": {"duration_blocks": 4_320, "min_confirmations": 3,
+                              "upfront_percent": 50, "announce": false}},
+            "over": ["max_runs"],
+        });
+        let text = describe_parked(&take);
+        assert!(
+            text.contains(
+                "\n  the lease: at least 4320 blocks, paid after at least 3 confirmations, up to \
+                 50% of the fee upfront, announced: false\n"
+            ),
+            "{text}"
+        );
+        let ring = |rules: Value| {
+            describe_parked(&json!({
+                "approval": "3f2b", "method": "ring.join", "params": {},
+                "ask": {"fee_sat": 0, "capacity_sat": 300_000, "bond_sat": 0, "peer": null,
+                        "feerate_sat_vb": 2,
+                        "ring": {"slots": 3, "open_window_secs": 172_800, "announce": true,
+                                 "rules": rules}},
+                "over": ["max_runs"],
+            }))
+        };
+        let line = "\n  the ring: 3 members, 172800 s to open the channels, announced: true";
+        let text = ring(json!({}));
+        assert!(text.contains(&format!("{line}\n")), "{text}");
+        let text = ring(json!({"min_channels": 5, "min_capacity_sat": 1_000_000}));
+        assert!(
+            text.contains(&format!(
+                "{line}, every node with at least 5 public channels, every node with at least \
+                 1000000 sat of public capacity\n"
+            )),
             "{text}"
         );
     }

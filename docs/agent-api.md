@@ -181,7 +181,14 @@ A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not s
 
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval
-is refused and the request must be asked again. An approval does not raise a limit.
+is refused and the request must be asked again. The same holds for a lease to take that is now shorter,
+pays its seller after fewer confirmations or more of the fee upfront, or has another announce flag, and for
+a ring that now has another size, opening window, announce flag or rules. An approval does not raise a
+limit.
+
+Approve or deny every parked request before going back to an agent from before approvals covered these
+terms: it cannot read a request parked with them (`<data_dir>/policy/approval-….json`), and answers neither
+`approvals` nor `status` while there is one.
 
 A run started by a one-shot command (`bipnip-agent lease …`, `ring …`) has no grant. The agent carries it
 on as that command would have; the person who typed it gave it its limits. Of the limits above, only
