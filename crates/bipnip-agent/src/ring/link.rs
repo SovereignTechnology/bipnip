@@ -133,7 +133,8 @@ pub async fn step(
             }
             // Only after a fetch that worked and read its whole window, and after what it
             // brought: an offer or a take must not end on a round that could not read its answer
-            // (#108, as #83 for leases), nor on one where a flood left older events unread.
+            // (#108, as #83 for leases), nor a ring on one that could not read how it ended, nor
+            // either on one where a flood left older events unread.
             if link.read_complete() && run.expire_unanswered(now) {
                 store.save(run)?;
             }

@@ -1783,7 +1783,7 @@ impl Engine {
             }
             Run::Ring(run) => {
                 let out = run
-                    .cancel(request_id)
+                    .cancel(request_id, unix_now())
                     .map_err(|e| ApiError::refused(e.to_string()))?;
                 self.rings.save(run).map_err(internal)?;
                 for message in &out {

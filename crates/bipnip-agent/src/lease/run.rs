@@ -417,6 +417,8 @@ pub struct SellerRun {
     /// in a run taken up again in `Opening`, one it may have made before it stopped. Until then
     /// no other run takes a channel to the buyer or opens one beside it. Not stored.
     open_under_way: Option<Opening>,
+    /// Why the run ended by itself, until its operator was told. Not stored.
+    note: Option<String>,
 }
 
 /// A seller's run as stored. Nothing in it is secret.
@@ -538,6 +540,7 @@ impl SellerRun {
             open_asked_at: None,
             held: HeldChannels::default(),
             open_under_way: None,
+            note: None,
         };
         (run, Outgoing::ToInstance(message))
     }
@@ -679,6 +682,7 @@ impl SellerRun {
             open_asked_at: record.open_asked_at,
             held: HeldChannels::default(),
             open_under_way: None,
+            note: None,
         })
     }
 
@@ -858,6 +862,11 @@ impl SellerRun {
     /// Records whether the current state's answer still has to be sent. Stored with the run.
     pub fn set_unsent(&mut self, unsent: bool) {
         self.unsent = unsent;
+    }
+
+    /// Why the run ended by itself, once, for its operator.
+    pub fn take_note(&mut self) -> Option<String> {
+        self.note.take()
     }
 
     /// Records that what the current state owes the instance reached a relay at `now` (unix
@@ -1134,6 +1143,18 @@ impl SellerRun {
         match (incoming, self.state) {
             (Incoming::Take { take, .. }, SellerState::Open) => {
                 let (contract, _vouched_for) = lease_wire::check_take(&self.offer, &take, now)?;
+                // Asked before the invoice: once the buyer has paid, a channel we may not open
+                // costs it the wait for its money. The instance takes no second take for an
+                // offer, so the lease ends here, and the buyer has its bond back.
+                if let Some(why) = backend.refuses_peer(&contract.buyer_node.to_string()) {
+                    self.state = SellerState::Canceled;
+                    self.note = Some(format!(
+                        "the buyer gets no lease, and the offer ends: {why}"
+                    ));
+                    return Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
+                        order_id, now,
+                    ))]);
+                }
                 // The offer's rules, on our own node's graph: the instance checked them on its
                 // graph, which we do not take on its word. A miss may be gossip that has not
                 // reached our node yet; the take is looked at again until its contract is stale.

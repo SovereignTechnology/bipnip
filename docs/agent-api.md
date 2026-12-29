@@ -99,6 +99,12 @@ any, is paid), `closed` (the channel went first, or the node cannot tell when, o
 seller whether the completion share was paid), `unpaid` (a seller billed and was never paid) or `unbilled`
 (a buyer was never billed).
 
+`ring.cancel` leaves a ring that is still filling. A member that committed stays in while the ring's window is
+open: the others count on its channel. Once the window is over `ring.cancel` ends the run without waiting
+longer to hear how the ring ended, and gives up a bond that may be owed to it. The agent does the same by
+itself a day after the window, in a ring with a bond a day after the seven days to claim one. Such a run ends
+`partial`, and its outcome is written only if the node saw the channel opened to it.
+
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
@@ -171,8 +177,10 @@ capacity offered (where an offer is cheapest). That is checked twice:
    from the moment it starts, whether or not it ends up paying or opening.
 2. At the node. A run reaches the node only through its grant: the invoices it pays may add up to its fee
    and its bond and no more, the channels it opens to the capacity and the funding fee rate it was
-   granted and no more, and with `allowed_peers` set it opens only to those. A grant written before fee
-   rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
+   granted and no more, and with `allowed_peers` set it opens only to those. It asks before it promises a
+   channel: when the one would go to a node that is not listed, a ring member does not commit and a seller
+   sends no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written
+   before fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice.
 
