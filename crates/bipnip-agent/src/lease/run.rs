@@ -2322,7 +2322,8 @@ impl BuyerRun {
                 self.node_address.clone(),
             ))]),
             (BuyerState::Released, Some(outpoint), Some(seller_trade)) => {
-                let proof = self.lease.verify_channel(backend, outpoint).await?;
+                let id = self.watch.channel_id.as_deref();
+                let proof = self.lease.verify_channel(backend, outpoint, id).await?;
                 let secret = self.lease.release(&proof)?;
                 Ok(vec![Outgoing::ToPeer {
                     to: seller_trade,
@@ -2751,16 +2752,13 @@ impl BuyerRun {
             self.waiting_on = None;
             return Ok(Vec::new());
         };
-        let verified = self.lease.verify_channel(backend, &outpoint).await;
-        // The channel can be spliced as soon as the seller has the preimage, and our node counts
-        // from the splice then. The lease counts from the block that holds the channel's funding
-        // now, so that is noted first. Here, for nothing may come between the checks below and
-        // the hold. A look that cannot tell holds back no payment.
-        let watch = if verified.is_ok() {
-            self.noted(backend).await
-        } else {
-            Watch::default()
-        };
+        // The channel can be spliced once it is confirmed, and our node shows it at another outpoint
+        // and counts from the splice then. So its id is noted before that, and the block that holds
+        // its funding now, from which the lease counts. The check comes after it: nothing may come
+        // between that and the hold. A look that cannot tell holds back no payment.
+        self.watch = self.noted(backend).await;
+        let id = self.watch.channel_id.as_deref();
+        let verified = self.lease.verify_channel(backend, &outpoint, id).await;
         match verified {
             Ok(proof) if held::is_among(&self.channels_before, proof.channel()) => {
                 self.stall.clear();
@@ -2780,8 +2778,7 @@ impl BuyerRun {
             }
             Ok(proof) => {
                 let secret = self.lease.release(&proof)?;
-                // Known from here on, should a splice move the channel before the next look.
-                self.watch = watch;
+                // Known from here on, whether the look before the check could tell or not.
                 self.watch
                     .channel_id
                     .clone_from(&proof.channel().channel_id);

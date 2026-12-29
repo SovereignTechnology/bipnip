@@ -42,6 +42,22 @@ pub fn is_among(names: &[String], channel: &ChannelView) -> bool {
         .any(|name| names.iter().any(|noted| noted == name))
 }
 
+/// The one of `channels` at `outpoint` or, if a splice has moved it from there, the one with the
+/// `channel_id` that our node gave for it while it was at that outpoint.
+pub fn find<'a>(
+    channels: &'a [ChannelView],
+    outpoint: &str,
+    channel_id: Option<&str>,
+) -> Option<&'a ChannelView> {
+    let there = channels.iter().find(|c| c.funding_outpoint == outpoint);
+    there.or_else(|| {
+        let id = channel_id?;
+        channels
+            .iter()
+            .find(|c| c.channel_id.as_deref() == Some(id))
+    })
+}
+
 /// What the runs sharing it hold. Clones share one set; [`HeldChannels::default`] is a set of its
 /// own, for a run nothing else is stepped beside.
 #[derive(Debug, Clone, Default)]
@@ -151,6 +167,38 @@ impl Drop for Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_is_found_at_its_outpoint_or_by_the_id_it_had_there() {
+        let channel = |outpoint: &str, id: Option<&str>| ChannelView {
+            remote_pubkey: String::new(),
+            funding_outpoint: outpoint.into(),
+            channel_id: id.map(str::to_string),
+            capacity_sat: 1,
+            local_initiator: false,
+            announced: true,
+            confirmations: 1,
+            active: true,
+            channel_type: bipnip_ln::ChannelType::Anchors,
+        };
+        let channels = [
+            channel("aa:0", None),
+            channel("bb:0", Some("b")),
+            channel("cc:0", Some("c")),
+        ];
+        for (outpoint, id, at) in [
+            ("aa:0", None, Some("aa:0")),
+            ("bb:0", Some("b"), Some("bb:0")),
+            ("bb:1", Some("b"), Some("bb:0")),
+            // Two that both fit: the one at the outpoint.
+            ("cc:0", Some("b"), Some("cc:0")),
+            ("bb:1", Some("d"), None),
+            ("bb:1", None, None),
+        ] {
+            let found = find(&channels, outpoint, id).map(|c| c.funding_outpoint.as_str());
+            assert_eq!(found, at, "{outpoint} {id:?}");
+        }
+    }
 
     #[test]
     fn clones_share_what_is_held_and_opens_count_while_kept() {

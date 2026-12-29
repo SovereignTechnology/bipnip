@@ -187,8 +187,9 @@ between the two trade keys over the same transport.
    remote = the seller's node, the agreed capacity, seller as initiator, the agreed channel type and
    announce flag, at least `confs` confirmations, and it was not there before the lease. A splice gives an
    old channel a new funding outpoint, so the agent also compares the id that a channel keeps through a
-   splice, where its node gives one. Then it sends `P` to the seller's trade key (`lease-preimage`). Before
-   this point `P` is never sent anywhere, and it never goes to the instance.
+   splice, where its node gives one. By that id it also knows the reported channel again if a splice moves it
+   before `P` has gone out, and checks it as it is after the splice. Then it sends `P` to the seller's trade key
+   (`lease-preimage`). Before this point `P` is never sent anywhere, and it never goes to the instance.
 6. **Settle.** The seller's agent checks that `P` hashes to `H`, settles the hold invoice with it and
    reports `lease-active`.
 7. **Completion.** At `funding height + duration`, the seller sends an ordinary invoice for the remaining

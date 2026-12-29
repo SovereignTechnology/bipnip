@@ -124,8 +124,8 @@ the plan above, which had guessed two things wrong.
 - **Whoever notes a channel to know it again notes both names** (`ChannelView::names`): the channels that were
   there before a lease or a ring, the ones that a run of ours opened, and the ones it was promised or paid
   for. An open is answered with the outpoint alone. A ring member asks for the id in the same step, for its ring
-  can end before the next one, and a seller notes it at its next look: a channel has to be confirmed before it
-  can be spliced.
+  can end before the next one. A seller notes it at its next look, and a buyer at every look until it has paid:
+  a channel has to be confirmed before it can be spliced.
 - **A look finds what is there when it looks.** When a channel is spliced and then closed between two looks,
   the watch asks for the close at the outpoint it knew last. If the node does not know that one any more, the
   lease ends without a word on who closed it or when. The same goes for a channel that was spliced before the

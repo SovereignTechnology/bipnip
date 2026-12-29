@@ -93,6 +93,8 @@ pub(crate) struct World {
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
+    /// After how many more channel lists every channel is closed.
+    pub(crate) close_after_lists: Option<u32>,
     /// How long a node takes for each channel list.
     pub(crate) channel_lists_take: std::time::Duration,
     /// How many payment lookups to fail next, as a node that does not answer.
@@ -573,6 +575,10 @@ impl LightningBackend for Node {
             w.hide_channel_lists -= 1;
             return Ok(Vec::new());
         }
+        match w.close_after_lists {
+            Some(0) => w.channels.clear(),
+            left => w.close_after_lists = left.map(|left| left - 1),
+        }
         Ok(w.channels
             .iter()
             .filter(|c| {
@@ -691,15 +697,18 @@ async fn a_lease_runs_end_to_end_and_the_preimage_leaves_only_after_the_check() 
     let outpoint = s.open(&seller, None, 2).await.expect("open");
     // Unconfirmed: the buyer's node sees it, but the check refuses, so nothing can be released.
     let early = b
-        .verify_channel(&buyer, &outpoint)
+        .verify_channel(&buyer, &outpoint, None)
         .await
         .expect_err("too early");
     assert!(matches!(early, LeaseStepError::Channel(_)), "{early}");
     confirm(&world, &outpoint, 2);
-    assert!(b.verify_channel(&buyer, &outpoint).await.is_err());
+    assert!(b.verify_channel(&buyer, &outpoint, None).await.is_err());
 
     confirm(&world, &outpoint, 3);
-    let proof = b.verify_channel(&buyer, &outpoint).await.expect("verified");
+    let proof = b
+        .verify_channel(&buyer, &outpoint, None)
+        .await
+        .expect("verified");
     assert_eq!(proof.funding_outpoint(), outpoint);
     let preimage = b.release(&proof).expect("release");
     s.settle(&seller, &preimage).await.expect("settle");
@@ -910,14 +919,17 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
         (elsewhere.as_str(), "a channel with another node"),
         ("ab:0", "an outpoint our node does not have"),
     ] {
-        let err = b.verify_channel(&buyer, outpoint).await.expect_err(what);
+        let err = b
+            .verify_channel(&buyer, outpoint, None)
+            .await
+            .expect_err(what);
         assert!(matches!(err, LeaseStepError::Channel(_)), "{what}: {err}");
     }
     // A larger channel than agreed is fine, and so is a taproot one.
     let larger = push(&seller.id(), &buyer.id(), 2_500_000, true);
-    assert!(b.verify_channel(&buyer, &larger).await.is_ok());
+    assert!(b.verify_channel(&buyer, &larger, None).await.is_ok());
     let taproot = of_type(ChannelType::Taproot);
-    assert!(b.verify_channel(&buyer, &taproot).await.is_ok());
+    assert!(b.verify_channel(&buyer, &taproot, None).await.is_ok());
 }
 
 #[tokio::test]
@@ -927,7 +939,7 @@ async fn a_proof_from_another_lease_releases_nothing() {
     let outpoint = s.open(&seller, None, 2).await.expect("open");
     confirm(&world, &outpoint, 3);
     let proof = first
-        .verify_channel(&buyer, &outpoint)
+        .verify_channel(&buyer, &outpoint, None)
         .await
         .expect("verified");
 
