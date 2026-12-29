@@ -30,7 +30,9 @@ middleman. The buyer, the party at risk, holds nothing.
 - The seller opens the channel (from its node's wallet, or as a vortex-ng coinjoin output) and reports
   the funding outpoint. The buyer's agent verifies the channel **on its own node**: remote = the seller,
   capacity, seller-initiated, channel type, announce flag, the agreed confirmations. Only then does it
-  send P to the seller (directly to the seller's trade key). The seller settles.
+  send P to the seller (directly to the seller's trade key). The seller settles. The buyer has that key from
+  the instance, so it pays only once the seller has shown the key to be its own, with proof of its node-bound
+  identity: otherwise the instance could name one of its own and be sent P.
 - If the seller never opens, the HTLC is cancelled or times out and the buyer is refunded. The instance
   never sees P before release and never holds lease funds.
 - **Duration** is not enforceable by protocol today, so the fee is split: an upfront share (above) and a

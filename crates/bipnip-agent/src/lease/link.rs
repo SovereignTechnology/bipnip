@@ -20,9 +20,10 @@
 //! each link the events addressed to its trade key ([`Link::deliver`]).
 //!
 //! Only messages a run could act on are asked for: its instance's and, while a seller waits for
-//! the preimage, its buyer's. Anyone can address a trade key; what strangers write to it is
-//! never read. The buyer's are asked for by the seller's own step ([`Link::poll_peer`]), on the
-//! daemon's link too: a round that could not read the instance still finds the preimage.
+//! the preimage, its buyer's, or while a buyer has an invoice to pay, its seller's. Anyone can
+//! address a trade key; what strangers write to it is never read. The peer's are asked for by the
+//! run's own step ([`Link::poll_peer`]), on the daemon's link too: a round that could not read the
+//! instance still finds the preimage.
 //!
 //! An answer no relay took is owed, not lost. The run is marked and saved, and the next step
 //! starts by making the message its state implies again and sending that. What is sent twice
@@ -42,7 +43,7 @@ use super::LeaseStepError;
 use super::run::{BuyerRun, BuyerState, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
-use crate::lease_wire::{self, Incoming};
+use crate::lease_wire::{self, Incoming, Opened};
 use crate::payee::{HeldBack, PayeeCheck};
 use crate::relay::{RELAY_TIMEOUT, connected, fetch_mail};
 use crate::ring_wire::{self, RingIncoming};
@@ -54,10 +55,8 @@ pub struct Received {
     pub id: EventId,
     /// When that event says it was made.
     pub at: Timestamp,
-    /// The message, with its own fields checked.
-    pub incoming: Incoming,
-    /// The key that authored the event.
-    pub sender: PublicKey,
+    /// The message, and who sent it.
+    pub opened: Opened,
 }
 
 /// Where a link's events come from.
@@ -350,11 +349,10 @@ impl Link {
         let mut received = Vec::new();
         for event in events {
             match lease_wire::open(&event, &self.trade) {
-                Ok(Some((incoming, sender))) => received.push(Received {
+                Ok(Some(opened)) => received.push(Received {
                     id: event.id,
                     at: event.created_at,
-                    incoming,
-                    sender,
+                    opened,
                 }),
                 Ok(None) | Err(_) => {
                     self.done.insert(event.id);
@@ -574,10 +572,10 @@ pub async fn step_seller(
         let Some(message) = waiting.pop_front() else {
             break;
         };
-        match run
-            .on_message(message.incoming, &message.sender, backend, now)
-            .await
-        {
+        let Opened {
+            incoming, sender, ..
+        } = message.opened;
+        match run.on_message(incoming, &sender, backend, now).await {
             Ok(outgoing) => {
                 // A new answer replaces whatever was owed before it. A message that
                 // needs none (a late answer to an offer sent again) leaves it owed.
@@ -590,7 +588,7 @@ pub async fn step_seller(
                 if !send_all(link, &outgoing, &mut report).await {
                     run.set_unsent(true);
                     store.save_seller(run)?;
-                } else if !outgoing.is_empty() {
+                } else if (outgoing.iter()).any(|sent| matches!(sent, Outgoing::ToInstance(_))) {
                     run.note_sent(now);
                     store.save_seller(run)?;
                 }
@@ -655,6 +653,25 @@ pub async fn step_seller(
     Ok(report)
 }
 
+/// Reads what the seller sent the buyer itself, while the run still waits to hear from it.
+async fn hear_seller(run: &mut BuyerRun, link: &mut Link, report: &mut StepReport) {
+    let Some(seller) = run.awaited_peer().filter(|peer| *peer != link.instance) else {
+        return;
+    };
+    match link.poll_peer(seller).await {
+        Err(e) => report.problems.push(format!("the seller's messages: {e}")),
+        Ok(theirs) => {
+            for message in theirs {
+                match run.on_seller_message(&message.opened) {
+                    Ok(()) => report.handled += 1,
+                    Err(e) => report.problems.push(format!("refused a message: {e}")),
+                }
+                link.mark_done(message.id);
+            }
+        }
+    }
+}
+
 /// One step of a buyer's run at `now` (unix seconds): the messages waiting on the relays, then
 /// a look at the node. Fails only when the run cannot be saved.
 pub async fn step_buyer(
@@ -687,12 +704,15 @@ pub async fn step_buyer(
         Ok(mut received) => {
             // That the lease is canceled comes first: the seller's invoice, read again after a try
             // that failed, is not paid for a lease that is already over.
-            received.sort_by_key(|m| !matches!(m.incoming, Incoming::Canceled { .. }));
+            received.sort_by_key(|m| !matches!(m.opened.incoming, Incoming::Canceled { .. }));
             for message in received {
-                match run
-                    .on_message(message.incoming, &message.sender, &checked, now)
-                    .await
-                {
+                let Opened {
+                    incoming, sender, ..
+                } = message.opened;
+                if matches!(incoming, Incoming::UpfrontInvoice { .. }) {
+                    hear_seller(run, link, &mut report).await;
+                }
+                match run.on_message(incoming, &sender, &checked, now).await {
                     Ok(outgoing) => {
                         // As for the seller: only a new answer replaces what was owed.
                         if !outgoing.is_empty() {
