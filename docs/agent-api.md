@@ -209,7 +209,8 @@ capacity offered (where an offer is cheapest). That is checked twice:
    granted and no more, and with `allowed_peers` set it opens only to those. A grant written before fee
    rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
-   counted twice.
+   counted twice. So does a channel the node did not open. One it was asked for and gave no answer about
+   counts until the node says that nothing more comes of it; then another may take its place.
 
 A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
 An LDK node takes no fee rate at all: it always picks one itself, so for the channel of a ring neither

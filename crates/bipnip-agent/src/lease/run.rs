@@ -17,7 +17,8 @@
 //!   for the preimage. Otherwise an instance could cost a seller the channel it opened, by telling
 //!   it to give the payment back. The seller stops waiting only on its own node's word: once the
 //!   buyer's locked HTLC is within [`super::SELLER_CANCEL_MARGIN_BLOCKS`] of its expiry, it gives
-//!   the payment back itself, before the hop in front of it must go on chain for it (#67). The
+//!   the payment back itself, before the hop in front of it must go on chain for it (#67). A seller
+//!   that has not opened the channel yet stops earlier, by the confirmations the buyer waits for. The
 //!   buyer, in turn, ends as soon as its own node says the payment came back, whatever messages
 //!   were lost. Until the seller reports a channel it pays the same invoice again first, for as
 //!   long as that is good, but not in a lease with a bond.
@@ -1352,10 +1353,16 @@ impl SellerRun {
                 if existing.is_none() && waits {
                     return Ok(Vec::new());
                 }
+                // Nothing is open. A channel that could not confirm before the payment has to go
+                // back is not worth its funding fee: the payment goes back now. One that may still
+                // come of an earlier open is waited for.
                 if existing.is_none()
                     && (self.canceled_by_instance
                         || lease.given_back(backend).await?
-                        || lease.lock_running_out(backend).await?)
+                        || match may_open {
+                            true => lease.lock_running_out(backend).await?,
+                            false => lease.too_late_to_open(backend).await?,
+                        })
                 {
                     lease.cancel(backend).await?;
                     self.state = SellerState::Canceled;
