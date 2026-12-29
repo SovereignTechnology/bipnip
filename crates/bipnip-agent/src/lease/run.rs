@@ -1219,7 +1219,9 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             (Incoming::Canceled { .. }, SellerState::Invoiced) => {
-                // No channel yet: give the buyer its payment back at once.
+                // No channel yet: give the buyer its payment back at once. If our node fails at
+                // that, the next step does it: nothing is opened from here on.
+                self.canceled_by_instance = true;
                 if let Some(lease) = &self.lease {
                     lease.cancel(backend).await?;
                 }
@@ -1285,7 +1287,10 @@ impl SellerRun {
         };
         match self.state {
             SellerState::Invoiced => {
-                if lease.payment_locked(backend).await? {
+                if self.canceled_by_instance {
+                    lease.cancel(backend).await?;
+                    self.state = SellerState::Canceled;
+                } else if lease.payment_locked(backend).await? {
                     self.channels_before = backend
                         .channels_with(&lease.contract().buyer_node.to_string())
                         .await

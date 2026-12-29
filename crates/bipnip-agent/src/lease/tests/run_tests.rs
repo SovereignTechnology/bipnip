@@ -2716,6 +2716,34 @@ async fn a_channel_that_existed_before_the_lease_is_not_paid_for() {
     assert_eq!(seller.state(), SellerState::Invoiced);
 }
 
+/// The instance cancels, and our node fails at giving the payment back. The cancel is kept with the
+/// run: it is not read again if the relays fail next, and no channel may be opened then.
+#[tokio::test]
+async fn a_cancel_is_kept_although_the_node_failed_at_giving_the_payment_back() {
+    for paid in [true, false] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        if paid {
+            stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+            assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+        }
+        stage.world.lock().expect("world").fail_cancels = 1;
+        let failed = stage.to_seller(&mut seller, &stage.canceled()).await;
+        assert!(
+            matches!(failed, Err(RunError::Step(LeaseStepError::Node(_)))),
+            "{failed:?}"
+        );
+        assert_eq!(seller.state(), SellerState::Invoiced);
+        let stored = seller.to_json().expect("stored");
+        let mut seller = SellerRun::from_json(&stored).expect("loaded");
+        let step = seller.tick(&stage.seller_node, NOW).await;
+        assert!(step.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Canceled, "paid: {paid}");
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+        assert_eq!(stage.world.lock().expect("world").opens_asked, 0);
+    }
+}
+
 #[tokio::test]
 async fn a_seller_ends_a_lease_whose_invoice_nobody_can_pay_any_more() {
     let stage = Stage::new();

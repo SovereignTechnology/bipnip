@@ -709,6 +709,54 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert_eq!(world.payments.len(), 1);
 }
 
+/// The engine lets go of a canceled run at once, although no round steps any other run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canceled_run_is_not_listed_as_under_way() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let mut instance = Instance {
+        keys: Keys::generate(),
+        client: connected(std::slice::from_ref(&url))
+            .await
+            .expect("connect"),
+        done: HashSet::new(),
+        order_id: Uuid::new_v4(),
+        seller: None,
+        buyer: None,
+    };
+    let agent = Agent::new("let-go", &url, &instance.keys.public_key(), "", 5);
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        let parked = error(&agent.socket(), "lease.offer", offer).await;
+        let approval = json!({"approval": parked["approval"]});
+        let started = ok(&agent.socket(), "approve", approval).await;
+        // The stand-in instance takes the offer; it knows no cancel, so it is gone by then.
+        let socket = agent.socket();
+        let taking = async {
+            loop {
+                instance.step().await;
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            () = taking => {}
+            () = wait_for_state(&socket, "open", &world) => {}
+        }
+        let run = json!({"run": started["run"]});
+        let canceled = ok(&agent.socket(), "lease.cancel", run).await;
+        assert_eq!(canceled["state"], json!("canceled"), "{canceled}");
+        let listed = ok(&agent.socket(), "lease.list", Value::Null).await;
+        assert_eq!(listed["runs"][0]["finished"], json!(true), "{listed}");
+        assert_eq!(listed["runs"][0]["under_way"], json!(false), "{listed}");
+    };
+    tokio::select! {
+        end = agent.run(&world, "let-go") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
 /// An approval is spent when its run starts, not when somebody tries to start it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_request_that_cannot_start_yet_stays_approvable() {

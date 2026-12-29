@@ -848,6 +848,12 @@ impl Engine {
         });
     }
 
+    /// Finished runs stay on disk; the engine lets go of them.
+    fn let_go_of_finished(&mut self) {
+        self.entries
+            .retain(|entry| entry.halted.is_some() || !entry.run.finished());
+    }
+
     /// One round: ask the relays once for everything addressed to the runs under way, then
     /// step each of them.
     pub async fn tick(&mut self) {
@@ -928,9 +934,7 @@ impl Engine {
                 self.tell(&said.name, status, fields);
             }
         }
-        // Finished runs stay on disk; the engine lets go of them.
-        self.entries
-            .retain(|entry| entry.halted.is_some() || !entry.run.finished());
+        self.let_go_of_finished();
         // After the runs, so that their looks this round wait on no extra relay query.
         self.read_info_if_due().await;
     }
@@ -1851,8 +1855,9 @@ impl Engine {
         // when it next asks this run for something and gets no answer.
         result["sent"] = json!(sent);
         (self.log)(line);
-        let name = name.to_string();
-        self.tell(&name, "run", result.clone());
+        self.tell(name, "run", result.clone());
+        // Now, as no round does it while no other run is under way.
+        self.let_go_of_finished();
         Ok(result)
     }
 
