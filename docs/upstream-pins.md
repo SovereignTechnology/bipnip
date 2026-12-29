@@ -10,6 +10,7 @@ run upstream's and bipnip's tests, and record it below.
 | `MostroP2P/mostro-core` release `v0.17.3` (tag object `a85ca6a3`) | commit `97a1fa84fa81d92368c852b943eabf3711564aa2` | 2026-10-07 | fork point of `bipnip-core` (MIT) |
 | `MostroP2P/mostro` release `v0.20.5` (tag object `02e77e50`) | commit `eadb2b69434c46acd013edac90517ef0a8aeb38c` | 2026-12-17 | merged into `bipnipd` with v0.20.4 (bipnipd #26); v0.20.3 before it (bipnipd #13) |
 | `MostroP2P/mostro-core` release `v0.17.5` (tag object `1c9378a0`) | commit `1999c3f61279759414d889d404ee355c70398716` | 2026-11-29 | merged into `bipnip-core` (bipnip-core #11) |
+| `MostroP2P/mostro-core` release `v0.18.0` (tag object `e913ca5f`) | commit `5a421d1ca6b40048c16c22c7836e2c56c2129faa` | 2026-12-16 | merged into `bipnip-core` (bipnip-core #22) |
 | `RoboSats/robosats` release `v0.8.9-alpha` (lightweight tag) | commit `80fbfdb25e15f81e4f97b69db9ef1f816dd066e9` | 2026-12-02 | its `frontend/`, by `git subtree split`, merged into `bipnip-web` (bipnip-web #8) |
 | Mostro protocol | transport v2 (kind 14 + NIP-44), kinds 38383–38389, 8383 | as of v0.20.2 | wire compatibility with upstream apps |
 | `nostr-protocol/nips` master | `b587c619c2ea662d40b40976aeccf6ac8d6ba9eb` | 2026-11-10 | kind registry checked for 31735, 38735, 8735 |
@@ -56,3 +57,4 @@ Rust 1.94.0 (`rust-toolchain.toml`), upstream Mostro's pin, in all three repos.
 - 2026-12-20: release merges recorded: Mostro v0.20.5 (bipnipd #26), mostro-core v0.17.5 (bipnip-core #11),
   RoboSats v0.8.9-alpha (bipnip-web #8). What upstream changes next is tracked in
   [`upstream-watch.md`](upstream-watch.md).
+- 2026-12-29: mostro-core v0.18.0 (bipnip-core #22).
