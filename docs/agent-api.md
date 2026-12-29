@@ -198,7 +198,8 @@ capacity offered (where an offer is cheapest). That is checked twice:
    granted and no more, and with `allowed_peers` set it opens only to those. A grant written before fee
    rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
-   counted twice.
+   counted twice. So does a channel the node did not open. One it was asked for and gave no answer about
+   counts until the node says that nothing more comes of it; then another may take its place.
 
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval
