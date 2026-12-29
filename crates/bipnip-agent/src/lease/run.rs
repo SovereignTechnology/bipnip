@@ -2507,6 +2507,7 @@ impl BuyerRun {
             // The seller gave the payment back, or it timed out: there is nothing to release for.
             Some(PaymentState::Failed { .. }) => {
                 self.state = BuyerState::Canceled;
+                self.waiting_on = None;
                 return Ok(Vec::new());
             }
             // The seller reported a channel for a payment it cannot hold yet. As in `Paid`, one may
@@ -2530,6 +2531,7 @@ impl BuyerRun {
         }
         let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
         else {
+            self.waiting_on = None;
             return Ok(Vec::new());
         };
         match self.lease.verify_channel(backend, &outpoint).await {
@@ -2921,9 +2923,10 @@ impl BuyerRun {
         ))])
     }
 
-    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
-    /// it can be asked for again.
-    pub fn cancel_not_saved(&mut self, before: BuyerState) {
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, and what
+    /// the run waited on, so that it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: BuyerState, waiting_on: Option<String>) {
         self.state = before;
+        self.waiting_on = waiting_on;
     }
 }

@@ -1779,13 +1779,13 @@ impl Engine {
                 }
             }
             Run::Buyer(run) => {
-                let before = run.state();
+                let (before, waiting_on) = (run.state(), run.waiting_on().map(str::to_string));
                 let out = run
                     .cancel(self.backend.as_ref(), request_id)
                     .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
                 if let Err(e) = self.leases.save_buyer(run) {
-                    run.cancel_not_saved(before);
+                    run.cancel_not_saved(before, waiting_on);
                     return Err(internal(e));
                 }
                 for message in &out {

@@ -3453,9 +3453,17 @@ async fn a_buyer_cancels_a_take_only_once_the_node_says_that_nothing_is_out() {
         if let Some(failed) = failed {
             stage.set_payment(&buyer.contract().payment_hash, failed);
         }
-        let notice = to_instance(buyer.cancel(&stage.buyer_node, 9).await.expect("cancel"));
-        assert_eq!(notice.get_inner_message_kind().action, Action::Cancel);
-        assert_eq!(buyer.state(), BuyerState::Canceled);
+        // One that could not be saved is asked for again.
+        for saved in [false, true] {
+            let notice = to_instance(buyer.cancel(&stage.buyer_node, 9).await.expect("cancel"));
+            assert_eq!(notice.get_inner_message_kind().action, Action::Cancel);
+            assert_eq!(buyer.state(), BuyerState::Canceled);
+            if !saved {
+                buyer.cancel_not_saved(BuyerState::Taking, Some("a reason".into()));
+                let back = (buyer.state(), buyer.waiting_on());
+                assert_eq!(back, (BuyerState::Taking, Some("a reason")));
+            }
+        }
     }
 }
 
@@ -3539,6 +3547,16 @@ async fn a_channel_reported_for_a_payment_the_node_does_not_know_does_not_hold_t
             .await
             .expect("canceled");
         assert_eq!(buyer.state(), BuyerState::Canceled);
+        // One that comes back ends it, and nothing is waited for then.
+        let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
+        let message = report(&buyer, &stage);
+        stage.to_buyer(&mut buyer, &message).await.expect("report");
+        buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        assert!(buyer.waiting_on().is_some());
+        stage.set_payment(&buyer.contract().payment_hash, no_route());
+        buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        let ended = (buyer.state(), buyer.waiting_on());
+        assert_eq!(ended, (BuyerState::Canceled, None));
         // Once the payment is out there is nothing to cancel.
         let (stage, _seller, mut buyer, _invoice) = undecided_upfront(bond).await;
         let message = report(&buyer, &stage);
