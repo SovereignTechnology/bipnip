@@ -1001,16 +1001,9 @@ impl SellerRun {
     /// expiry. No invoice exists before a take, so nothing is locked and nothing is lost. The
     /// caller asks only in a round whose relay fetch succeeded, after that round's messages: an
     /// answer or a take sent in time is applied first, and a take is stale to us
-    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. Also gives up
-    /// a cancel that no relay took for [`CANCEL_OWED_SECS`]. True when it ended the run.
+    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. True when it
+    /// ended the run.
     pub fn expire_unanswered(&mut self, now: u64) -> bool {
-        if let Some(since) = self.cancel_owed {
-            let given_up = now >= since.saturating_add(CANCEL_OWED_SECS);
-            if given_up {
-                self.cancel_owed = None;
-            }
-            return given_up;
-        }
         let given_up_at = self
             .offer
             .expires_at
@@ -1021,6 +1014,15 @@ impl SellerRun {
         }
         self.state = SellerState::Canceled;
         true
+    }
+
+    /// Gives up a cancel of ours that no relay took for [`CANCEL_OWED_SECS`]. It waits for no
+    /// answer, so its time runs out on a round that could not read the relays, too: an offer's
+    /// ([`SellerRun::expire_unanswered`]) does not. True when that ended the run.
+    pub fn give_up_cancel(&mut self, now: u64) -> bool {
+        self.cancel_owed
+            .take_if(|since| now >= since.saturating_add(CANCEL_OWED_SECS))
+            .is_some()
     }
 
     /// True once the run is over, whether or not its outcome is published yet.

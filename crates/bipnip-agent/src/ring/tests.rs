@@ -4960,7 +4960,11 @@ async fn a_roster_that_comes_too_late_gets_no_commit() {
     };
     for late in [half, ring.window_ends_at(), ring.window_ends_at() + 86_400] {
         let mut run = table.seated().await.remove(0);
+        // Whatever our node would say: it is not asked.
+        let fail = |lists| table.world.lock().expect("world").fail_channel_lists = lists;
+        fail(1);
         let refused = table.deliver_at(&mut run, 0, incoming(), late).await;
+        fail(0);
         assert!(
             matches!(refused, Err(RingRunError::NoCommit(_))),
             "{refused:?}"
@@ -4972,6 +4976,18 @@ async fn a_roster_that_comes_too_late_gets_no_commit() {
         run.tick(&table.members[0].node, late).await.expect("tick");
         assert_eq!(table.payments(), 0);
     }
+    // Nor one that comes in time, when our node answers what we ask it only after that.
+    let takes = |time| table.world.lock().expect("world").channel_lists_take = time;
+    let mut run = table.seated().await.remove(0);
+    takes(std::time::Duration::from_secs(1));
+    let refused = table.deliver_at(&mut run, 0, incoming(), half - 1).await;
+    takes(std::time::Duration::ZERO);
+    assert!(
+        matches!(refused, Err(RingRunError::NoCommit(_))),
+        "{refused:?}"
+    );
+    assert!(run.finished() && run.ring().is_none());
+
     let mut run = table.seated().await.remove(0);
     let out = table.deliver_at(&mut run, 0, incoming(), half - 1).await;
     assert_eq!(out.expect("roster").len(), 1, "our commit");
