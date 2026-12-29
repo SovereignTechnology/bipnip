@@ -3975,8 +3975,9 @@ async fn a_buyer_never_pays_for_a_channel_another_of_its_leases_holds() {
 #[tokio::test]
 async fn a_buyer_never_pays_for_a_channel_its_other_lease_holds_that_was_spliced_since() {
     // As above, with the first lease's channel at another outpoint by the time it is reported for
-    // the second. Also when the agent was restarted in between.
-    for restart in [false, true] {
+    // the second. Also when the agent was restarted in between, and when a block that came in during
+    // the first lease's look left it to the check to tell the channel's id.
+    for (restart, block_meanwhile) in [(false, false), (true, false), (false, true), (true, true)] {
         let first = Stage::new();
         let second = first.beside();
         let held = HeldChannels::default();
@@ -3992,8 +3993,12 @@ async fn a_buyer_never_pays_for_a_channel_its_other_lease_holds_that_was_spliced
         let read = first.to_buyer(&mut one_buyer, &report).await;
         read.expect("report");
         first.confirm(&one);
+        if block_meanwhile {
+            first.world.lock().expect("world").next_heights = [200, 201].into();
+        }
         let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
         assert_eq!(out.len(), 1, "the preimage");
+        assert_eq!(one_buyer.watch().funding_height.is_none(), block_meanwhile);
         if restart {
             let held = HeldChannels::default();
             let lease = first.lease_of(&one_buyer);
