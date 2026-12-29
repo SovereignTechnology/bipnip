@@ -49,6 +49,9 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Puts a run on disk in the middle of a step, before what must not be forgotten happens.
+pub type Keep<'a, R> = dyn Fn(&R) -> Result<(), StoreError> + Send + Sync + 'a;
+
 /// Name of the directory, inside a store's own, that old finished runs are moved to.
 pub const DONE_DIR: &str = "done";
 

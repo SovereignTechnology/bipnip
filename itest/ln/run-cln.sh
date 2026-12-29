@@ -111,6 +111,7 @@ declare -A CP2P=([carol]=9741 [frank]=9742) CGRPC=([carol]=9751 [frank]=9752)
 start_cln() { # name, extra options...
   local n=$1; shift
   lightningd --network=regtest --lightning-dir="$W/$n" --daemon --log-file="$W/$n/log" \
+    --pid-file="$W/$n/lightningd.pid" \
     --bitcoin-rpcconnect=127.0.0.1 --bitcoin-rpcport=18443 --bitcoin-rpcuser=itest \
     --bitcoin-rpcpassword=itest --bitcoin-cli="$W/bin/bitcoin-cli" \
     --addr=127.0.0.1:${CP2P[$n]} --alias="$n" --grpc-port=${CGRPC[$n]} \
@@ -223,4 +224,11 @@ B_BACKEND=lnd B_ADDR=https://127.0.0.1:${RPC[bob]} B_CERT=$W/bob/tls.cert B_MAC=
 A_P2P=127.0.0.1:${CP2P[frank]} MINE="$W/mine.sh" \
   "$C/target/release/lease-e2e" || { cln_dump 60; fail "a lease with a Core Lightning buyer"; }
 
-log "CLN E2E PASS: the conformance steps with LND paying Core Lightning and Core Lightning paying LND (hold invoices through the hold plugin), and whole leases sold by a Core Lightning node to an LND node and by an LND node to a Core Lightning node"
+log "an open in the middle of which the other node stops: Core Lightning (frank) to Core Lightning (carol)"
+"$W/mine.sh" 6
+wait_until 120 cln_funded frank || { cln_dump; fail "frank has no confirmed coin left"; }
+A_BACKEND=cln A_ADDR=$(cln_sock frank) B_BACKEND=cln B_ADDR=$(cln_sock carol) \
+B_P2P=127.0.0.1:${CP2P[carol]} FREEZE_B=$(cat "$W/carol/lightningd.pid") \
+  "$C/target/release/ln-conformance" || { cln_dump 60; peer_dump; fail "an open that went on without us"; }
+
+log "CLN E2E PASS: the conformance steps with LND paying Core Lightning and Core Lightning paying LND (hold invoices through the hold plugin), an open that went on after the agent stopped waiting, and whole leases sold by a Core Lightning node to an LND node and by an LND node to a Core Lightning node"
