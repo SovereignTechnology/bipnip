@@ -122,9 +122,9 @@ claimed.
    member's agent checks it without trusting the instance: the text parses and is the offer it saw (terms,
    size, the creator is in it), its own node is in it, the seats are the members' in order, and **every
    member's binding verifies**, which gives the Nostr key each node vouches for. The roster's time, which
-   also sets the window, is the instance's word: a member does not commit to a roster dated more than ten
-   minutes ahead of its own clock before that time has come, nor to one that reaches it when half of the
-   window is over. Nor does it commit if its operator does not let it open a channel to the next member.
+   also sets the window, is the instance's word: a member does not commit while that time is more than ten
+   minutes ahead of its own clock, nor to a roster that reaches it when half of the window is over. Nor does
+   it commit if its operator does not let it open a channel to the next member.
 4. **Commit.** Each member signs `bipnip-ring-commit:v1:<ring id>` (Schnorr, over its SHA-256) with its
    liquidity identity and sends `ring-commit`.
 5. **Bonds** (only in a ring with a bond). When the instance has every commit it sends each member a

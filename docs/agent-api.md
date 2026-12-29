@@ -184,9 +184,9 @@ capacity offered (where an offer is cheapest). That is checked twice:
 2. At the node. A run reaches the node only through its grant: the invoices it pays may add up to its fee
    and its bond and no more, the channels it opens to the capacity and the funding fee rate it was
    granted and no more, and with `allowed_peers` set it opens only to those. It asks before it promises a
-   channel: when the one would go to a node that is not listed, a ring member does not commit and a seller
-   sends no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written
-   before fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
+   channel: if that would go to a node that is not listed, a ring member does not commit and a seller sends
+   no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written before
+   fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice.
 
