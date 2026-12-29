@@ -1639,13 +1639,21 @@ async fn many_invoices_cost_a_buyer_one_read_of_the_sellers_messages() {
     let mut seller = stage.offered().await;
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    let to = stage.buyer.trade.public_key();
-    wired.instance.send(to, stage.peer_key(&stranger)).await;
     let named = format!("lnbcrt30u1{}", "q".repeat(200));
     let bad = lease_wire::upfront_invoice(stage.order_id, buyer.contract(), named);
-    for _ in 0..20 {
-        wired.instance.send(to, invoice.clone()).await;
-        wired.instance.send(to, bad.clone()).await;
+    // The first invoice comes before the key: there is nobody to ask for yet.
+    let mut sent = vec![to_buyer(stage, &invoice, wired.started)];
+    sent.push(to_buyer(
+        stage,
+        &stage.peer_key(&stranger),
+        wired.started + 1,
+    ));
+    for at in 2..22 {
+        sent.push(to_buyer(stage, &invoice, wired.started + at));
+        sent.push(to_buyer(stage, &bad, wired.started + at));
+    }
+    for event in &sent {
+        wired.instance.client.send_event(event).await.expect("send");
     }
     let mut link = wired.buyer_link().await;
     let mut refused = Vec::new();

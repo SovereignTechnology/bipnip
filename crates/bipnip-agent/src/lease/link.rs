@@ -653,10 +653,11 @@ pub async fn step_seller(
     Ok(report)
 }
 
-/// Reads what the seller sent the buyer itself, while the run still waits to hear from it.
-async fn hear_seller(run: &mut BuyerRun, link: &mut Link, report: &mut StepReport) {
+/// Reads what the seller sent the buyer itself, while the run still waits to hear from it. False
+/// when there was nobody to ask for.
+async fn hear_seller(run: &mut BuyerRun, link: &mut Link, report: &mut StepReport) -> bool {
     let Some(seller) = run.awaited_peer().filter(|peer| *peer != link.instance) else {
-        return;
+        return false;
     };
     match link.poll_peer(seller).await {
         Err(e) => report.problems.push(format!("the seller's messages: {e}")),
@@ -670,6 +671,7 @@ async fn hear_seller(run: &mut BuyerRun, link: &mut Link, report: &mut StepRepor
             }
         }
     }
+    true
 }
 
 /// One step of a buyer's run at `now` (unix seconds): the messages waiting on the relays, then
@@ -713,8 +715,7 @@ pub async fn step_buyer(
                     incoming, sender, ..
                 } = message.opened;
                 if matches!(incoming, Incoming::UpfrontInvoice { .. }) && !heard {
-                    heard = true;
-                    hear_seller(run, link, &mut report).await;
+                    heard = hear_seller(run, link, &mut report).await;
                 }
                 match run.on_message(incoming, &sender, &checked, now).await {
                     Ok(outgoing) => {
