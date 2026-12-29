@@ -25,6 +25,7 @@ use crate::held::HeldChannels;
 use crate::lease::store::StoreError;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
+use crate::ring::bond::check_bonded_window;
 use crate::ring::run::{
     JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
     RingRun, RingRunError, RingState, open_retry_secs,
@@ -1669,6 +1670,202 @@ async fn a_bond_waits_for_the_binding_of_the_instances_node() {
     assert_eq!((run.bond_status(), table.payments()), ("sent", 1));
     assert_eq!(run.waiting_on(), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #79: six blocks have to come before the window ends, so a short one takes the bonds of members
+/// that opened in time. The agent neither proposes nor joins such a ring; a lab's blocks come when it
+/// likes, and without a bond nobody loses anything.
+#[test]
+fn a_ring_with_a_bond_needs_a_window_of_three_hours() {
+    let window = |network, bond_sat, open_window_secs| {
+        check_bonded_window(&RingTerms {
+            network,
+            bond_sat,
+            open_window_secs,
+            ..Table::new(2).terms()
+        })
+    };
+    let real = [
+        Network::Bitcoin,
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Signet,
+    ];
+    for network in real {
+        let why = window(network, BOND, 3 * 3_600 - 1).expect_err("too short");
+        assert!(why.contains("10799") && why.contains("3 hours"), "{why}");
+        assert!(window(network, BOND, 3 * 3_600).is_ok());
+        assert!(window(network, 0, 3_600).is_ok());
+    }
+    assert!(window(Network::Regtest, BOND, 60).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_ring_with_a_bond_and_a_short_window_is_proposed_or_joined() {
+    use mostro_core::ring_order::{RingOrder, RingOrderStatus};
+    use nostr_sdk::local_relay::MockRelay;
+
+    use crate::config::{Config, InstanceConfig};
+    use crate::keys::Wallet;
+    use crate::lease::cmd::{Session, unix_now};
+    use crate::ring::cmd::{CreateParams, JoinParams, prepare_create, prepare_join};
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let config = Config::parse(&format!(
+        "network = \"signet\"\ndata_dir = \"{}\"\nrelays = [\"{}\"]\n",
+        dir.display(),
+        relays[0]
+    ))
+    .expect("config");
+    let table = Table::bonded(2);
+    let instance = InstanceConfig {
+        pubkey: table.instance.public_key(),
+        pow: 0,
+        liquidity_revision: None,
+        info_at: None,
+    };
+    let wallet = Wallet::generate().expect("wallet");
+    let node = Node {
+        world: table.world.clone(),
+        secret: secret(7),
+        network: "signet",
+    };
+    let session = Session {
+        config: &config,
+        wallet: &wallet,
+        backend: &node,
+        instance: Some(&instance),
+        hub: None,
+        caller_checks_limits: true,
+    };
+    // Past the window's check, the next one looks for the instance's node, which nothing binds here.
+    for (open_window_secs, why) in [
+        (3 * 3_600 - 1, "3 hours"),
+        (3 * 3_600, "no standing binding"),
+    ] {
+        let create = CreateParams {
+            capacity_sat: CAPACITY,
+            slots: 2,
+            announce: true,
+            open_window_secs,
+            bond_sat: BOND,
+            expires_in_secs: 3_600,
+            node_address: None,
+            feerate_sat_vb: 2,
+            rules: Default::default(),
+        };
+        let refused = prepare_create(&session, create).await.err();
+        let refused = refused.expect("no ring is proposed");
+        assert!(refused.contains(why), "{open_window_secs}: {refused}");
+
+        let offer = RingOffer {
+            network: Network::Signet,
+            open_window_secs,
+            expires_at: unix_now() + 3_600,
+            ..table.offer(2)
+        };
+        let order_id = Uuid::new_v4();
+        let order = RingOrder::from_offer(order_id, RingOrderStatus::Pending, 1, &offer)
+            .expect("order")
+            .to_event_builder()
+            .finalize(&table.instance)
+            .expect("sign");
+        crate::relay::publish(&order, &relays)
+            .await
+            .expect("publish");
+        let join = JoinParams {
+            order_id,
+            node_address: None,
+            feerate_sat_vb: 2,
+        };
+        let refused = prepare_join(&session, join).await.err();
+        let refused = refused.expect("no ring is joined");
+        assert!(refused.contains(why), "{open_window_secs}: {refused}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bonded ring of three in opening order, up to member 0's bond invoice.
+async fn before_the_bond(table: &Table) -> (RingRun, Ring) {
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let mut run = runs.remove(0);
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 1).await;
+    table.deliver(&mut run, 0, invoice).await.expect("invoice");
+    (run, ring)
+}
+
+#[tokio::test]
+async fn a_bond_waits_while_a_channel_with_a_neighbour_has_no_confirmation() {
+    // #141: LND takes one unconfirmed channel from a peer, whoever opened it. A member whose channel
+    // is refused for that loses its bond, so nobody locks one before the block is there.
+    for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0)] {
+        let table = Table::bonded(3);
+        let (mut run, _ring) = before_the_bond(&table).await;
+        let node = &table.members[0].node;
+        let pending = table.channel(from, to, CAPACITY / 2).await;
+        for now in [NOW, NOW + 600] {
+            assert!(run.tick(node, now).await.expect("tick").is_empty());
+            assert_eq!((run.bond_status(), table.payments()), ("checked", 0));
+            let why = run.waiting_on().expect("a reason");
+            assert!(why.contains("neighbour"), "{from} to {to}: {why}");
+        }
+        confirm(&table.world, &pending, 1);
+        assert!(run.tick(node, NOW + 610).await.expect("tick").is_empty());
+        assert_eq!((run.bond_status(), table.payments()), ("sent", 1));
+        assert_eq!(run.waiting_on(), None);
+    }
+    // One between two other members is theirs to wait for.
+    let table = Table::bonded(3);
+    let (mut run, _ring) = before_the_bond(&table).await;
+    table.channel(1, 2, CAPACITY / 2).await;
+    run.tick(&table.members[0].node, NOW).await.expect("tick");
+    assert_eq!(table.payments(), 1);
+}
+
+#[tokio::test]
+async fn a_bond_waits_while_another_run_opens_a_channel_to_a_neighbour() {
+    for neighbour in [1, 2] {
+        let table = Table::bonded(3);
+        let (mut run, _ring) = before_the_bond(&table).await;
+        let held = HeldChannels::default();
+        run.set_held(held.clone());
+        let node = &table.members[0].node;
+        let opening = held.opening(&table.members[neighbour].node.id());
+        run.tick(node, NOW).await.expect("tick");
+        assert_eq!(table.payments(), 0, "neighbour {neighbour}");
+        drop(opening);
+        run.tick(node, NOW + 10).await.expect("tick");
+        assert_eq!(table.payments(), 1, "neighbour {neighbour}");
+    }
+}
+
+#[tokio::test]
+async fn a_bond_waits_for_a_node_that_does_not_list_its_channels_and_one_that_is_out_does_not() {
+    let table = Table::bonded(3);
+    let (mut run, _ring) = before_the_bond(&table).await;
+    let node = &table.members[0].node;
+    let before_paying = run.to_json().expect("json");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    assert!(run.tick(node, NOW).await.is_err());
+    assert_eq!(table.payments(), 0, "not without knowing");
+    // Nor when it does not say whether the bond is out already.
+    table.world.lock().expect("world").fail_payment_lookups = 1;
+    assert!(run.tick(node, NOW + 5).await.is_err());
+    assert_eq!(table.payments(), 0, "nor then");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("bond payment"), "{why}");
+    run.tick(node, NOW + 10).await.expect("tick");
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 1));
+
+    // Stopped after it paid and before that was saved: the bond is out, whatever is pending now.
+    table.channel(1, 0, CAPACITY / 2).await;
+    let mut crashed = RingRun::from_json(&before_paying).expect("the stored run");
+    crashed.tick(node, NOW + 20).await.expect("tick");
+    assert_eq!((crashed.bond_status(), table.payments()), ("sent", 1));
+    assert_eq!(crashed.waiting_on(), None);
 }
 
 #[tokio::test]

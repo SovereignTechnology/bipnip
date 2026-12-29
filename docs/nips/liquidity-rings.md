@@ -56,6 +56,12 @@ the window is one hour to two weeks (on regtest, one minute); no node is in a ri
 at least 1 000 sat and at most the capacity, and a ring with a bond has announced channels and a window of
 at most 48 hours.
 
+Outside regtest an agent neither proposes nor joins a ring with a bond and a window under three hours. A
+channel counts at the end of the window only once the receiving member's node calls it usable, or the
+instance's node has it in its graph, and either can take six blocks. In one hour fewer than six come almost
+every second time, and then members that opened at once lose their bonds. The commits and the bonds come out of
+the window too, so a ring that is slow with them has less than the three hours left. A longer window is safer.
+
 ## Messages
 
 Mostro protocol v2 messages with these actions; all but the first carry the order id. The payload is
@@ -110,8 +116,11 @@ the copy.
    720 blocks. Right before it pays, the agent asks the relays whether that binding still stands. It waits
    if the binding was revoked or replaced, if the relays hold none of that node, or if none of them answers
    or one that does cannot be read to the end. So that node must stay bound to the instance's key: no agent
-   may sell from it or publish a binding of it. A bond not paid within an hour cancels the ring; the bonds
-   already locked are returned.
+   may sell from it or publish a binding of it. The agent also waits while its own node has a channel with the
+   next or the previous member that no block holds yet, or is opening one: a node may take one such channel
+   from a peer and no more (LND's default, whichever of the two opens it), so a channel of the ring could be
+   refused, and that costs the member that opens it its bond. A bond not paid within an hour cancels the ring;
+   the bonds already locked are returned.
 6. **Open.** When the instance has every commit (and, in a ring with a bond, every bond is locked) it sends
    the commits in `ring-open`. A member opens **only
    after** checking that there is exactly one valid commit per member, by the key that member's node vouches
@@ -181,9 +190,15 @@ What a member trusts the instance with when it joins a ring with a bond, and no 
 - **Liveness.** If the instance disappears, a locked bond comes back when the payment times out (the
   invoice's CLTV delta, at most 720 blocks).
 
-Two known gaps in this version: a member whose own report was lost, in a ring of two where the other
-member did open, is not told apart from that other member and keeps its bond; and a channel opened and
-closed again inside the window still counts.
+Three known gaps in this version:
+
+- A member whose own report was lost, in a ring of two where the other member did open, is not told apart from
+  that other member and keeps its bond.
+- A channel opened and closed again inside the window still counts.
+- A member that opens its own channel and has its node refuse the one meant for it gets its own bond back, and
+  the bond of the member it refused. The instance sees no report and no channel, and cannot tell a refusal from
+  a member that never tried. The wait before the bond (step 5) keeps honest nodes from refusing; it does nothing
+  against one that means to. Who gets such a bond has to be settled before bonds are allowed on mainnet.
 
 ## Atomic rings
 

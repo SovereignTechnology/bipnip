@@ -34,7 +34,9 @@
 //! ([`crate::ring::link`]).
 
 use crate::stall::{Dial, Stall};
-use bipnip_ln::{BackendError, ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
+use bipnip_ln::{
+    BackendError, ChannelView, InvoiceStatus, LightningBackend, OpenRequest, PaymentState,
+};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
@@ -206,6 +208,9 @@ pub struct JoinRequest {
 const NOT_ACTIVE: &str = "it is not active yet";
 /// Why the second member of a ring of two has not opened yet (#116).
 const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
+/// Why the bond is not paid yet (#141).
+const NEIGHBOUR_PENDING: &str = "a channel with a neighbour in this ring has no confirmation yet, and \
+                                 until then either node may refuse another; the bond is paid after that";
 /// How long the second member of a ring of two waits for the first member's channel before it
 /// opens its own all the same (#116), and never more than a tenth of the window: a member whose
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
@@ -1376,6 +1381,50 @@ impl RingRun {
         }
     }
 
+    /// Whether our bond has to wait: our node has a channel with a neighbour in the ring that no
+    /// block holds yet, or an open to one under way for another run. A node may take one such
+    /// channel from a peer and no more (LND's default, whoever opens it), so a channel of this ring
+    /// could be refused, and the member that was to open it would lose its bond for that (#141).
+    /// Both nodes see such a channel, so our own can tell for the channel to us and for ours. No
+    /// bond is out while we wait, and one that is not paid in time cancels the ring at no cost.
+    async fn bond_waits(&mut self, backend: &dyn LightningBackend) -> Result<bool, RingRunError> {
+        let Some(bond) = self.bond.as_ref().filter(|bond| !bond.sent) else {
+            return Ok(false);
+        };
+        match backend.payment_lookup(&bond.payment_hash).await {
+            Ok(None | Some(PaymentState::Failed { .. })) => {}
+            // It is out already (a stop before it was saved), and only has to be written down.
+            Ok(Some(_)) => return Ok(false),
+            // Not asked a second time in this look: an answer then would pay the bond unchecked.
+            Err(e) => {
+                let paid = Err(e);
+                self.waiting_on = super::bond::waits_on(&paid);
+                return paid.map(|_| true).map_err(RingRunError::from);
+            }
+        }
+        let Some(roster) = &self.roster else {
+            return Ok(false);
+        };
+        let ring = roster.validate()?;
+        let own = self.seat.node_key()?;
+        for neighbour in [ring.opens_to(&own), ring.receives_from(&own)] {
+            let Some(neighbour) = neighbour.map(|key| key.to_string()) else {
+                continue;
+            };
+            let pending = self.held.opening_to(&neighbour)
+                || backend
+                    .channels_with(&neighbour)
+                    .await?
+                    .iter()
+                    .any(|channel| channel.confirmations == 0 && !channel.active);
+            if pending {
+                self.waiting_on = Some(NEIGHBOUR_PENDING.to_string());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Pays our bond, once: only an invoice that passed [`check_bond_invoice`] is ever stored,
     /// and our node is asked first whether a payment for it is already out
     /// ([`super::bond::pay_bond`]).
@@ -1508,7 +1557,9 @@ impl RingRun {
         }
         match self.state {
             RingState::Committed => {
-                self.pay_bond(backend).await?;
+                if !self.bond_waits(backend).await? {
+                    self.pay_bond(backend).await?;
+                }
                 return Ok(Vec::new());
             }
             RingState::Partial => return self.claim_bond(backend, now).await,

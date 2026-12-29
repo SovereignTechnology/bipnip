@@ -23,12 +23,37 @@ use bipnip_ln::{BackendError, InvoiceStatus, LightningBackend, PaymentState};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{MAX_BOND_CLTV_DELTA, routing_reserve_sat};
 use mostro_core::node_binding::Network;
+use mostro_core::ring::RingTerms;
 use serde::{Deserialize, Serialize};
 
 use crate::lease::currency_of;
 
 /// How long one look at the node waits for a bond payment to lock at the instance.
 const BOND_PAY_WAIT_SECS: u32 = 5;
+
+/// The shortest window of a ring with a bond that this agent offers or joins, in seconds (#79). A
+/// channel counts at the end of the window only once our neighbour's node calls it usable, or the
+/// instance's node has it in its graph: six blocks for either. The window starts with the roster, so
+/// the commits and the bonds, for which the members have an hour, come out of it as well.
+pub const MIN_BONDED_WINDOW_SECS: u64 = 3 * 3_600;
+
+/// Refuses a ring whose members can lose their bond although they opened in time, because its window
+/// is shorter than [`MIN_BONDED_WINDOW_SECS`]. A lab mines its blocks when it likes, so on regtest any
+/// window will do.
+pub fn check_bonded_window(terms: &RingTerms) -> Result<(), String> {
+    if terms.bond_sat == 0
+        || terms.network == Network::Regtest
+        || terms.open_window_secs >= MIN_BONDED_WINDOW_SECS
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "this ring has a bond and gives its members {} seconds to open their channels; this agent \
+         takes part from {MIN_BONDED_WINDOW_SECS} seconds (3 hours) on: a channel counts only after \
+         about six blocks, so a member that opened in time could lose its bond",
+        terms.open_window_secs
+    ))
+}
 
 /// Our bond: the instance's invoice, checked, and whether our payment for it is out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
