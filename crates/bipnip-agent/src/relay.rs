@@ -2079,9 +2079,9 @@ mod tests {
             let why = found.expect_err("no node");
             assert!(why.contains("could not all be read"), "{n}: {why}");
         };
-        // A relay that answers so many requests, and the next one in this `way`: two for what the
+        // A relay that answers so many requests, and the next one in this `way`: three for what the
         // instance published, three for all that names the node, two for what was published of it.
-        const ALL: usize = 7;
+        const ALL: usize = 8;
         let then = |n, way| Fake {
             ways: [vec![Way::Well; n], vec![way, Way::Well]].concat(),
             ..holds(2, 200)
