@@ -525,6 +525,15 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         let aside = file.with_extension("aside");
         std::fs::rename(&file, &aside).expect("aside");
         std::fs::create_dir(&file).expect("in its place");
+        let watch = UnixStream::connect(&buyer.socket()).await.expect("watch");
+        let mut watch = BufReader::new(watch).lines();
+        watch
+            .get_mut()
+            .write_all(b"{\"v\":1,\"method\":\"watch\"}\n")
+            .await
+            .expect("write");
+        let first = watch.next_line().await.expect("read").expect("a line");
+        assert!(first.contains("watching"), "{first}");
         for _ in 0..2 {
             let unsaved = error(&buyer.socket(), "lease.cancel", json!({"run": run})).await;
             assert_eq!(unsaved["code"], json!("internal"), "{unsaved}");
@@ -535,6 +544,18 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         let listed = ok(&buyer.socket(), "lease.list", Value::Null).await;
         let why = listed["runs"][0]["halted"].as_str().unwrap_or_default();
         assert!(why.contains("cannot be saved"), "{listed}");
+        // Who watches is told that too, once.
+        let mut problems = Vec::new();
+        while let Ok(line) = tokio::time::timeout(POLL * 5, watch.next_line()).await {
+            let line = line.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            if line["status"] == json!("problem") {
+                problems.push(line);
+            }
+        }
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0]["run"], json!(run), "{problems:?}");
+        assert_eq!(problems[0]["problem"], json!(why), "{problems:?}");
     };
     tokio::select! {
         end = seller.run(&world, "seller") => panic!("the seller's daemon ended: {end:?}"),

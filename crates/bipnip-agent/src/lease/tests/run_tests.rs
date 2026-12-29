@@ -2717,6 +2717,27 @@ async fn a_channel_that_existed_before_the_lease_is_not_paid_for() {
 }
 
 #[tokio::test]
+async fn a_seller_ends_a_lease_whose_invoice_nobody_can_pay_any_more() {
+    let stage = Stage::new();
+    let (mut seller, buyer, _invoice) = stage.taken().await;
+    // As long as it can be paid, the seller waits.
+    let waits = seller.step(&stage.seller_node, NOW, &|_| Ok(())).await;
+    assert!(waits.expect("step").is_empty());
+    assert_eq!(seller.state(), SellerState::Invoiced);
+    // A cancel that could not be saved leaves the invoice canceled at our node, and the lease on
+    // disk as it was.
+    seller.cancel(&stage.seller_node, 9).await.expect("cancel");
+    seller.cancel_not_saved(SellerState::Invoiced);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+    let stored = seller.to_json().expect("stored");
+    let mut seller = SellerRun::from_json(&stored).expect("loaded");
+    let notice = seller.step(&stage.seller_node, NOW, &|_| Ok(())).await;
+    let notice = to_instance(notice.expect("step"));
+    assert_eq!(notice.get_inner_message_kind().action, Action::Cancel);
+    assert_eq!(seller.state(), SellerState::Canceled);
+}
+
+#[tokio::test]
 async fn a_cancel_before_the_channel_gives_the_payment_back() {
     let stage = Stage::new();
     let (mut seller, mut buyer, invoice) = stage.taken().await;

@@ -1294,6 +1294,13 @@ impl SellerRun {
                         .map(|channel| channel.funding_outpoint)
                         .collect();
                     self.state = SellerState::Opening;
+                } else if lease.given_back(backend).await? {
+                    // Nobody can pay an invoice that our node canceled or let run out: by a cancel
+                    // of ours that could not be saved, say. The lease ends as after a cancel.
+                    self.state = SellerState::Canceled;
+                    return Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
+                        order_id, now,
+                    ))]);
                 }
                 Ok(Vec::new())
             }
@@ -1703,7 +1710,8 @@ impl SellerRun {
     }
 
     /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
-    /// it can be asked for again.
+    /// it can be asked for again. A hold invoice stays canceled at our node: the next
+    /// [`step`](Self::step) finds it so, and ends the lease.
     pub fn cancel_not_saved(&mut self, before: SellerState) {
         self.state = before;
     }
