@@ -49,7 +49,7 @@ use uuid::Uuid;
 pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{MAX_SET_ASIDE_CLAIMS, check_bond_invoice, paid_after_refusal, payment_hash_of};
 use crate::config::Repeats;
-use crate::held::{HeldChannels, Opening};
+use crate::held::{self, HeldChannels, Opening};
 use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS, may_still_open};
 use crate::lease::store::{Keep, StoreError};
 use crate::ring_wire::{self, RingIncoming, RingWireError};
@@ -251,6 +251,9 @@ pub struct RingRun {
     /// Channels our node had with the previous member when the roster was checked.
     in_before: Vec<String>,
     in_outpoint: Option<String>,
+    /// The id that the channel reported to us keeps when a splice moves it, once confirmed, if our
+    /// node gives one.
+    in_channel_id: Option<String>,
     in_confirmed: bool,
     /// Positions the closing report named as confirmed.
     verified: Vec<u8>,
@@ -334,6 +337,8 @@ struct RingRecord {
     out_confirmed: bool,
     in_before: Vec<String>,
     in_outpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_channel_id: Option<String>,
     in_confirmed: bool,
     verified: Vec<u8>,
     #[serde(default)]
@@ -373,17 +378,13 @@ fn corrupt(what: &str) -> StoreError {
     StoreError::Corrupt(what.to_string())
 }
 
-/// The funding outpoints of the channels our node has with `node`.
-async fn outpoints(
+/// The names of the channels our node has with `node`.
+async fn channel_names(
     backend: &dyn LightningBackend,
     node: &secp256k1::PublicKey,
 ) -> Result<Vec<String>, RingRunError> {
-    Ok(backend
-        .channels_with(&node.to_string())
-        .await?
-        .into_iter()
-        .map(|channel| channel.funding_outpoint)
-        .collect())
+    let channels = backend.channels_with(&node.to_string()).await?;
+    Ok(held::names(&channels))
 }
 
 impl RingRun {
@@ -414,6 +415,7 @@ impl RingRun {
             out_confirmed: false,
             in_before: Vec::new(),
             in_outpoint: None,
+            in_channel_id: None,
             in_confirmed: false,
             verified: Vec::new(),
             instance_node: None,
@@ -860,8 +862,12 @@ impl RingRun {
         if let Some(outpoint) = &self.out_outpoint {
             held.hold_opened(outpoint);
         }
-        if let (true, Some(outpoint)) = (self.in_confirmed, &self.in_outpoint) {
-            held.hold_taken(outpoint);
+        if self.in_confirmed {
+            let names = [&self.in_outpoint, &self.in_channel_id];
+            names
+                .into_iter()
+                .flatten()
+                .for_each(|name| held.hold_taken(name));
         }
     }
 
@@ -979,6 +985,7 @@ impl RingRun {
             out_confirmed: self.out_confirmed,
             in_before: self.in_before.clone(),
             in_outpoint: self.in_outpoint.clone(),
+            in_channel_id: self.in_channel_id.clone(),
             in_confirmed: self.in_confirmed,
             verified: self.verified.clone(),
             bond_sat: self.terms.bond_sat,
@@ -1064,6 +1071,7 @@ impl RingRun {
             out_confirmed: record.out_confirmed,
             in_before: record.in_before,
             in_outpoint: record.in_outpoint,
+            in_channel_id: record.in_channel_id,
             in_confirmed: record.in_confirmed,
             verified: record.verified,
             instance_node: record.instance_node,
@@ -1248,8 +1256,8 @@ impl RingRun {
                     ));
                 }
                 // What our node has with its two neighbours now is not part of this ring.
-                self.out_before = outpoints(backend, &next).await?;
-                self.in_before = outpoints(backend, &previous).await?;
+                self.out_before = channel_names(backend, &next).await?;
+                self.in_before = channel_names(backend, &previous).await?;
                 self.roster = Some(roster);
                 self.state = RingState::Committed;
                 Ok(vec![ring_wire::commit(order_id, &ring, identity)])
@@ -1552,7 +1560,7 @@ impl RingRun {
             let first_shown = channels.iter().any(|channel| {
                 !channel.local_initiator
                     && channel.capacity_sat == capacity
-                    && !self.in_before.contains(&channel.funding_outpoint)
+                    && !held::is_among(&self.in_before, channel)
             });
             let holds = already.is_none() && waits && !first_shown;
             // Kept through a look that fails; once a look shows the wait is over, anything after
@@ -1669,9 +1677,14 @@ impl RingRun {
                 Err(_) if !out.is_empty() => return Ok(out),
                 Err(e) => return Err(e.into()),
             };
-            let problem = match channels.iter().find(|c| c.funding_outpoint == outpoint) {
+            let reported = channels.iter().find(|c| c.funding_outpoint == outpoint);
+            let problem = match reported {
                 None => Some("our node has no channel at that outpoint"),
                 Some(c) if c.local_initiator => Some("our node opened that channel"),
+                // At another outpoint, before a splice moved it.
+                Some(c) if held::is_among(&self.in_before, c) => {
+                    Some("the channel existed before the ring")
+                }
                 Some(c) if c.capacity_sat != ring.terms.capacity_sat => {
                     Some("its capacity is not the ring's")
                 }
@@ -1681,17 +1694,18 @@ impl RingRun {
                 Some(c) if c.confirmations == 0 => Some("it is not confirmed yet"),
                 Some(c) if !c.active => Some(NOT_ACTIVE),
                 // Another run of ours confirmed the same channel first (#124).
-                Some(_) if self.held.taken_held(&outpoint) => {
+                Some(c) if c.names().any(|name| self.held.taken_held(name)) => {
                     Some("another run of ours holds that channel")
                 }
                 Some(_) => None,
             };
             match problem {
                 None => {
-                    // Held with the confirmation, with nothing between the check above and here.
-                    self.held.hold_taken(&outpoint);
                     self.stall.clear();
+                    self.in_channel_id = reported.and_then(|c| c.channel_id.clone());
                     self.in_confirmed = true;
+                    // Held with the confirmation, with nothing between the check above and here.
+                    self.hold_in(&self.held);
                     self.hold(None);
                     out.push(ring_wire::edge_verified(order_id, &ring, &outpoint)?);
                 }
@@ -1731,24 +1745,22 @@ impl RingRun {
             .opening_before(next_node, self.open_under_way.as_ref());
         // A run that stopped after opening and before it was saved finds its channel here; a
         // channel another run holds is never its own (#124).
-        let already = channels
-            .iter()
-            .find(|channel| {
-                !other_opening
-                    && channel.local_initiator
-                    && channel.capacity_sat == capacity
-                    && !self.out_before.contains(&channel.funding_outpoint)
-                    && !self.held.opened_held(&channel.funding_outpoint)
-            })
-            .map(|channel| channel.funding_outpoint.clone());
+        let already = channels.iter().find(|channel| {
+            !other_opening
+                && channel.local_initiator
+                && channel.capacity_sat == capacity
+                && !held::is_among(&self.out_before, channel)
+                && !channel.names().any(|name| self.held.opened_held(name))
+        });
         // This look settles an open of ours not settled yet: the channel it gave, if any, is
         // `already`, held before the open stops counting as under way.
         if !other_opening {
-            if let Some(outpoint) = &already {
-                self.held.hold_opened(outpoint);
+            if let Some(channel) = already {
+                channel.names().for_each(|name| self.held.hold_opened(name));
             }
             self.open_under_way = None;
         }
+        let already = already.map(|channel| channel.funding_outpoint.clone());
         Ok((channels, already, other_opening))
     }
 

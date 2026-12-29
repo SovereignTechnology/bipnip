@@ -185,8 +185,11 @@ pub struct HoldInvoiceRequest {
 pub struct ChannelView {
     /// Remote node's identity key, 66 lower-case hex.
     pub remote_pubkey: String,
-    /// Funding outpoint `txid:vout`.
+    /// Funding outpoint `txid:vout`. A splice moves the channel to another one.
     pub funding_outpoint: String,
+    /// The id that the channel keeps for as long as it is open, through every splice, if the node
+    /// gives one. LND gives none, and does not splice.
+    pub channel_id: Option<String>,
     /// Capacity in satoshi.
     pub capacity_sat: u64,
     /// True when the local node opened (funded) the channel.
@@ -199,6 +202,14 @@ pub struct ChannelView {
     pub active: bool,
     /// The channel's commitment type, as the node reports it.
     pub channel_type: ChannelType,
+}
+
+impl ChannelView {
+    /// What tells this channel from others: its funding outpoint, and the id that it keeps when a
+    /// splice moves it to another one. Whoever notes a channel, to know it again later, notes both.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.funding_outpoint.as_str()).chain(self.channel_id.as_deref())
+    }
 }
 
 /// A channel's commitment type. A lease offer can name only [`ChannelType::Anchors`] or
