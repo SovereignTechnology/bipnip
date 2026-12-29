@@ -114,7 +114,9 @@ channel belongs to it.
 
 On Core Lightning and LDK Server, an agent from before runs noted the id of their channel needs every run to be
 `finished`. It refuses the file of a lease that is only watched too, and that lease is then neither billed nor
-paid at its end.
+paid at its end. The other way round, a run that such an agent saved knows the channels from before it by their
+outpoints alone: one of those that is spliced after that can still pass for a new channel in that run. So update
+when no run waits for a channel.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance

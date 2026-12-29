@@ -250,6 +250,8 @@ pub struct RingRun {
     /// The id that the channel we opened keeps when a splice moves it, once a look has found the
     /// channel, if our node gives one.
     out_channel_id: Option<String>,
+    /// Our node has shown that channel, and gives no id. Not stored.
+    out_has_no_id: bool,
     out_confirmed: bool,
     /// Channels our node had with the previous member when the roster was checked.
     in_before: Vec<String>,
@@ -417,11 +419,12 @@ impl RingRun {
             roster: None,
             out_before: Vec::new(),
             out_outpoint: None,
+            out_channel_id: None,
+            out_has_no_id: false,
             out_confirmed: false,
             in_before: Vec::new(),
             in_outpoint: None,
             in_channel_id: None,
-            out_channel_id: None,
             in_confirmed: false,
             verified: Vec::new(),
             instance_node: None,
@@ -1078,6 +1081,7 @@ impl RingRun {
             out_before: record.out_before,
             out_outpoint: record.out_outpoint,
             out_channel_id: record.out_channel_id,
+            out_has_no_id: false,
             out_confirmed: record.out_confirmed,
             in_before: record.in_before,
             in_outpoint: record.in_outpoint,
@@ -1524,6 +1528,8 @@ impl RingRun {
         if self.state != RingState::Open {
             self.open_under_way = None;
         }
+        // In a ring that is over too: the instance can end it before a look has found the channel.
+        self.note_opened_id(backend).await;
         match self.state {
             RingState::Committed => {
                 self.pay_bond(backend).await?;
@@ -1578,8 +1584,8 @@ impl RingRun {
             if !holds && self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
                 self.waiting_on = None;
             }
-            let outpoint = match already {
-                Some(outpoint) => Some(outpoint),
+            let ours = match already {
+                Some(channel) => Some((channel.funding_outpoint, channel.channel_id)),
                 // Nor do we open beside another run's open to the same node (#124).
                 None if holds || other_opening || self.held.opening_to(&next_node) => None,
                 // Nor again right after a refusal (#140). The look above comes first all the
@@ -1635,13 +1641,16 @@ impl RingRun {
                     // Held before the open counts as over, with nothing between.
                     self.held.hold_opened(&opened);
                     self.open_under_way = None;
-                    Some(opened)
+                    Some((opened, None))
                 }
             };
-            match outpoint {
-                Some(outpoint) => {
+            match ours {
+                Some((outpoint, id)) => {
                     self.open_asked_at = None;
                     self.out_outpoint = Some(outpoint.clone());
+                    self.out_channel_id = id;
+                    // An open is answered with the outpoint alone.
+                    self.note_opened_id(backend).await;
                     out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
                 }
                 None if holds => self.waiting_on = Some(OTHER_OPENS_FIRST.to_string()),
@@ -1658,11 +1667,6 @@ impl RingRun {
             if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
                 // Nor does the wait.
                 self.waiting_on = None;
-            }
-            // The channel can be spliced once it is confirmed. Another ring's run would take it for
-            // its own then if it were held by its first outpoint alone (#124).
-            if self.out_outpoint.is_some() && self.out_channel_id.is_none() {
-                self.note_opened_id(backend, &next.to_string()).await;
             }
         }
 
@@ -1739,17 +1743,27 @@ impl RingRun {
         Ok(out)
     }
 
-    /// Notes the id of the channel we opened to `next`, and holds the channel by it too. A node that
-    /// gives none, or fails, leaves it at the outpoint; the next look asks again.
-    async fn note_opened_id(&mut self, backend: &dyn LightningBackend, next: &str) {
-        let Ok(channels) = backend.channels_with(next).await else {
+    /// Notes the id of the channel we opened, if there is one and its id is not known yet, and holds
+    /// the channel by it too. The channel can be spliced once it is confirmed, and another ring's
+    /// run would take it for its own then if it were held by its first outpoint alone (#124). A
+    /// node that fails, or does not show the channel, is asked again at the next look.
+    async fn note_opened_id(&mut self, backend: &dyn LightningBackend) {
+        if self.out_outpoint.is_none() || self.out_channel_id.is_some() || self.out_has_no_id {
+            return;
+        }
+        let Some(next) = self.next_node() else {
             return;
         };
-        let ours = channels
-            .into_iter()
-            .find(|channel| Some(&channel.funding_outpoint) == self.out_outpoint.as_ref());
-        self.out_channel_id = ours.and_then(|channel| channel.channel_id);
-        self.hold_in(&self.held);
+        let Ok(channels) = backend.channels_with(&next).await else {
+            return;
+        };
+        let mut channels = channels.into_iter();
+        let ours = channels.find(|c| Some(&c.funding_outpoint) == self.out_outpoint.as_ref());
+        if let Some(channel) = ours {
+            self.out_has_no_id = channel.channel_id.is_none();
+            self.out_channel_id = channel.channel_id;
+            self.hold_in(&self.held);
+        }
     }
 
     /// Looks at our node's channels with the next member, for one this run opened that it has
@@ -1762,7 +1776,7 @@ impl RingRun {
         backend: &dyn LightningBackend,
         next_node: &str,
         capacity: u64,
-    ) -> Result<(Vec<ChannelView>, Option<String>, bool), RingRunError> {
+    ) -> Result<(Vec<ChannelView>, Option<ChannelView>, bool), RingRunError> {
         let channels = backend.channels_with(next_node).await?;
         // While another run's open to the same node is under way, a channel of ours to it that
         // no run holds yet may be that open's, and the node may refuse an open beside it:
@@ -1788,7 +1802,7 @@ impl RingRun {
             }
             self.open_under_way = None;
         }
-        let already = already.map(|channel| channel.funding_outpoint.clone());
+        let already = already.cloned();
         Ok((channels, already, other_opening))
     }
 

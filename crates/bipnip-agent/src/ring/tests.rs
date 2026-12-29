@@ -4189,6 +4189,100 @@ async fn a_channel_opened_in_one_ring_is_never_taken_for_another_after_a_splice(
     }
 }
 
+/// True when a run stored as `run` is now holds the channel that it opened after a splice too.
+fn holds_what_it_opened_through_a_splice(table: &Table, run: RingRun) -> bool {
+    let opened = run.opened_outpoint().expect("opened").to_string();
+    let held = HeldChannels::default();
+    restarted(run).hold_in(&held);
+    let id = {
+        let world = table.world.lock().expect("world");
+        let channel = world.channels.iter().find(|c| c.outpoint == opened);
+        channel.expect("the channel").channel_id.clone()
+    };
+    splice(&table.world, &opened, CAPACITY);
+    held.opened_held(&id.expect("an id"))
+}
+
+#[tokio::test]
+async fn a_member_has_both_names_of_its_channel_on_file_from_the_step_that_opens_it() {
+    // The ring can end, or the agent stop, before another step. Also when the answer to the open
+    // was lost and the next step finds the channel.
+    for lost in [false, true] {
+        let table = Table::new(3);
+        let mut run = table.opened(&[0, 1, 2]).await.0.remove(1);
+        let node = &table.members[1].node;
+        if lost {
+            table.world.lock().expect("world").lose_open_answers = 1;
+            assert!(run.tick(node, NOW + 10).await.is_err());
+        }
+        let reported = run.tick(node, NOW + 20).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        assert!(holds_what_it_opened_through_a_splice(&table, run));
+    }
+}
+
+#[tokio::test]
+async fn a_member_notes_the_id_of_its_channel_once_the_ring_is_over_too() {
+    // A run that an agent saved which noted no ids. The instance ends the ring before a look.
+    for verified in [vec![0, 1, 2], vec![0]] {
+        let table = Table::new(3);
+        let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+        let node = &table.members[1].node;
+        let mut run = runs.remove(1);
+        run.tick(node, NOW + 10).await.expect("tick");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&run.to_json().expect("json")).expect("json");
+        old.as_object_mut()
+            .expect("object")
+            .remove("out_channel_id");
+        let mut run = RingRun::from_json(&old.to_string()).expect("stored");
+        let closed = RingIncoming::Closed {
+            order_id: table.order_id,
+            closed: RingClosed {
+                ring_id: ring.id(),
+                verified,
+                slashed: vec![],
+            },
+        };
+        table.deliver(&mut run, 1, closed).await.expect("closed");
+        assert!(run.ended());
+        // A node that does not answer is asked again at the next look.
+        table.world.lock().expect("world").fail_channel_lists = 1;
+        for at in [NOW + 20, NOW + 30] {
+            assert!(run.tick(node, at).await.expect("tick").is_empty());
+        }
+        assert!(holds_what_it_opened_through_a_splice(&table, run));
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_gives_no_ids_is_asked_for_that_of_a_channel_only_once() {
+    let table = Table::new(3);
+    let mut run = table.opened(&[0, 1, 2]).await.0.remove(1);
+    let node = &table.members[1].node;
+    run.tick(node, NOW + 10).await.expect("tick");
+    // As LND lists it, for a run taken up again.
+    let mut old: serde_json::Value =
+        serde_json::from_str(&run.to_json().expect("json")).expect("json");
+    old.as_object_mut()
+        .expect("object")
+        .remove("out_channel_id");
+    let mut run = RingRun::from_json(&old.to_string()).expect("stored");
+    table.world.lock().expect("world").channels[0].channel_id = None;
+    let edge = ring_wire::edge_verified(
+        table.order_id,
+        &table.roster(&[0, 1, 2]).validate().expect("ring"),
+        run.opened_outpoint().expect("opened"),
+    );
+    let verified = Table::relayed(&edge.expect("report"));
+    table.deliver(&mut run, 1, verified).await.expect("read");
+    run.tick(node, NOW + 20).await.expect("tick");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    run.tick(node, NOW + 30).await.expect("tick");
+    let world = table.world.lock().expect("world");
+    assert_eq!(world.fail_channel_lists, 1, "no list was asked for");
+}
+
 /// The second member of a ring of two opens once its node shows the first one's channel. An old
 /// channel of theirs that is spliced to the ring's capacity is not that one.
 #[tokio::test]
