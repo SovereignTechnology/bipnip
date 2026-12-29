@@ -149,8 +149,10 @@ claimed.
    pending channel the other never funds, and that node then refuses further opens from its peer.
 7. **Verify.** The receiving member's agent looks on its own node for that outpoint: the remote node is the
    previous member, the capacity and the announce flag are the ring's, the other side opened it, it is
-   confirmed, and it did not exist before the roster, at this outpoint or, spliced since, at another. It then
-   sends `ring-edge-verified`.
+   confirmed, and it did not exist before the roster, at this outpoint or, spliced since, at another. A
+   splice changes the outpoint and keeps the channel id, so the agent notes both when it checks the roster and
+   compares both here. Where there is no id to compare (its node gives none, or it checked the roster before it
+   noted ids), only the outpoint tells. It then sends `ring-edge-verified`.
 8. **Close out.** When every channel is confirmed, or the window ends, the instance sends `ring-closed`:
    status `success` when all are confirmed, `partial` otherwise. The channels that were opened stand.
    Bonds are returned or taken as described below. If the ring never opened, no member owed a channel, and
