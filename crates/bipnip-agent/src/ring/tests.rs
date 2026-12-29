@@ -1984,6 +1984,8 @@ pub(crate) async fn filling_and_over(now: u64) -> (PublicKey, [RingRun; 2]) {
     let table = Table::new(3);
     let instance = table.instance.public_key();
     let begun = now - table.window_secs - 60;
+    // One seat for both runs and their answers: each one made has another signature.
+    let seat = table.members[0].seat();
     let mut runs = [1, 2].map(|request_id| {
         let request = JoinRequest {
             order_id: table.order_id,
@@ -1991,7 +1993,7 @@ pub(crate) async fn filling_and_over(now: u64) -> (PublicKey, [RingRun; 2]) {
             trade_index: 8,
             terms: table.terms(),
             slots: 3,
-            seat: table.members[0].seat(),
+            seat: seat.clone(),
             feerate_sat_vb: 2,
             instance_node: None,
             expires_at: now + 3_600,
@@ -2002,7 +2004,7 @@ pub(crate) async fn filling_and_over(now: u64) -> (PublicKey, [RingRun; 2]) {
         let seated = RingIncoming::SeatTaken {
             order_id: table.order_id,
             request_id: Some(request_id),
-            seat: table.members[0].seat(),
+            seat: seat.clone(),
         };
         let out = table.deliver_at(run, 0, seated, begun).await;
         assert!(out.expect("a slot").is_empty());
