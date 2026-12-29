@@ -358,7 +358,9 @@ pub async fn prepare_take(
         ));
     }
     let seller_node = order.seller_node.to_string();
-    let statements = relay::fetch_statements(&seller_node, &config.relays).await?;
+    let statements = relay::fetch_statements(&seller_node, &config.relays)
+        .await
+        .map_err(|e| format!("cannot tell who runs the seller's node: {e}"))?;
     let seller_key = match latest_for_node(&order.seller_node, statements.iter(), now) {
         Some(s) if s.statement.action == Action::Bind && s.statement.network == config.network => {
             PublicKey::from_hex(&s.statement.nostr_pubkey).map_err(|e| e.to_string())?
