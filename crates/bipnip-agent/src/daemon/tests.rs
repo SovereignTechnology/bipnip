@@ -759,6 +759,57 @@ async fn parameters_given_as_a_list_are_neither_parked_nor_approved() {
     }
 }
 
+/// A node may take a fee rate of 0 for "not set" and pick one itself, whatever the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_promised_at_a_fee_rate_of_zero() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate().public_key();
+    let policy = "max_runs = 4\nmax_capacity_per_day_sat = 5000000\nmax_feerate_sat_vb = 10\n\
+                  min_sale_ppb_per_block = 1";
+    let agent = Agent::new("feerate", &url, &instance, policy, 6);
+    let offer = |feerate: u64| {
+        let mut offer: Value = serde_json::from_str(OFFER).expect("offer");
+        offer["feerate_sat_vb"] = json!(feerate);
+        offer
+    };
+    let checks = async {
+        let ring = json!({"capacity_sat": 300_000, "slots": 3, "feerate_sat_vb": 0});
+        let slot = json!({"order_id": Uuid::new_v4().to_string(), "feerate_sat_vb": 0});
+        for (method, params) in [
+            ("lease.offer", offer(0)),
+            ("ring.create", ring),
+            ("ring.join", slot),
+        ] {
+            let refused = error(&agent.socket(), method, params).await;
+            assert_eq!(refused["code"], json!("refused"), "{method}: {refused}");
+            assert!(
+                refused["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("at least 1 sat/vB")),
+                "{method}: {refused}"
+            );
+        }
+        // The limit as before: 11 waits for a person, and the lowest rate there is starts.
+        let over = error(&agent.socket(), "lease.offer", offer(11)).await;
+        assert_eq!(over["code"], json!("needs-approval"), "{over}");
+        assert!(
+            over["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("max_feerate_sat_vb")),
+            "{over}"
+        );
+        let started = ok(&agent.socket(), "lease.offer", offer(1)).await;
+        assert_eq!(started["role"], json!("seller"));
+    };
+    tokio::select! {
+        end = agent.run(&world, "feerate") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
 /// A node key, any real one: what `record` would ask about.
 const SOME_NODE: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 

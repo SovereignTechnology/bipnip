@@ -177,6 +177,8 @@ capacity offered (where an offer is cheapest). That is checked twice:
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice.
 
+A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
+
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval
 is refused and the request must be asked again. An approval does not raise a limit.
