@@ -38,8 +38,8 @@ BTC_V=30.4
 BTC_SHA=051a18c595d9a27df23cb7187ff9fb343e90943cb142af751e12787806500c3d
 LND_V=v0.21.5-beta
 LND_SHA=2127d4794ea9cbd98e762ba16283615158743646d2d6d2a5bf88664dd6255ce7
-# The instance: bipnipd with Mostro v0.20.3 merged in.
-BIPNIPD_REV=${BIPNIPD_REV:-342990f254a40d350084147a4eed481366408d49}
+# The instance: the same revision run-lnd.sh uses (Mostro v0.20.5 is merged in).
+BIPNIPD_REV=${BIPNIPD_REV:-380d80ad3d89301280a642d76207ead4a583963d}
 # mostro-cli v0.17.1, upstream's command-line client (mostro-core 0.17.3 on the wire).
 MCLI_REV=0665895f0a9806756252bd34a0572416f7c13e61
 
@@ -134,6 +134,8 @@ log "the relay"
 wait_until 30 bash -c 'exec 3<>/dev/tcp/127.0.0.1/7777' || fail "the relay did not start"
 
 log "instance: settings and start"
+# The instance's own copy of carol's macaroon, owner-only: bipnipd refuses one others can read (#16).
+install -m 600 "$(mac carol)" "$W/instance/admin.macaroon"
 read -r INSTANCE_NSEC INSTANCE_PUB < <("$C/target/release/test-key")
 read -r SOLVER_NSEC SOLVER_PUB < <("$C/target/release/test-key")
 # The daemon's own template, with this run's node, relay, key and database. Orders here name their
@@ -144,7 +146,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 values = {
     "lnd_cert_file": "'$W/carol/tls.cert'",
-    "lnd_macaroon_file": "'$(mac carol)'",
+    "lnd_macaroon_file": "'$W/instance/admin.macaroon'",
     "lnd_grpc_host": "'https://127.0.0.1:${RPC[carol]}'",
     "nsec_privkey": "'$INSTANCE_NSEC'",
     "relays": "['ws://127.0.0.1:7777']",
