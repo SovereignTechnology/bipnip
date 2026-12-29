@@ -2428,6 +2428,12 @@ impl BuyerRun {
                     self.waiting_on = Some(why);
                     return Err(error.into());
                 }
+                // One that we would never pay does not wait for the seller.
+                super::check_upfront_invoice(
+                    &invoice.invoice,
+                    self.lease.contract(),
+                    self.config.max_cltv_delta,
+                )?;
                 // The preimage of this payment will go to the trade key the instance named, so
                 // the seller has to show first that the key is its own. Looked at again until then.
                 if !self.seller_shown {

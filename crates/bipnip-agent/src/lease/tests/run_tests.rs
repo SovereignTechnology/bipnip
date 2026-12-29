@@ -749,6 +749,12 @@ async fn a_buyer_pays_only_once_the_seller_has_shown_its_trade_key() {
         );
         assert_eq!((stage.payments(), buyer.awaited_peer()), (1, None));
     }
+    // It has paid: after another restart nobody has to show anything any more.
+    let paid = stage.stored(&again, &again.to_json().expect("json"));
+    assert_eq!(
+        (paid.state(), paid.awaited_peer()),
+        (BuyerState::Paid, None)
+    );
 }
 
 #[tokio::test]
