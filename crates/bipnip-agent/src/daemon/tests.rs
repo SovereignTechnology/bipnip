@@ -535,8 +535,12 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
             .write_all(b"{\"v\":1,\"method\":\"watch\"}\n")
             .await
             .expect("write");
-        let first = watch.next_line().await.expect("read").expect("a line");
-        assert!(first.contains("watching"), "{first}");
+        // First the run as it is, then the word that this connection watches.
+        for status in ["run", "watching"] {
+            let line = watch.next_line().await.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            assert_eq!(line["status"], json!(status), "{line}");
+        }
         for _ in 0..2 {
             let unsaved = error(&buyer.socket(), "lease.cancel", json!({"run": run})).await;
             assert_eq!(unsaved["code"], json!("internal"), "{unsaved}");
