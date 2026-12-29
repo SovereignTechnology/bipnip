@@ -1650,7 +1650,7 @@ mod tests {
         guard.open_channel(&again).await.expect("in its place");
         assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(false));
         assert!(guard.open_channel(&again).await.is_err());
-        assert_eq!(guard.into_grant(), saved());
+        assert_eq!(guard.snapshot(), saved());
         assert_eq!(saved().opened_sat, 500_000);
 
         // With a list of peers, a node outside it gets no channel, whatever was granted.
