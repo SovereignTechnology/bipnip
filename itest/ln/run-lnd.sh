@@ -186,11 +186,12 @@ log "AGENT E2E PASS: init, bind, publish, verify, revoke against a real LND node
 # --- two agents lease through a real instance ---------------------------------------------------
 # bipnipd main: lease and ring handlers, the public orders, bonds on rings and leases (#7, #8; bonds
 # run on regtest, as here, and are refused on mainnet until they are read, bipnipd #9), the fresh
-# completion invoice (#10), the vetting of nodes (#11), the instance's outcomes (#12), Mostro v0.20.3 (#13),
+# completion invoice (#10), the vetting of nodes (#11), the instance's outcomes (#12), Mostro v0.20.5 (#26),
 # bond verdicts that wait some blocks past the window (#15), sealed preimages (#18), an offer sent
-# again that gets its first order back (#20), the same for a ring's offer or take (#21), and the
-# liquidity revision in the info event that says so (#23).
-BIPNIPD_REV=6c1a53d565a0398713c7bd72ce56402524129aa3
+# again that gets its first order back (#20), the same for a ring's offer or take (#21), the
+# liquidity revision in the info event that says so (#23), half of the window left to open in (#34),
+# and a ring's members answered again when they ask again (#63).
+BIPNIPD_REV=380d80ad3d89301280a642d76207ead4a583963d
 log "build the instance (bipnipd ${BIPNIPD_REV:0:12})"
 git clone --quiet https://github.com/SovereignTechnology/bipnipd "$W/bipnipd"
 git -C "$W/bipnipd" checkout --quiet "$BIPNIPD_REV"
