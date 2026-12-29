@@ -2505,7 +2505,6 @@ async fn a_seller_bills_only_a_buyer_it_may_open_to() {
     assert_eq!(problems.iter().filter(told).count(), 1, "{problems:?}");
     assert_eq!(seller.state(), SellerState::Canceled);
     assert_eq!(seller.take_note(), None);
-    let _ = std::fs::remove_dir_all(&dir);
 
     // That link has no relay, so the instance is still owed the cancel, after a restart too.
     let json = seller.to_json().expect("json");
@@ -2518,13 +2517,19 @@ async fn a_seller_bills_only_a_buyer_it_may_open_to() {
         (&Action::Cancel, Some(stage.order_id), Some(NOW))
     );
     // Until a relay took it, or the instance canceled the lease itself, or 48 hours passed, when
-    // it has.
+    // it has: on a round that could not read the relays, too.
     let (mut sent, mut canceled, mut late) = (owing(), owing(), owing());
     sent.note_sent(NOW + 1);
     let word = Message::new_order(Some(stage.order_id), None, None, Action::Canceled, None);
     stage.to_seller(&mut canceled, &word).await.expect("word");
-    assert!(!late.expire_unanswered(NOW + 48 * 3_600 - 1) && !late.finished());
-    assert!(late.expire_unanswered(NOW + 48 * 3_600));
+    link.deliver_failed("the relays could not be read this round".into());
+    for (at, given_up) in [(48 * 3_600 - 1, false), (48 * 3_600, true)] {
+        let step = step_seller(&mut late, &mut link, &guard, &leases, NOW + at).await;
+        assert_eq!(step.expect("step").sent, 0);
+        assert_eq!(late.finished(), given_up);
+        assert_eq!(leases.load().expect("load").sellers[0].finished(), given_up);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     for run in [sent, canceled, late] {
         assert!(run.finished() && !run.send_again_due(NOW + 2, Repeats::Once));
         assert!(run.pending().expect("pending").is_empty());
@@ -2533,6 +2538,18 @@ async fn a_seller_bills_only_a_buyer_it_may_open_to() {
     let open = json.replace("\"state\":\"canceled\"", "\"state\":\"open\"");
     assert_ne!(open, json);
     assert!(SellerRun::from_json(&open).is_err());
+}
+
+/// A seller's run that ended by itself over a take at `since`, as it is stored while no relay took
+/// its cancel, and the instance it is with.
+pub(crate) async fn owing_a_cancel(since: u64) -> (PublicKey, SellerRun) {
+    let stage = Stage::new();
+    let open = stage.offered().await.to_json().expect("json");
+    let mut stored: serde_json::Value = serde_json::from_str(&open).expect("a record");
+    stored["state"] = "canceled".into();
+    stored["cancel_owed"] = since.into();
+    let run = SellerRun::from_json(&stored.to_string()).expect("stored");
+    (stage.instance_key(), run)
 }
 
 #[tokio::test]

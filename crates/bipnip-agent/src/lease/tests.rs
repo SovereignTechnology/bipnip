@@ -17,6 +17,8 @@ use super::*;
 
 mod run_tests;
 
+pub(crate) use run_tests::owing_a_cancel;
+
 pub(crate) const NOW: u64 = 1_794_800_000;
 
 #[derive(Clone)]

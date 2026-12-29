@@ -62,8 +62,9 @@ response names runs, orders, states, amounts, public node keys and outpoints.
 starts a run writes one status line, `{"status": "started", "run": "…"}`, and answers as soon as the run
 is saved and its first message is on its way; the run then goes on in the agent. `watch` follows it: it
 first writes a `{"status": "run", …}` line for each run under way, then `{"status": "watching"}`, then a
-`run` line for every change and a `{"status": "problem", "run": "…", "problem": "…"}` line for whatever
-went wrong in a step. It ends when the client closes the connection.
+`run` line for every change in what it says of a run (that it is `finished`, in the state it already had, too)
+and a `{"status": "problem", "run": "…", "problem": "…"}` line for whatever went wrong in a step. It ends when
+the client closes the connection.
 
 The answer to a request that starts or cancels a run also carries `sent`: true when a relay took the run's
 message for the instance. After a cancel it is false, too, when there was no message: a ring whose window is

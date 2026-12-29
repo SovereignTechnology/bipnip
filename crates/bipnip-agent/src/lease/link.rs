@@ -595,6 +595,9 @@ pub async fn step_seller(
     if link.read_complete() && run.expire_unanswered(now) {
         store.save_seller(run)?;
     }
+    if run.give_up_cancel(now) {
+        store.save_seller(run)?;
+    }
     match run.step(backend, now, &|run| store.save_seller(run)).await {
         Err(RunError::Store(e)) => return Err(e),
         Ok(outgoing) => {

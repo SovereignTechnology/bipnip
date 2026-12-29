@@ -766,6 +766,17 @@ impl RingRun {
         true
     }
 
+    /// Leaves a ring that does not open any more at `now`, as half of its window is over.
+    fn still_opens(&mut self, ring: &Ring, now: u64) -> Result<(), RingRunError> {
+        if now < half_over(ring) {
+            return Ok(());
+        }
+        self.leave();
+        Err(RingRunError::NoCommit(
+            "half of the ring's window is over, too late for it to open".into(),
+        ))
+    }
+
     /// The roster gets no commit yet and is looked at again: says to the operator why.
     fn not_yet(&mut self, why: &'static str) -> RingRunError {
         self.waiting_on = Some(why.into());
@@ -1215,6 +1226,7 @@ impl RingRun {
         backend: &dyn LightningBackend,
         now: u64,
     ) -> Result<Vec<Message>, RingRunError> {
+        let started = std::time::Instant::now();
         if !ring_wire::from_instance(sender, &self.instance) {
             return Err(RingRunError::Sender);
         }
@@ -1343,13 +1355,7 @@ impl RingRun {
                 // The instance dates the roster, and the window with it. One that comes in the
                 // second half of its window gets no commit: the ring does not open any more, and
                 // a bond would be locked for nothing.
-                if now >= half_over(&ring) {
-                    self.leave();
-                    return Err(RingRunError::NoCommit(
-                        "its roster came when half of the window was over, too late for it to open"
-                            .into(),
-                    ));
-                }
+                self.still_opens(&ring, now)?;
                 // Nor does one dated ahead: we could be told to open long after we committed.
                 // Clocks differ a little; when ours is behind by more, the operator sees it here,
                 // and the roster is looked at again.
@@ -1384,6 +1390,9 @@ impl RingRun {
                 // What our node has with its two neighbours now is not part of this ring.
                 self.out_before = channel_names(backend, &next).await?;
                 self.in_before = channel_names(backend, &previous).await?;
+                // Our node can take a while over all this, after `now` was read.
+                let asked = started.elapsed().as_secs();
+                self.still_opens(&ring, now.saturating_add(asked))?;
                 self.roster = Some(roster);
                 self.state = RingState::Committed;
                 Ok(vec![ring_wire::commit(order_id, &ring, identity)])
