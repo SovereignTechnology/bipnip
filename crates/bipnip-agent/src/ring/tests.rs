@@ -129,6 +129,17 @@ impl Table {
         }
     }
 
+    /// Another ring among the same nodes.
+    fn beside(&self) -> Self {
+        let mut other = Table::new(self.members.len() as u8);
+        other.world = self.world.clone();
+        other.house.world = self.world.clone();
+        for member in &mut other.members {
+            member.node.world = self.world.clone();
+        }
+        other
+    }
+
     /// A table whose ring asks every member for a bond.
     fn bonded(size: u8) -> Self {
         Table {
@@ -4194,6 +4205,38 @@ async fn a_member_never_takes_another_runs_channel_for_one_of_the_ring_after_a_s
     );
     assert_ne!(runs[1].opened_outpoint(), Some(to_next.as_str()));
     assert_eq!(table.channels().len(), 3);
+}
+
+#[tokio::test]
+async fn a_channel_opened_in_one_ring_is_never_taken_for_another_after_a_splice() {
+    // Our node opens to the same next member in two rings. The first ring's channel is spliced
+    // before the second ring's open. Also when the agent was restarted in between.
+    for restart in [false, true] {
+        let first = Table::new(3);
+        let second = first.beside();
+        let mut one = first.opened(&[0, 1, 2]).await.0.remove(1);
+        let mut two = second.opened(&[0, 1, 2]).await.0.remove(1);
+        let mut held = HeldChannels::default();
+        one.set_held(held.clone());
+        let node = &first.members[1].node;
+        let reported = one.tick(node, NOW + 10).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        first.confirm_all();
+        assert!(one.tick(node, NOW + 40).await.expect("tick").is_empty());
+        if restart {
+            held = HeldChannels::default();
+            one = restarted(one);
+            one.take_up_held(held.clone());
+        }
+
+        let ours = one.opened_outpoint().expect("opened");
+        let spliced = splice(&first.world, ours, CAPACITY);
+        two.set_held(held);
+        let reported = two.tick(node, NOW + 50).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        assert_ne!(two.opened_outpoint(), Some(spliced.as_str()));
+        assert_eq!(first.channels().len(), 2, "each ring has its own");
+    }
 }
 
 /// The second member of a ring of two opens once its node shows the first one's channel. An old

@@ -263,6 +263,9 @@ pub struct RingRun {
     /// Channels our node had with the next member when the roster was checked.
     out_before: Vec<String>,
     out_outpoint: Option<String>,
+    /// The id that the channel we opened keeps when a splice moves it, once a look has found the
+    /// channel, if our node gives one.
+    out_channel_id: Option<String>,
     out_confirmed: bool,
     /// Channels our node had with the previous member when the roster was checked.
     in_before: Vec<String>,
@@ -350,6 +353,8 @@ struct RingRecord {
     roster: Option<RingRoster>,
     out_before: Vec<String>,
     out_outpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    out_channel_id: Option<String>,
     out_confirmed: bool,
     in_before: Vec<String>,
     in_outpoint: Option<String>,
@@ -432,6 +437,7 @@ impl RingRun {
             in_before: Vec::new(),
             in_outpoint: None,
             in_channel_id: None,
+            out_channel_id: None,
             in_confirmed: false,
             verified: Vec::new(),
             instance_node: None,
@@ -930,9 +936,11 @@ impl RingRun {
     /// Holds the channel this run opened, and the one reported to it once confirmed, in `held`
     /// (#124).
     pub fn hold_in(&self, held: &HeldChannels) {
-        if let Some(outpoint) = &self.out_outpoint {
-            held.hold_opened(outpoint);
-        }
+        let opened = [&self.out_outpoint, &self.out_channel_id];
+        opened
+            .into_iter()
+            .flatten()
+            .for_each(|name| held.hold_opened(name));
         if self.in_confirmed {
             let names = [&self.in_outpoint, &self.in_channel_id];
             names
@@ -1053,6 +1061,7 @@ impl RingRun {
             roster: self.roster.clone(),
             out_before: self.out_before.clone(),
             out_outpoint: self.out_outpoint.clone(),
+            out_channel_id: self.out_channel_id.clone(),
             out_confirmed: self.out_confirmed,
             in_before: self.in_before.clone(),
             in_outpoint: self.in_outpoint.clone(),
@@ -1139,6 +1148,7 @@ impl RingRun {
             roster: record.roster,
             out_before: record.out_before,
             out_outpoint: record.out_outpoint,
+            out_channel_id: record.out_channel_id,
             out_confirmed: record.out_confirmed,
             in_before: record.in_before,
             in_outpoint: record.in_outpoint,
@@ -1775,6 +1785,11 @@ impl RingRun {
                 // Nor does the wait.
                 self.waiting_on = None;
             }
+            // The channel can be spliced once it is confirmed. Another ring's run would take it for
+            // its own then if it were held by its first outpoint alone (#124).
+            if self.out_outpoint.is_some() && self.out_channel_id.is_none() {
+                self.note_opened_id(backend, &next.to_string()).await;
+            }
         }
 
         // Until the next member has verified the channel we opened to it: its node may drop the
@@ -1848,6 +1863,19 @@ impl RingRun {
             }
         }
         Ok(out)
+    }
+
+    /// Notes the id of the channel we opened to `next`, and holds the channel by it too. A node that
+    /// gives none, or fails, leaves it at the outpoint; the next look asks again.
+    async fn note_opened_id(&mut self, backend: &dyn LightningBackend, next: &str) {
+        let Ok(channels) = backend.channels_with(next).await else {
+            return;
+        };
+        let ours = channels
+            .into_iter()
+            .find(|channel| Some(&channel.funding_outpoint) == self.out_outpoint.as_ref());
+        self.out_channel_id = ours.and_then(|channel| channel.channel_id);
+        self.hold_in(&self.held);
     }
 
     /// Looks at our node's channels with the next member, for one this run opened that it has

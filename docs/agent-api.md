@@ -118,6 +118,10 @@ configuration any more, or could not be read yet. An older agent refuses the fil
 something it does not know yet: it leaves that file as it is, does not step that run, and does not know which
 channel belongs to it.
 
+On Core Lightning and LDK Server, an agent from before runs noted the id of their channel needs every run to be
+`finished`. It refuses the file of a lease that is only watched too, and that lease is then neither billed nor
+paid at its end.
+
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
 may refuse it. Every claim that may still be paid is watched, also a refused one with later claims after it,
