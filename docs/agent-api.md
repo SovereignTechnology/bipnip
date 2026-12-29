@@ -178,6 +178,8 @@ capacity offered (where an offer is cheapest). That is checked twice:
    counted twice.
 
 A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
+An LDK node takes no fee rate at all: it always picks one itself, so for the channel of a ring neither
+`max_feerate_sat_vb` nor an approval limits it there.
 
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval

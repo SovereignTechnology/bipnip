@@ -525,7 +525,16 @@ fn describe_parked(parked: &Value) -> String {
     match ask["feerate_sat_vb"].as_u64() {
         Some(0) | None => {}
         Some(u64::MAX) => would.push_str(", funding fee rate not recorded"),
-        Some(rate) => would.push_str(&format!(", fund its channel at up to {rate} sat/vB")),
+        Some(rate) => {
+            would.push_str(&format!(", fund its channel at up to {rate} sat/vB"));
+            // No offer is funded by an LDK node: it cannot sell a lease.
+            if parked["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("ring."))
+            {
+                would.push_str(" (an LDK node picks the rate itself)");
+            }
+        }
     }
     if let Some(price) = ask["sale_ppb_per_block"].as_u64() {
         would.push_str(&format!(", sell at no less than {price} ppb per block"));
@@ -827,6 +836,29 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_ring_s_fee_rate_is_not_promised_for_an_ldk_node() {
+        let parked = |method: &str| {
+            describe_parked(&json!({
+                "approval": "3f2a", "method": method, "params": {},
+                "ask": {"fee_sat": 0, "capacity_sat": 300_000, "bond_sat": 0, "peer": null,
+                        "feerate_sat_vb": 2},
+                "over": ["max_runs"],
+            }))
+        };
+        let promise = "fund its channel at up to 2 sat/vB";
+        for method in ["ring.create", "ring.join"] {
+            let text = parked(method);
+            assert!(
+                text.contains(&format!("{promise} (an LDK node picks the rate itself)")),
+                "{text}"
+            );
+        }
+        // Such a node cannot sell a lease.
+        let text = parked("lease.offer");
+        assert!(text.contains(&format!("{promise}\n")), "{text}");
     }
 
     #[test]
