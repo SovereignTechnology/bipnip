@@ -87,12 +87,12 @@ from one more read of the relays for all the book's sellers at once, and the ans
 Anyone may publish an outcome event that names a node, so whoever has a bad record could bury it under
 events of their own. The agent reads back to the oldest, and asks by itself for what the configured
 instances said, where nobody else's events are in the way. The two reads run side by side, each up to 4,000
-events and 20 seconds. `complete` and `records_complete` are false when the agent noticed that a relay gave
-less than it holds: then a record may look better than it is. For one node ask `record`, which reads about
-that node alone. True means that nothing of the kind was noticed, and events can be missing all the same.
-What only a relay that did not answer holds is missing without a word. Nor does every trick show: a relay
-that still gives out expired events, or that gives only a few events for one request, can look as if it had
-nothing more.
+events and 20 seconds. `complete` and `records_complete` are false when the agent cannot tell that a relay
+gave all it holds, because it hung up before the end, say. Then events may be missing, and a record may look
+better than it is. For one node ask `record`, which reads about that node alone. True means that nothing of
+the kind was noticed, and events can be missing all the same. What only a relay that did not answer holds is
+missing without a word. Nor does every trick show: a relay that still gives out expired events, or that
+gives only a few events for one request, can look as if it had nothing more.
 
 `orders` and `record` only read the relays, so the agent answers them beside its runs rather than between
 them: a relay that is slow to answer holds up no run and no other request.

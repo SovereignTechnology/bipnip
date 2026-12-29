@@ -586,8 +586,9 @@ pub async fn publish(event: &Event, relays: &[String]) -> Result<PublishReport, 
     Ok(report)
 }
 
-/// Every verified binding statement the relays hold for `node_pubkey` (66 hex), binds and
-/// revocations alike, the oldest first, for [`latest_for_node`] to resolve.
+/// The binding statement that counts for `node_pubkey` (66 hex) by all that the relays hold: the
+/// newest one that verifies, a binding or a revocation ([`latest_for_node`]). `None` when there is
+/// none.
 ///
 /// Anyone may publish an event that names a node, and a relay gives only so many for one request:
 /// asked once, it may give nothing but strangers' events of a node that is bound. So this looks as
@@ -595,47 +596,46 @@ pub async fn publish(event: &Event, relays: &[String]) -> Result<PublishReport, 
 /// what the key that it is bound to published. An error when a relay that answers does not give all
 /// it holds, since the statement that counts may be in the rest. A relay that gives nothing at all
 /// is left out.
-pub async fn fetch_statements(
+pub async fn fetch_statement(
     node_pubkey: &str,
     relays: &[String],
-) -> Result<Vec<SignedStatement>, String> {
+) -> Result<Option<SignedStatement>, String> {
     let client = knowing(relays).await?;
-    timeout(NODE_TIMEOUT, node_statements(&client, node_pubkey))
+    timeout(NODE_TIMEOUT, node_statement(&client, node_pubkey))
         .await
         .unwrap_or_else(|_| Err("it took too long".into()))
         .map_err(|why| format!("the node's binding statements could not all be read ({why})"))
 }
 
-/// [`fetch_statements`] from the relays of `client`, for as long as they take. An error says why.
-async fn node_statements(client: &Client, node: &str) -> Result<Vec<SignedStatement>, String> {
+/// [`fetch_statement`] from the relays of `client`, for as long as they take. An error says why.
+async fn node_statement(client: &Client, node: &str) -> Result<Option<SignedStatement>, String> {
     let key = node.parse().map_err(|_| "it is not a node key")?;
-    let now = || Timestamp::now().as_secs();
-    let bound_to = |said: &[SignedStatement]| {
-        latest_for_node(&key, said, now())
+    let counts = |found: &Found| {
+        let now = Timestamp::now().as_secs();
+        latest_for_node(&key, &found.statements(now), now).cloned()
+    };
+    let bound_to = |signed: Option<&SignedStatement>| {
+        signed
             .map(|signed| &signed.statement)
             .filter(|statement| statement.action == BindingAction::Bind)
             .and_then(|statement| PublicKey::from_hex(&statement.nostr_pubkey).ok())
     };
     let (look, walk) = Look::at(client, node).await?;
-    let asked = bound_to(&walk.statements(now()));
+    let asked = bound_to(counts(&walk).as_ref());
     let found = Found::all([walk, look.by(asked.as_slice()).await]);
     if let Some(why) = found.missing {
         return Err(why);
     }
-    // What a key published may be of another node as well, and what is read twice is there twice.
-    let mut statements = found.statements(now());
-    statements.retain(|signed| signed.statement.node_pubkey == key);
-    // The binding can run out while what its key published is read. Then an older one decides, and
-    // nobody asked for what that one's key published: it may be revoked.
-    let bound = bound_to(&statements);
+    // While what the binding's key published is read, the binding can run out, and a newer one that
+    // is dated ahead can begin to count. Then another one decides, and nobody asked for what that
+    // one's key published: it may be revoked. So the one that is given is the one that was looked
+    // at, and no caller has to choose again at a time of its own.
+    let decides = counts(&found);
+    let bound = bound_to(decides.as_ref());
     if bound.is_some() && bound != asked {
-        return Err("its newest binding ran out meanwhile".into());
+        return Err("another of its bindings counts by now".into());
     }
-    let order =
-        |signed: &SignedStatement| (signed.statement.created_at, signed.node_signature.clone());
-    statements.sort_by_cached_key(order);
-    statements.dedup();
-    Ok(statements)
+    Ok(decides)
 }
 
 /// The node `instance` runs on `network`, by its own published binding (66 hex), if the relays
@@ -1149,7 +1149,9 @@ pub async fn fetch_ring_order(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mostro_core::node_binding::{Action, Network, Statement, is_bound, sign_ln_message};
+    use mostro_core::node_binding::{
+        Action, MAX_FUTURE_SKEW_SECS, Network, Statement, is_bound, sign_ln_message,
+    };
     use nostr_sdk::local_relay::MockRelay;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use secp256k1::{Secp256k1, SecretKey};
@@ -1772,8 +1774,7 @@ mod tests {
         assert_eq!(report.accepted.len(), 1);
         assert!(report.failed.is_empty());
 
-        let seen = fetch_statements(&node_hex, &relays).await.expect("fetch");
-        assert_eq!(seen.len(), 1);
+        let seen = fetch_statement(&node_hex, &relays).await.expect("fetch");
         assert!(is_bound(
             &node,
             &keys.public_key().to_hex(),
@@ -1781,17 +1782,11 @@ mod tests {
             seen.iter(),
             1_000
         ));
-        // Another node's bindings are not returned for this node.
-        publish(&binding(&keys, 2, Action::Bind, 1_000), &relays)
+        // Another node's binding does not count for this one, also not a newer one.
+        publish(&binding(&keys, 2, Action::Bind, 2_000), &relays)
             .await
             .expect("publish");
-        assert_eq!(
-            fetch_statements(&node_hex, &relays)
-                .await
-                .expect("fetch")
-                .len(),
-            1
-        );
+        assert_eq!(fetch_statement(&node_hex, &relays).await, Ok(seen));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1814,12 +1809,7 @@ mod tests {
         publish(&forged, &relays)
             .await
             .expect("the relay stores it");
-        assert!(
-            fetch_statements(&node_hex, &relays)
-                .await
-                .expect("fetch")
-                .is_empty()
-        );
+        assert_eq!(fetch_statement(&node_hex, &relays).await, Ok(None));
     }
 
     /// Anyone may publish what names a node. A take must find the binding behind it, or say that it
@@ -1836,8 +1826,7 @@ mod tests {
             for fake in fakes {
                 relays.push(fake.run().await);
             }
-            let said = fetch_statements(&node, &relays).await?;
-            let latest = latest_for_node(&key, &said, 1_000);
+            let latest = fetch_statement(&node, &relays).await?;
             Ok::<_, String>(latest.map(|signed| signed.statement.action))
         };
         // More than a relay gives for one request, and newer than the binding.
@@ -1874,38 +1863,48 @@ mod tests {
         assert_eq!(latest(vec![Fake::default()]).await, Ok(None));
     }
 
-    /// A binding can run out while what its key published is read. The one before it must not count
-    /// then: only what its own key published shows that it was revoked, and nobody asked for that.
+    /// A binding can run out while what its key published is read, and one that is dated ahead can
+    /// begin to count. Then another one decides, and it must not count: only what its own key
+    /// published shows whether it was revoked, and nobody asked for that.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_older_binding_does_not_count_when_the_newest_runs_out_meanwhile() {
+    async fn a_binding_does_not_count_when_it_becomes_the_newest_meanwhile() {
         let (old, new) = (Keys::generate(), Keys::generate());
-        let (_, key) = node_key(1);
-        let runs_out = Timestamp::from(Timestamp::now().as_secs() + 2);
-        let newest = statement_of(&new, 1, Action::Bind, 300)
+        let node = node_key(1).1.to_string();
+        let soon = Timestamp::now().as_secs() + 2;
+        let runs_out = statement_of(&new, 1, Action::Bind, 300)
             .to_event_builder()
-            .tag(Tag::expiration(runs_out))
+            .tag(Tag::expiration(Timestamp::from(soon)))
             .finalize(&new)
             .expect("sign");
-        let shows = Fake {
-            slow: Duration::from_secs(4),
-            ..Fake::holding(vec![
-                (300, newest.as_json()),
-                (100, binding(&old, 1, Action::Bind, 100).as_json()),
-            ])
-        };
-        let shy = Fake {
-            finds: Finds::Nothing,
-            ..Fake::holding(vec![(200, binding(&old, 1, Action::Revoke, 200).as_json())])
-        };
-        let relays = [shows.run().await, shy.run().await];
-        match fetch_statements(&key.to_string(), &relays).await {
-            Err(why) => assert!(why.contains("ran out meanwhile"), "{why}"),
-            // On a slow computer it has run out before its key is known. Then the old key is asked.
-            Ok(said) => {
-                let latest = latest_for_node(&key, &said, 1_000).expect("the revocation");
-                assert_eq!(latest.statement.action, Action::Revoke);
+        let ahead = soon + MAX_FUTURE_SKEW_SECS;
+        let begins = binding(&new, 1, Action::Bind, ahead);
+        // The one that decides then is revoked, and only a question for its key brings that. On a
+        // slow computer it decides before a key is known, and then its key is asked.
+        let look = async |event: Event, revoked: Event| {
+            let shows = Fake {
+                slow: Duration::from_secs(4),
+                ..Fake::holding(vec![
+                    (event.created_at.as_secs(), event.as_json()),
+                    (100, binding(&old, 1, Action::Bind, 100).as_json()),
+                ])
+            };
+            let shy = Fake {
+                finds: Finds::Nothing,
+                ..Fake::holding(vec![(revoked.created_at.as_secs(), revoked.as_json())])
+            };
+            let relays = [shows.run().await, shy.run().await];
+            match fetch_statement(&node, &relays).await {
+                Err(why) => assert!(why.contains("another of its bindings"), "{why}"),
+                Ok(decides) => {
+                    let revoked = SignedStatement::from_event(&revoked).expect("verifies");
+                    assert_eq!(decides, Some(revoked));
+                }
             }
-        }
+        };
+        tokio::join!(
+            look(runs_out, binding(&old, 1, Action::Revoke, 200)),
+            look(begins, binding(&new, 1, Action::Revoke, ahead)),
+        );
     }
 
     /// A relay that takes its time holds up nobody who waits for the answer.
@@ -2010,7 +2009,7 @@ mod tests {
     async fn no_relays_is_an_error() {
         let event = binding(&Keys::generate(), 1, Action::Bind, 1_000);
         assert!(publish(&event, &[]).await.is_err());
-        assert!(fetch_statements("02", &[]).await.is_err());
+        assert!(fetch_statement("02", &[]).await.is_err());
     }
 
     #[test]

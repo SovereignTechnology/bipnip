@@ -59,7 +59,7 @@ use bipnip_agent::lock::DataDirLock;
 use bipnip_agent::ring::cmd::{self as ring_cmd, CreateParams, JoinParams};
 use bipnip_agent::{relay, secretfile};
 use bipnip_ln::LightningBackend;
-use mostro_core::node_binding::{Action, latest_for_node};
+use mostro_core::node_binding::Action;
 use mostro_core::rules::Rules;
 use nostr_sdk::prelude::ToBech32;
 
@@ -215,28 +215,28 @@ async fn bind(config: &Config, revoke: bool, publish: bool) -> Result<(), String
 }
 
 async fn verify_binding(config: &Config, node_pubkey: &str) -> Result<(), String> {
-    let node = secp256k1::PublicKey::from_slice(
+    secp256k1::PublicKey::from_slice(
         &bipnip_ln::hexutil::node_key(node_pubkey).map_err(|e| e.to_string())?,
     )
     .map_err(|_| "not a valid node public key".to_string())?;
-    let statements = relay::fetch_statements(node_pubkey, &config.relays).await?;
-    match latest_for_node(&node, statements.iter(), now()) {
-        Some(s) if s.statement.action == Action::Bind && s.statement.network == config.network => {
+    let decides = relay::fetch_statement(node_pubkey, &config.relays).await?;
+    match decides.map(|signed| signed.statement) {
+        Some(s) if s.action == Action::Bind && s.network == config.network => {
             println!(
                 "bound: node {node_pubkey} -> nostr {} on {} since {}",
-                s.statement.nostr_pubkey,
-                s.statement.network.as_str(),
-                s.statement.created_at
+                s.nostr_pubkey,
+                s.network.as_str(),
+                s.created_at
             );
             Ok(())
         }
-        Some(s) if s.statement.action == Action::Revoke => {
-            println!("revoked at {}", s.statement.created_at);
+        Some(s) if s.action == Action::Revoke => {
+            println!("revoked at {}", s.created_at);
             Err("the node's latest statement is a revocation".into())
         }
         Some(s) => Err(format!(
             "the node's binding is for {}, not {}",
-            s.statement.network.as_str(),
+            s.network.as_str(),
             config.network.as_str()
         )),
         None => Err("no valid binding found on the configured relays".into()),
