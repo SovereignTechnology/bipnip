@@ -68,8 +68,9 @@ impl Reader {
     /// One book over `only`, or over every usable instance: a single request through the shared
     /// relay connection, the newest version of each order, filtered and sorted
     /// ([`book::merge`]). With `records`, each lease also carries its seller's record, from one
-    /// more read for all the sellers at once, and `records_complete` says whether that brought all
-    /// there is. If it fails, the book is still answered and says so in `records_failed`.
+    /// more read for all the sellers at once, and `records_complete` is false when that may not
+    /// have brought all the relays hold. If it fails, the book is still answered and says so in
+    /// `records_failed`.
     pub async fn orders(
         &self,
         params: &OrdersParams,
