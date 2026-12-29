@@ -717,7 +717,10 @@ async fn a_buyer_pays_only_once_the_seller_has_shown_its_trade_key() {
     let bare = Outgoing::ToPeer { to, message };
     let bare = stage.seller_to_buyer(&mut buyer, &bare);
     assert!(matches!(bare, Err(RunError::Wire(_))), "{bare:?}");
-    let elsewhere = lease_wire::upfront_invoice(Uuid::new_v4(), buyer.contract(), "lnbcrt1".into());
+    let Ok(Incoming::UpfrontInvoice { invoice: named, .. }) = lease_wire::read(&invoice) else {
+        panic!("not the seller's invoice");
+    };
+    let elsewhere = lease_wire::upfront_invoice(Uuid::new_v4(), buyer.contract(), named.invoice);
     let elsewhere = Outgoing::ToBuyer {
         to,
         message: elsewhere,
