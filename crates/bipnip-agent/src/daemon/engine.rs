@@ -518,7 +518,8 @@ struct PageMemory {
     last_start: u64,
 }
 
-/// The most keys the engine remembers at once; a new one beyond that is told to wait.
+/// The most keys the engine remembers at once; a new one beyond that is told to wait, unless it is
+/// a paired page's.
 const MAX_PAGE_MEMORIES: usize = 4096;
 
 /// The daemon's state. See the module's text.
@@ -990,7 +991,16 @@ impl Engine {
             memory.asked.retain(|at| *at >= rate_since);
             !memory.seen.is_empty() || !memory.asked.is_empty() || memory.last_start > rate_since
         });
-        if !self.pages.contains_key(&key) && self.pages.len() >= MAX_PAGE_MEMORIES {
+        // Keys cost nothing to make, so strangers can fill the memory at will. A paired page is
+        // remembered beyond it: there are only as many as the operator paired.
+        if !self.pages.contains_key(&key)
+            && self.pages.len() >= MAX_PAGE_MEMORIES
+            && !self
+                .sessions
+                .get(&key)
+                .map_err(internal)?
+                .is_some_and(|session| session.live(now))
+        {
             return Err(ApiError::new(
                 Code::Busy,
                 "too many pages are asking at once; try again in a minute",
@@ -2032,4 +2042,81 @@ async fn prepare_join(
         .await
         .map_err(refused)?;
     Ok(Prepared::new(Run::Ring(run), First::Ring(first), link))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::Keys;
+
+    use super::*;
+    use crate::daemon::session::{Scope, Session as PageSession};
+    use crate::lease::tests::{Node, World, secret};
+    use crate::secretfile;
+
+    #[tokio::test]
+    async fn a_paired_page_is_heard_when_strangers_fill_the_memory() {
+        let relay = MockRelay::run().await.expect("relay");
+        let dir = std::env::temp_dir().join(format!("bipnip-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        secretfile::create_private_dir(&dir).expect("dir");
+        let config = Config::parse(&format!(
+            "network = \"regtest\"\ndata_dir = \"{}\"\nrelays = [\"{}\"]\n",
+            dir.display(),
+            relay.url().await
+        ))
+        .expect("config");
+        let node = Node {
+            world: Arc::new(Mutex::new(World::default())),
+            secret: secret(1),
+            network: "regtest",
+        };
+        let wallet = Wallet::generate().expect("wallet");
+        let mut engine = Engine::start(config, wallet, Box::new(node), Box::new(|_| {}))
+            .await
+            .expect("engine");
+        // The earliest a page is heard after the start.
+        let now = engine.started + session::MAX_AHEAD_SECS;
+        for key in 0..MAX_PAGE_MEMORIES {
+            let memory = PageMemory {
+                asked: vec![now],
+                ..PageMemory::default()
+            };
+            engine.pages.insert(format!("{key:064x}"), memory);
+        }
+        let (paired, ended, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+        for (page, ended_at) in [(&paired, None), (&ended, Some(now))] {
+            engine
+                .sessions
+                .save(&PageSession {
+                    key: page.public_key().to_hex(),
+                    label: "desk".into(),
+                    scope: Scope::Read,
+                    created_at: now,
+                    expires_at: now + 3_600,
+                    ended_at,
+                })
+                .expect("save");
+        }
+        let request = api::parse(r#"{"v":1,"method":"status"}"#).expect("request");
+        let mut heard = |page: &Keys, id: u8| {
+            let signed = Signed {
+                key: page.public_key(),
+                id: EventId::from_byte_array([id; 32]),
+                created_at: now,
+                to: vec![engine.identity],
+            };
+            engine
+                .admit(&signed, &request, now)
+                .map_err(|error| error.code)
+        };
+        assert_eq!(heard(&paired, 1), Ok(()));
+        // It is remembered then as any page is: the same request does not count twice.
+        assert_eq!(heard(&paired, 1), Err(Code::Refused));
+        for page in [&stranger, &ended] {
+            assert_eq!(heard(page, 2), Err(Code::Busy));
+        }
+    }
 }

@@ -219,7 +219,8 @@ never published: `content` is a request line as above, a `p` tag names the agent
 `nonce` tag keeps equal requests apart. A request must be dated within 120 s before and 5 s after the
 agent's clock (and after its start), must not have been seen before, and must come from a key with a live
 session whose scope covers it. New codes: `unpaired` (no live session: pair again) and `stale` (the
-answer's `error.now` is the agent's time).
+answer's `error.now` is the agent's time). While 4,096 keys have asked within the last two minutes, any
+other key without a live session is told `busy`.
 
 | method | who | params | result |
 |---|---|---|---|
