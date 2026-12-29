@@ -206,9 +206,7 @@ mod tests {
     }
 
     fn node_key(n: u8) -> (SecretKey, secp256k1::PublicKey) {
-        let mut b = [0u8; 32];
-        b[31] = n;
-        let sk = SecretKey::from_slice(&b).expect("key");
+        let sk = SecretKey::from_slice(&[n; 32]).expect("key");
         (
             sk,
             secp256k1::PublicKey::from_secret_key(&Secp256k1::signing_only(), &sk),
