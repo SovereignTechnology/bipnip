@@ -17,7 +17,7 @@ use mostro_core::ring_message::{
     RingClosed, RingCommit, RingCommitment, RingEdge, RingInvoice, RingMessageError, RingOffer,
     RingOpen, RingPayload, RingRoster, RingSeat,
 };
-use nostr_sdk::prelude::{FinalizeEvent, Keys};
+use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
 
 use crate::config::Repeats;
@@ -2053,6 +2053,85 @@ async fn a_member_owes_the_outcome_of_the_edge_opened_to_it() {
         run.set_outcome_sent();
         assert!(run.finished());
     }
+}
+
+/// For the daemon's tests, which run on the real clock: the instance's key and two runs of member
+/// 0 (the node of `secret(1)`). One holds a slot in a ring that is still filling at `now`; the
+/// other committed to a ring whose window ended a minute before, and never heard how that ended.
+pub(crate) async fn filling_and_over(now: u64) -> (PublicKey, [RingRun; 2]) {
+    let table = Table::new(3);
+    let instance = table.instance.public_key();
+    let begun = now - table.window_secs - 60;
+    let mut runs = [1, 2].map(|request_id| {
+        let request = JoinRequest {
+            order_id: table.order_id,
+            request_id,
+            trade_index: 8,
+            terms: table.terms(),
+            slots: 3,
+            seat: table.members[0].seat(),
+            feerate_sat_vb: 2,
+            instance_node: None,
+            expires_at: now + 3_600,
+        };
+        RingRun::join(instance, request).0
+    });
+    for (run, request_id) in runs.iter_mut().zip([1, 2]) {
+        let seated = RingIncoming::SeatTaken {
+            order_id: table.order_id,
+            request_id: Some(request_id),
+            seat: table.members[0].seat(),
+        };
+        let out = table.deliver_at(run, 0, seated, begun).await;
+        assert!(out.expect("a slot").is_empty());
+    }
+    let seats = table.members.iter().map(Member::seat).collect();
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: RingRoster::from_seats(table.terms(), seats, begun).expect("roster"),
+    };
+    let out = table.deliver_at(&mut runs[1], 0, roster, begun).await;
+    assert_eq!(out.expect("roster").len(), 1, "our commit");
+    (instance, runs)
+}
+
+/// What a member's listing says holds its roster back is what held it back at the last look: a
+/// clock that is right again is no reason any more.
+#[tokio::test]
+async fn a_member_says_what_holds_its_roster_back_now() {
+    let table = Table {
+        rules: mostro_core::rules::Rules {
+            min_channels: 2,
+            ..Default::default()
+        },
+        ..Table::new(3)
+    };
+    let mut run = table.seated().await.remove(0);
+    let ahead = NOW + mostro_core::node_binding::MAX_FUTURE_SKEW_SECS + 1;
+    let seats = table.members.iter().map(Member::seat).collect();
+    let roster = RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: RingRoster::from_seats(table.terms(), seats, ahead).expect("roster"),
+    };
+    // First our clock, then our node's graph.
+    for (at, why) in [(NOW, "clock"), (NOW + 1, "graph")] {
+        let refused = table.deliver_at(&mut run, 0, roster.clone(), at).await;
+        assert!(
+            matches!(refused, Err(RingRunError::OutOfOrder(_))),
+            "{refused:?}"
+        );
+        assert!(run.waiting_on().expect("a reason").contains(why), "{run:?}");
+    }
+    {
+        let mut world = table.world.lock().expect("world");
+        for member in &table.members[1..] {
+            let node = member.node_key().to_string();
+            world.graph.insert(node, (2, 2_000_000));
+        }
+    }
+    let out = table.deliver_at(&mut run, 0, roster, NOW + 2).await;
+    assert_eq!(out.expect("roster").len(), 1, "our commit");
+    assert_eq!(run.waiting_on(), None);
 }
 
 /// A member checks the ring's rules on its own node's graph before it commits: the instance

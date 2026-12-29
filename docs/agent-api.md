@@ -46,11 +46,11 @@ response names runs, orders, states, amounts, public node keys and outpoints.
 | `orders` | `kind`?: `lease` \| `ring`; `instance`?; `capacity_sat`?; `max_fee_sat`?; `records`? | one book over the configured instances (see below) |
 | `lease.offer` | `min_capacity_sat`, `max_capacity_sat`, `duration_blocks`, `fee_base_sat`, `fee_ppm`, `feerate_sat_vb`, `upfront_percent`?, `min_confirmations`?, `announce`?, `expires_in_secs`?, `bond_sat`?, `instance`? | `run`, `state` |
 | `lease.take` | `order_id`, `capacity_sat`, `node_address`?, `instance`? | `run`, `state` |
-| `lease.cancel` | `run` | `state` |
+| `lease.cancel` | `run` | `state`, `sent` |
 | `lease.list` | none | every stored lease run: `run`, role, `order_id`, `state`, lease id, channel, bond, what it waits on |
 | `ring.create` | `capacity_sat`, `slots`, `feerate_sat_vb`, `announce`?, `open_window_secs`?, `expires_in_secs`?, `bond_sat`?, `node_address`?, `instance`? | `run`, `state` |
 | `ring.join` | `order_id`, `feerate_sat_vb`, `node_address`?, `instance`? | `run`, `state` |
-| `ring.cancel` | `run` | `state` |
+| `ring.cancel` | `run` | `state`, `sent` |
 | `ring.list` | none | every stored ring run |
 | `binding.publish` | none | the binding event's id and the relays that took it |
 | `approvals` | none | the parked requests: `approval`, what was asked, which limit it is over and by how much |
@@ -65,6 +65,10 @@ is saved and its first message is on its way; the run then goes on in the agent.
 first writes a `{"status": "run", …}` line for each run under way, then `{"status": "watching"}`, then a
 `run` line for every change and a `{"status": "problem", "run": "…", "problem": "…"}` line for whatever
 went wrong in a step. It ends when the client closes the connection.
+
+The answer to a request that starts or cancels a run also carries `sent`: true when a relay took the run's
+message for the instance. After a cancel it is false, too, when there was no message: a ring whose window is
+over has nothing to tell the instance.
 
 `orders` reads every configured instance's order events in one request over the agent's relay connection,
 keeps the newest version of each (an order is named by its instance and its id together) and only events
@@ -222,11 +226,13 @@ capacity offered (where an offer is cheapest). That is checked twice:
    and its bond and no more, the channels it opens to the capacity and the funding fee rate it was
    granted and no more, and with `allowed_peers` set it opens only to those. It asks before it promises a
    channel: if that would go to a node that is not listed, a ring member does not commit and a seller sends
-   no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written before
-   fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
-   node reports as failed gives its share back, so an invoice that expired and was replaced is not
-   counted twice. So does a channel the node did not open. One it was asked for and gave no answer about
-   counts until the node says that nothing more comes of it; then another may take its place.
+   no invoice for a take. The run then ends `canceled`, and a `problem` line says why. The seller cancels the
+   lease on the instance as well, so that the buyer has its bond back: its run is not `finished` until a relay
+   took that message, or 48 hours have passed. A grant written before fee rates were weighed has none, and is
+   not held to one. Routing fees are capped apart, per payment. A payment the node reports as failed gives its
+   share back, so an invoice that expired and was replaced is not counted twice.
+   So does a channel the node did not open. One it was asked for and gave no answer about counts until the
+   node says that nothing more comes of it; then another may take its place.
 
 A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
 An LDK node takes no fee rate at all: it always picks one itself, so for the channel of a ring neither

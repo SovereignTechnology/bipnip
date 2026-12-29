@@ -620,6 +620,8 @@ async fn cancel_run(
                 .map_err(|e| ApiError::refused(e.to_string()))?;
             let save = |run: &RingRun| rings.save(run);
             save_canceled(run, halted, save, |run| run.cancel_not_saved(before))?;
+            // Once the ring's window is over there is nothing to tell the instance.
+            sent = !out.is_empty();
             for message in &out {
                 sent &= entry.link.send_to_instance(message).await.is_ok();
             }

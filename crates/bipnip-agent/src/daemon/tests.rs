@@ -765,6 +765,36 @@ async fn a_canceled_run_is_not_listed_as_under_way() {
 }
 
 /// An approval is spent when its run starts, not when somebody tries to start it.
+/// `sent` says of a cancel whether a relay took its message for the instance. A ring whose window
+/// is over has none: there is nothing to tell any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_says_whether_a_message_went_out() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let (instance, runs) = crate::ring::tests::filling_and_over(unix_now()).await;
+    let agent = Agent::new("ring-cancel", &url, &instance, "", 1);
+    let store = crate::ring::cmd::store(&agent.config).expect("store");
+    for run in &runs {
+        store.save(run).expect("save");
+    }
+    let [filling, over] = runs.map(|run| format!("ring-{}", run.store_key()));
+    let world = Arc::new(Mutex::new(World::default()));
+    let canceled = async {
+        for (run, state, sent) in [(filling, "canceled", true), (over, "partial", false)] {
+            let result = ok(&agent.socket(), "ring.cancel", json!({"run": run})).await;
+            assert_eq!(
+                (&result["state"], &result["sent"]),
+                (&json!(state), &json!(sent)),
+                "{result}"
+            );
+        }
+    };
+    tokio::select! {
+        end = agent.run(&world, "agent") => panic!("the daemon ended: {end:?}"),
+        () = canceled => {}
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_request_that_cannot_start_yet_stays_approvable() {
     let relay = MockRelay::run().await.expect("relay");

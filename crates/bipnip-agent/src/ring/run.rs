@@ -781,6 +781,12 @@ impl RingRun {
         true
     }
 
+    /// The roster gets no commit yet and is looked at again: says to the operator why.
+    fn not_yet(&mut self, why: &'static str) -> RingRunError {
+        self.waiting_on = Some(why.into());
+        RingRunError::OutOfOrder(why)
+    }
+
     /// Ends the run of a ring that did not open for us.
     fn leave(&mut self) {
         self.state = RingState::Canceled;
@@ -1315,6 +1321,8 @@ impl RingRun {
                 Ok(Vec::new())
             }
             (RingIncoming::Roster { roster, .. }, RingState::Seated) => {
+                // What held it back at the last look: said again below if it still does.
+                self.waiting_on = None;
                 let (ring, keys) = roster.check(now)?;
                 let own = self.seat.node_key()?;
                 let position = ring
@@ -1361,11 +1369,9 @@ impl RingRun {
                 // Clocks differ a little; when ours is behind by more, the operator sees it here,
                 // and the roster is looked at again.
                 if ring.created_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
-                    self.waiting_on =
-                        Some("the ring's roster is dated ahead of this computer's clock".into());
-                    return Err(RingRunError::OutOfOrder(
-                        "the roster is dated ahead of our clock",
-                    ));
+                    return Err(
+                        self.not_yet("the ring's roster is dated ahead of this computer's clock")
+                    );
                 }
                 // The ring's rules, on our own node's graph: the instance checked them on its
                 // graph, which we do not take on its word. A miss may be gossip that has not
@@ -1377,7 +1383,7 @@ impl RingRun {
                             .await
                             .map_err(|e| RingRunError::Node(e.to_string()))?;
                         if !ring.terms.rules.met_by(graph) {
-                            return Err(RingRunError::OutOfOrder(
+                            return Err(self.not_yet(
                                 "a member's node does not meet the ring's rules in our graph yet",
                             ));
                         }
@@ -1395,7 +1401,6 @@ impl RingRun {
                 self.in_before = channel_names(backend, &previous).await?;
                 self.roster = Some(roster);
                 self.state = RingState::Committed;
-                self.waiting_on = None;
                 Ok(vec![ring_wire::commit(order_id, &ring, identity)])
             }
             (RingIncoming::BondInvoice { invoice, .. }, RingState::Committed) => {
