@@ -2772,6 +2772,34 @@ async fn a_seller_whose_channel_closed_before_the_preimage_gives_the_payment_bac
 }
 
 #[tokio::test]
+async fn a_seller_whose_channel_was_spliced_and_closed_gives_the_payment_back_at_once() {
+    // As above. The node knows the close under the outpoint that the channel had last.
+    let stage = Stage::new();
+    let (mut seller, buyer) = stage.opened().await;
+    stage.lock_expires_at(&buyer, 400);
+    stage.confirm(&seller);
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.splice(2_000_000);
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Opened);
+
+    let closed = bipnip_ln::ClosedChannel {
+        closer: bipnip_ln::Closer::Remote,
+        close_height: None,
+        settling: false,
+    };
+    {
+        let mut world = stage.world.lock().expect("world");
+        let channel = world.channels.remove(0);
+        world.closed.insert(channel.outpoint, closed);
+    }
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+}
+
+#[tokio::test]
 async fn a_seller_whose_node_cannot_list_closed_channels_still_gives_the_payment_back_in_time() {
     // The look for a closed channel (#85) must never hold up the one at the payment's lock (#67).
     let stage = Stage::new();
