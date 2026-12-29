@@ -123,11 +123,13 @@ the plan above, which had guessed two things wrong.
   like a new one. LND does not splice and gives no id: there a channel is known by its outpoint alone.
 - **Whoever notes a channel to know it again notes both names** (`ChannelView::names`): the channels that were
   there before a lease or a ring, the ones that a run of ours opened, and the ones it was promised or paid
-  for. An open is answered with the outpoint alone, so the run notes the id at its next look: a channel has to
-  be confirmed before it can be spliced.
+  for. An open is answered with the outpoint alone. A ring member asks for the id in the same step, for its ring
+  can end before the next one, and a seller notes it at its next look: a channel has to be confirmed before it
+  can be spliced.
 - **A look finds what is there when it looks.** When a channel is spliced and then closed between two looks,
   the watch asks for the close at the outpoint it knew last. If the node does not know that one any more, the
   lease ends without a word on who closed it or when. The same goes for a channel that was spliced before the
   agent had looked at it once, because the agent was stopped all that time.
-- **Runs written before this have no id.** They are read as before and note it at their next look. An older
-  agent refuses the state of a run that has one.
+- **Runs written before this have no id.** They are read as before and note the one of their own channel at
+  their next look. The channels that were there before such a run stay known by their outpoints alone. An older
+  agent refuses the state of a run that has an id.

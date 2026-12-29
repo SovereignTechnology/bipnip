@@ -122,9 +122,9 @@ claimed.
    member's agent checks it without trusting the instance: the text parses and is the offer it saw (terms,
    size, the creator is in it), its own node is in it, the seats are the members' in order, and **every
    member's binding verifies**, which gives the Nostr key each node vouches for. The roster's time, which
-   also sets the window, is the instance's word: a member does not commit to a roster dated more than ten
-   minutes ahead of its own clock before that time has come, nor to one that reaches it when half of the
-   window is over. Nor does it commit if its operator does not let it open a channel to the next member.
+   also sets the window, is the instance's word: a member does not commit while that time is more than ten
+   minutes ahead of its own clock, nor to a roster that reaches it when half of the window is over. Nor does
+   it commit if its operator does not let it open a channel to the next member.
 4. **Commit.** Each member signs `bipnip-ring-commit:v1:<ring id>` (Schnorr, over its SHA-256) with its
    liquidity identity and sends `ring-commit`.
 5. **Bonds** (only in a ring with a bond). When the instance has every commit it sends each member a
@@ -149,8 +149,10 @@ claimed.
    pending channel the other never funds, and that node then refuses further opens from its peer.
 7. **Verify.** The receiving member's agent looks on its own node for that outpoint: the remote node is the
    previous member, the capacity and the announce flag are the ring's, the other side opened it, it is
-   confirmed, and it did not exist before the roster, at this outpoint or, spliced since, at another. It then
-   sends `ring-edge-verified`.
+   confirmed, and it did not exist before the roster, at this outpoint or, spliced since, at another. A
+   splice changes the outpoint and keeps the channel id, so the agent notes both when it checks the roster and
+   compares both here. Where there is no id to compare (its node gives none, or it checked the roster before it
+   noted ids), only the outpoint tells. It then sends `ring-edge-verified`.
 8. **Close out.** When every channel is confirmed, or the window ends, the instance sends `ring-closed`:
    status `success` when all are confirmed, `partial` otherwise. The channels that were opened stand.
    Bonds are returned or taken as described below. If the ring never opened, no member owed a channel, and

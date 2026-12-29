@@ -64,6 +64,9 @@ pub(crate) struct World {
     pub(crate) graph: HashMap<String, (u32, u64)>,
     /// The nodes' block height; 200 unless a test sets it.
     pub(crate) height: Option<u32>,
+    /// What the nodes say of their height next, one answer after the other, before `height`: a
+    /// block that comes in between two calls.
+    pub(crate) next_heights: std::collections::VecDeque<u32>,
     /// When an accepted hold invoice's HTLC expires, by payment hash. A hash not here is one
     /// whose expiry the node cannot tell.
     pub(crate) lock_expiry: HashMap<String, u32>,
@@ -287,10 +290,11 @@ impl LightningBackend for NoHold {
 #[async_trait]
 impl LightningBackend for Node {
     async fn node_info(&self) -> Result<NodeInfo, BackendError> {
+        let mut w = self.world.lock().expect("world");
         Ok(NodeInfo {
             node_pubkey: self.id(),
             network: self.network.to_string(),
-            block_height: self.world.lock().expect("world").height.unwrap_or(200),
+            block_height: w.next_heights.pop_front().or(w.height).unwrap_or(200),
             synced: true,
         })
     }

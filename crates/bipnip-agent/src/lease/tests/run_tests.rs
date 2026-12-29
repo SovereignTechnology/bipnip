@@ -2287,7 +2287,8 @@ async fn a_spliced_channel_runs_its_lease_to_the_end_and_is_billed() {
 #[tokio::test]
 async fn a_channel_that_the_buyer_splices_before_it_pays_is_still_the_leased_one() {
     // The buyer decides when the preimage goes out, and has all that time to splice the channel.
-    for restart in [false, true] {
+    // A block that comes in during its look at the release leaves the height to the next look.
+    for (restart, block_meanwhile) in [(false, false), (true, false), (false, true), (true, true)] {
         let stage = Stage::new(); // half the fee upfront, 4 320 blocks
         let (mut seller, mut buyer) = stage.opened().await;
         let node = &stage.seller_node;
@@ -2299,9 +2300,26 @@ async fn a_channel_that_the_buyer_splices_before_it_pays_is_still_the_leased_one
         stage.world.lock().expect("world").hide_channel_lists = 0;
         stage.confirm(&seller); // the third confirmation in block 200
         assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        if block_meanwhile {
+            stage.world.lock().expect("world").next_heights = [200, 201].into();
+        }
         let preimage = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        assert_eq!(preimage.len(), 1);
+        if block_meanwhile {
+            assert_eq!(buyer.watch().funding_height, None);
+            assert!(
+                buyer
+                    .tick(&stage.buyer_node, NOW)
+                    .await
+                    .expect("tick")
+                    .is_empty()
+            );
+        }
+        assert_eq!(buyer.watch().funding_height, Some(198));
         if restart {
             seller = SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+            let lease = stage.lease_of(&buyer);
+            buyer = BuyerRun::from_json(&buyer.to_json().expect("json"), lease).expect("stored");
         }
 
         stage.splice(2_000_000);
@@ -2318,8 +2336,10 @@ async fn a_channel_that_the_buyer_splices_before_it_pays_is_still_the_leased_one
             assert!(out.is_empty(), "nothing is billed at {at:?}: {out:?}");
             assert_eq!(seller.state(), SellerState::Active, "at {at:?}");
         }
-        to_instance(stage.look(&mut seller, &mut buyer, (4_517, 4_313)).await);
+        let bill = to_instance(stage.look(&mut seller, &mut buyer, (4_517, 4_313)).await);
         assert_eq!(seller.state(), SellerState::Completing);
+        let read = stage.to_buyer(&mut buyer, &bill).await;
+        read.expect("the bill, which the buyer finds due as well");
     }
 }
 
@@ -5141,6 +5161,30 @@ async fn a_seller_never_takes_another_runs_channel_for_its_own_after_a_splice() 
 }
 
 #[tokio::test]
+async fn a_seller_that_finds_its_channel_again_has_both_its_names_on_file() {
+    // The open funded the channel and its answer was lost. The agent stops right after the look
+    // that found the channel, and starts again once that has been spliced.
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.world.lock().expect("world").lose_open_answers = 1;
+    assert!(seller.tick(node, NOW).await.is_err());
+    to_instance(seller.tick(node, NOW).await.expect("tick"));
+    assert_eq!(seller.state(), SellerState::Opened);
+    let json = seller.to_json().expect("json");
+    stage.splice(2_000_000);
+
+    let held = HeldChannels::default();
+    let mut seller = SellerRun::from_json(&json).expect("stored");
+    seller.take_up_held(held.clone());
+    let channels = node.channels_with(&stage.buyer_node.id()).await;
+    let channels = channels.expect("the list");
+    assert!(channels[0].names().any(|name| held.opened_held(name)));
+}
+
+#[tokio::test]
 async fn a_seller_looks_for_its_channel_only_once_no_other_open_to_the_buyer_is_under_way() {
     // #124: while another run's open to the same buyer is under way, a channel of ours to it
     // that no run holds yet may be that open's. The run looks again later, and opens nothing
@@ -5264,6 +5308,57 @@ async fn a_buyer_never_pays_for_a_channel_its_other_lease_holds_that_was_spliced
         let out = two_buyer.tick(&second.buyer_node, NOW).await.expect("tick");
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(two_buyer.state(), BuyerState::Verifying);
+        assert_eq!(
+            two_buyer.waiting_on(),
+            Some("another run of ours holds that channel")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_buyer_holds_a_channel_by_the_id_that_it_learns_later() {
+    // As above, with a first lease that an agent saved which noted no ids and made no look before
+    // the lease was active. The next look learns the id, and the channel is spliced after that.
+    for active in [false, true] {
+        let first = Stage::new();
+        let second = first.beside();
+        let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+        let (two, mut two_buyer, two_invoice) = second.taken().await;
+        let paid = first.to_buyer(&mut one_buyer, &one_invoice).await;
+        paid.expect("invoice");
+        let paid = second.to_buyer(&mut two_buyer, &two_invoice).await;
+        paid.expect("invoice");
+        let report = first.open(&mut one).await;
+        let read = first.to_buyer(&mut one_buyer, &report).await;
+        read.expect("report");
+        first.confirm(&one);
+        let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
+        if active {
+            let active = first.peer_to_seller(&mut one, &out[0]).await;
+            let active = to_instance(active.expect("the preimage"));
+            let read = first.to_buyer(&mut one_buyer, &active).await;
+            read.expect("active");
+        }
+        let mut old: serde_json::Value =
+            serde_json::from_str(&one_buyer.to_json().expect("json")).expect("json");
+        old["watch"] = serde_json::json!({});
+        let lease = first.lease_of(&one_buyer);
+        let mut one_buyer = BuyerRun::from_json(&old.to_string(), lease).expect("stored");
+        let held = HeldChannels::default();
+        one_buyer.take_up_held(held.clone());
+        two_buyer.set_held(held);
+        let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
+        assert!(out.is_empty(), "{out:?}");
+
+        let old = one.funding_outpoint().expect("opened");
+        let spliced = splice(&first.world, old, 2_000_000);
+        let contract = two.contract().expect("taken");
+        let again =
+            lease_wire::channel_opened(second.order_id, contract, &spliced).expect("report");
+        let read = second.to_buyer(&mut two_buyer, &again).await;
+        read.expect("no channel of ours is known at that outpoint");
+        let out = two_buyer.tick(&second.buyer_node, NOW).await.expect("tick");
+        assert!(out.is_empty(), "{out:?}");
         assert_eq!(
             two_buyer.waiting_on(),
             Some("another run of ours holds that channel")

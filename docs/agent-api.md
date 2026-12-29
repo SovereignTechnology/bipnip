@@ -157,7 +157,9 @@ noted an open without an answer refuses such a grant in the same way: look for `
 
 On Core Lightning and LDK Server, an agent from before runs noted the id of their channel needs every run to be
 `finished`. It refuses the file of a lease that is only watched too, and that lease is then neither billed nor
-paid at its end.
+paid at its end. The other way round, a run that such an agent saved knows the channels from before it by their
+outpoints alone: one of those that is spliced after that can still pass for a new channel in that run. So update
+when no run waits for a channel.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
@@ -219,9 +221,9 @@ capacity offered (where an offer is cheapest). That is checked twice:
 2. At the node. A run reaches the node only through its grant: the invoices it pays may add up to its fee
    and its bond and no more, the channels it opens to the capacity and the funding fee rate it was
    granted and no more, and with `allowed_peers` set it opens only to those. It asks before it promises a
-   channel: when the one would go to a node that is not listed, a ring member does not commit and a seller
-   sends no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written
-   before fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
+   channel: if that would go to a node that is not listed, a ring member does not commit and a seller sends
+   no invoice for a take. The run then ends `canceled`, and a `problem` line says why. A grant written before
+   fee rates were weighed has none, and is not held to one. Routing fees are capped apart, per payment. A payment the
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice. So does a channel the node did not open. One it was asked for and gave no answer about
    counts until the node says that nothing more comes of it; then another may take its place.
