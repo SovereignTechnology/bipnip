@@ -531,6 +531,10 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         }
         std::fs::remove_dir(&file).expect("away");
         std::fs::rename(&aside, &file).expect("back");
+        // It is not known then what is on disk, so the run is stopped until then, and says why.
+        let listed = ok(&buyer.socket(), "lease.list", Value::Null).await;
+        let why = listed["runs"][0]["halted"].as_str().unwrap_or_default();
+        assert!(why.contains("cannot be saved"), "{listed}");
     };
     tokio::select! {
         end = seller.run(&world, "seller") => panic!("the seller's daemon ended: {end:?}"),

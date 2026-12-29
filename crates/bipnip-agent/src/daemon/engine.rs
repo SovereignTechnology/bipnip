@@ -429,8 +429,7 @@ async fn step(entry: &mut Entry, shared: &Shared<'_>) -> Said {
             }
         }
         Err(e) => {
-            // A run that cannot be saved must not go on: it could repeat what it did.
-            let why = format!("cannot be saved, so it is stopped: {e}");
+            let why = stopped_unsaved(&e);
             entry.halted = Some(why.clone());
             said.statuses
                 .push(("problem", json!({"run": name, "problem": why})));
@@ -533,6 +532,31 @@ pub struct Engine {
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(error.to_string())
+}
+
+/// Why a run is halted once it cannot be saved: it must not go on, as it could repeat what it did.
+fn stopped_unsaved(error: &StoreError) -> String {
+    format!("cannot be saved, so it is stopped: {error}")
+}
+
+/// Saves a run that was just canceled. A cancel that cannot be saved has not happened: `undo` puts
+/// the run back, and it can be canceled again. The file may hold the canceled run all the same, if
+/// only the end of the save failed, so the run is saved once more as it was. If that fails too, what
+/// is on disk is not known, and the run is halted.
+fn save_canceled<R>(
+    run: &mut R,
+    halted: &mut Option<String>,
+    save: impl Fn(&R) -> Result<(), StoreError>,
+    undo: impl FnOnce(&mut R),
+) -> Result<(), ApiError> {
+    let Err(e) = save(run) else {
+        return Ok(());
+    };
+    undo(run);
+    if let Err(e) = save(run) {
+        *halted = Some(stopped_unsaved(&e));
+    }
+    Err(internal(e))
 }
 
 /// A run as a page is shown it: without the one-line summary (it names the channel's outpoint)
@@ -1761,8 +1785,7 @@ impl Engine {
         }
         let request_id = unix_now();
         let mut sent = true;
-        // A cancel that cannot be saved has not happened: the run on disk still goes on, so the one
-        // here must too, and it can be canceled again.
+        let halted = &mut entry.halted;
         match &mut entry.run {
             Run::Seller(run) => {
                 let before = run.state();
@@ -1770,10 +1793,8 @@ impl Engine {
                     .cancel(self.backend.as_ref(), request_id)
                     .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                if let Err(e) = self.leases.save_seller(run) {
-                    run.cancel_not_saved(before);
-                    return Err(internal(e));
-                }
+                let save = |run: &SellerRun| self.leases.save_seller(run);
+                save_canceled(run, halted, save, |run| run.cancel_not_saved(before))?;
                 for message in &out {
                     sent &= entry.link.send(message).await.is_ok();
                 }
@@ -1784,10 +1805,9 @@ impl Engine {
                     .cancel(self.backend.as_ref(), request_id)
                     .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                if let Err(e) = self.leases.save_buyer(run) {
-                    run.cancel_not_saved(before, waiting_on);
-                    return Err(internal(e));
-                }
+                let save = |run: &BuyerRun| self.leases.save_buyer(run);
+                let undo = |run: &mut BuyerRun| run.cancel_not_saved(before, waiting_on);
+                save_canceled(run, halted, save, undo)?;
                 for message in &out {
                     sent &= entry.link.send(message).await.is_ok();
                 }
@@ -1797,10 +1817,8 @@ impl Engine {
                 let out = run
                     .cancel(request_id)
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                if let Err(e) = self.rings.save(run) {
-                    run.cancel_not_saved(before);
-                    return Err(internal(e));
-                }
+                let save = |run: &RingRun| self.rings.save(run);
+                save_canceled(run, halted, save, |run| run.cancel_not_saved(before))?;
                 for message in &out {
                     sent &= entry.link.send_to_instance(message).await.is_ok();
                 }
@@ -2027,4 +2045,45 @@ async fn prepare_join(
         .await
         .map_err(refused)?;
     Ok(Prepared::new(Run::Ring(run), First::Ring(first), link))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+    use crate::secretfile::SecretFileError;
+
+    #[test]
+    fn a_cancel_that_cannot_be_saved_leaves_memory_and_disk_as_they_were() {
+        // Per case: which of the two saves fail, each only after the file was replaced, as when
+        // the directory cannot be synced. Then what is on disk, and whether the run is halted.
+        for (fails, saves, answer, disk_is, stopped) in [
+            ([false, false], 1, true, "canceled", false),
+            ([true, false], 2, false, "paid", false),
+            ([true, true], 2, false, "paid", true),
+        ] {
+            let disk = RefCell::new("paid");
+            let calls = Cell::new(0);
+            let save = |run: &&'static str| {
+                let failed = fails[calls.replace(calls.get() + 1)];
+                disk.replace(*run);
+                if failed {
+                    let io = SecretFileError::Io("no sync".into());
+                    return Err(StoreError::File(io));
+                }
+                Ok(())
+            };
+            let (mut run, mut halted) = ("canceled", None);
+            let saved = save_canceled(&mut run, &mut halted, save, |run| *run = "paid");
+            assert_eq!((saved.is_ok(), calls.get()), (answer, saves), "{fails:?}");
+            assert_eq!((run, *disk.borrow()), (disk_is, disk_is), "{fails:?}");
+            let why = halted.unwrap_or_default();
+            assert_eq!(
+                why.contains("so it is stopped"),
+                stopped,
+                "{fails:?}: {why}"
+            );
+        }
+    }
 }
