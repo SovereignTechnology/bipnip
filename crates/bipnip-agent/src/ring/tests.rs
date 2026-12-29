@@ -4881,6 +4881,115 @@ async fn a_roster_that_comes_too_late_gets_no_commit() {
     assert_eq!(run.state(), RingState::Committed);
 }
 
+/// The relays can take a while over a step: to take what the run still owes, and to give what waits
+/// for it. That counts too. A member does not commit when half of the window is over by then, nor
+/// does it open its channel when the window is.
+#[tokio::test]
+async fn the_time_the_relays_take_over_a_step_counts() {
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use nostr_sdk::local_relay::{
+        LocalRelay, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+    };
+    use nostr_sdk::prelude::{Event, Filter};
+
+    use crate::lease::link::Link;
+    use crate::relay::publish;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    /// Takes this long over every event it is sent and every question.
+    #[derive(Debug, Clone, Copy)]
+    struct Slow(Duration);
+
+    impl WritePolicy for Slow {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(self.0).await;
+                WritePolicyResult::Accept
+            })
+        }
+    }
+
+    impl QueryPolicy for Slow {
+        fn admit_query<'a>(
+            &'a self,
+            _query: &'a mut Filter,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(self.0).await;
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+
+    // Only the two together take a whole second.
+    let slow = Slow(Duration::from_millis(600));
+    let relay = LocalRelay::builder()
+        .write_policy(slow)
+        .query_policy(slow)
+        .build();
+    relay.run().await.expect("relay");
+    let relays = [relay.url().await.to_string()];
+
+    // Member 0's run after a step that begins at `now`, with a message it still owes.
+    let stepped = async |table: &Table, mut run: RingRun, now: u64| {
+        let (member, instance) = (&table.members[0], table.instance.public_key());
+        let name = format!("bipnip-ring-slow-{}", table.order_id);
+        let dir = std::env::temp_dir().join(name);
+        let store = RingStore::open(&dir).expect("store");
+        let (identity, trade) = (member.identity.clone(), member.trade.clone());
+        let mut link = Link::connect(&relays, identity, trade, instance, 0, 0)
+            .await
+            .expect("link");
+        let (_, owed) = RingRun::create(instance, table.offer(3), 1, 7, 2, None);
+        run.set_unsent(vec![owed]);
+        let report = step(&mut run, &mut link, &member.node, &store, now).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        report.expect("step");
+        run
+    };
+    let after_the_roster = async |now: u64| {
+        let table = Table::new(3);
+        let run = table.seated().await.remove(0);
+        let roster = Message::new_order(
+            Some(table.order_id),
+            None,
+            None,
+            Action::RingRoster,
+            Some(Payload::Ring(RingPayload::Roster(table.roster(&[0, 1, 2])))),
+        );
+        let to = table.members[0].trade.public_key();
+        let event = lease_wire::seal_for_peer(&roster, &table.instance, to).expect("seal");
+        publish(&event, &relays).await.expect("publish");
+        stepped(&table, run, now).await.state()
+    };
+    let opens = async |now: u64| {
+        let table = Table::new(3);
+        let run = table.opened(&[0, 1, 2]).await.0.remove(0);
+        stepped(&table, run, now).await;
+        table.world.lock().expect("world").opens_asked
+    };
+
+    let window = Table::new(3).window_secs;
+    let (half, end) = (NOW + window / 2, NOW + window);
+    let (in_time, late, opened, over) = tokio::join!(
+        after_the_roster(half - 60),
+        after_the_roster(half - 1),
+        opens(end - 60),
+        opens(end - 1),
+    );
+    assert_eq!((in_time, late), (RingState::Committed, RingState::Canceled));
+    assert_eq!((opened, over), (1, 0));
+}
+
 /// A step of member 0's run in which the roster comes in, behind the daemon's guard, which lets it
 /// open only to `allowed`: the run after it, and the problems it told of. There is no relay, so a
 /// commit it made is still owed.
