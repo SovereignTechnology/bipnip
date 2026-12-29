@@ -26,7 +26,7 @@ use fedimint_tonic_lnd::lnrpc::channel_point::FundingTxid;
 use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
 use fedimint_tonic_lnd::lnrpc::payment::PaymentStatus;
 use fedimint_tonic_lnd::lnrpc::{
-    ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, DisconnectPeerRequest,
+    ChannelPoint, ClosedChannelsRequest, CommitmentType, ConnectPeerRequest, DisconnectPeerRequest,
     GetInfoRequest, GetTransactionsRequest, Initiator, Invoice, InvoiceHtlcState, LightningAddress,
     ListChannelsRequest, ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PayReqString,
     Payment, PaymentHash, PendingChannelsRequest, SignMessageRequest, Transaction,
@@ -47,6 +47,10 @@ use crate::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for a channel open (peer negotiation and funding broadcast).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long LND may still go through with an open it did not answer. It gives up on a peer that
+/// is silent for ten minutes, and looks for such peers once a minute. The peer has two messages
+/// to send before the channel is funded, so it can take that long twice.
+const OPEN_ENDS_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Seconds LND keeps trying routes for a payment.
 const ROUTE_TIMEOUT_SECS: i32 = 60;
 
@@ -180,6 +184,14 @@ pub fn wallet_confirmations(
     let txid = channel_point.split(':').next().unwrap_or_default();
     let tx = wallet.iter().find(|tx| initiator && tx.tx_hash == txid)?;
     Some(u32::try_from(tx.block_height).map_or(0, |height| confirmations_at(height, tip)))
+}
+
+/// What LND's `answer` to an open tells of the channel. One that does not name it comes from a
+/// node that has opened it.
+fn opened(answer: Result<ChannelPoint, BackendError>) -> Result<String, BackendError> {
+    let point = answer.map_err(BackendError::after_open)?;
+    outpoint(point.funding_txid, point.output_index)
+        .map_err(|e| BackendError::MayOpen(e.to_string()))
 }
 
 /// `txid:vout` from LND's channel point (its txid bytes are in internal, reversed order).
@@ -594,8 +606,11 @@ impl LightningBackend for LndBackend {
             sat_per_vbyte: req.feerate_sat_vb,
             ..Default::default()
         };
-        let point = call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await?;
-        outpoint(point.funding_txid, point.output_index)
+        opened(call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await)
+    }
+
+    async fn may_still_open(&self, _: &str, ago: Duration) -> Result<bool, BackendError> {
+        Ok(ago < OPEN_ENDS_AFTER)
     }
 
     async fn reconnect(&self, remote_pubkey: &str) -> Result<(), BackendError> {
@@ -969,6 +984,37 @@ mod tests {
         let got = outpoint(Some(FundingTxid::FundingTxidBytes(bytes)), 1).expect("outpoint");
         assert!(got.starts_with("01") && got.ends_with("aa:1"), "{got}");
         assert!(outpoint(None, 0).is_err());
+    }
+
+    #[test]
+    fn an_open_without_a_clear_answer_may_still_happen() {
+        // #154
+        let point = |txid| ChannelPoint {
+            funding_txid: txid,
+            output_index: 1,
+        };
+        let txid = Some(FundingTxid::FundingTxidBytes(vec![0x11; 32]));
+        assert!(opened(Ok(point(txid))).is_ok());
+        let unclear = [
+            Err(BackendError::Unavailable(
+                "LND did not answer in time".into(),
+            )),
+            Ok(point(None)),
+        ];
+        for answer in unclear.map(opened) {
+            assert!(
+                matches!(answer, Err(BackendError::MayOpen(_))),
+                "{answer:?}"
+            );
+        }
+        let refused = opened(Err(BackendError::Rejected("no".into())));
+        assert!(
+            matches!(refused, Err(BackendError::Rejected(_))),
+            "{refused:?}"
+        );
+        // Longer than LND waits for the other node's two messages, ten minutes each, and for the
+        // look once a minute that ends it.
+        assert!(OPEN_ENDS_AFTER > Duration::from_secs(22 * 60));
     }
 
     #[test]

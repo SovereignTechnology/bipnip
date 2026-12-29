@@ -73,6 +73,9 @@ use crate::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a new channel's funding outpoint to show in the channel list.
 const FUNDING_WAIT: Duration = Duration::from_secs(60);
+/// How long the node may still go through with an open it said nothing about: LDK drops a channel
+/// that has no funding after an hour, which it counts in ticks of a minute.
+const OPEN_ENDS_AFTER: Duration = Duration::from_secs(70 * 60);
 /// How long an open waits for the server's event stream before it goes ahead without one. Short,
 /// since the open itself waits for it.
 const EVENTS_WAIT: Duration = Duration::from_secs(10);
@@ -96,6 +99,14 @@ where
     F: Future<Output = Result<T, LdkServerError>>,
 {
     call_within(RPC_TIMEOUT, fut).await
+}
+
+/// [`call`] for the request that opens a channel: without an answer the node may still open it.
+async fn call_to_open<T, F>(fut: F) -> Result<T, BackendError>
+where
+    F: Future<Output = Result<T, LdkServerError>>,
+{
+    call(fut).await.map_err(BackendError::after_open)
 }
 
 async fn call_within<T, F>(wait: Duration, fut: F) -> Result<T, BackendError>
@@ -165,7 +176,7 @@ async fn told(events: Option<EventStream>, user_channel_id: &str) -> Option<Told
 /// again. The events do show both: the node tells of a funding when it sends the transaction, and
 /// of the end of the channel after that.
 ///
-/// With no word of either it stays open whether there is a channel: [`BackendError::Unavailable`].
+/// With no word of either it stays open whether there is a channel: [`BackendError::MayOpen`].
 async fn funding_outpoint<F, Fut>(
     mut look: F,
     told: impl Future<Output = Option<Told>>,
@@ -195,7 +206,7 @@ where
         }
         tokio::time::sleep(POLL).await;
     }
-    Err(BackendError::Unavailable(
+    Err(BackendError::MayOpen(
         "the channel was asked for, but its funding outpoint did not show in time".into(),
     ))
 }
@@ -555,7 +566,7 @@ impl LightningBackend for LdkBackend {
         // macaroon needs `events:read`) still opens the channel.
         let events = call_within(EVENTS_WAIT, self.client.subscribe_events()).await;
         let silent = events.as_ref().err().map(ToString::to_string);
-        let opened = call(self.client.open_channel(request)).await?;
+        let opened = call_to_open(self.client.open_channel(request)).await?;
         let id = opened.user_channel_id.as_str();
         // The answer names the channel, not its funding: that shows once the funding transaction
         // is made.
@@ -571,12 +582,16 @@ impl LightningBackend for LdkBackend {
         funding_outpoint(look, told(events.ok(), id))
             .await
             .map_err(|e| match (e, silent) {
-                (BackendError::Unavailable(why), Some(silent)) => BackendError::Unavailable(format!(
+                (BackendError::MayOpen(why), Some(silent)) => BackendError::MayOpen(format!(
                     "{why}; whether the other node refused it is not known without the server's \
                      events, which take a macaroon with `events:read` ({silent})"
                 )),
                 (e, _) => e,
             })
+    }
+
+    async fn may_still_open(&self, _: &str, ago: Duration) -> Result<bool, BackendError> {
+        Ok(ago < OPEN_ENDS_AFTER)
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
@@ -745,6 +760,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_open_the_server_did_not_answer_may_still_happen() {
+        // #154
+        let answer = call_to_open(pending::<Result<(), LdkServerError>>()).await;
+        assert!(
+            matches!(answer, Err(BackendError::MayOpen(_))),
+            "{answer:?}"
+        );
+        for (code, may_open) in [
+            (LdkServerErrorCode::InternalServerError, true),
+            (LdkServerErrorCode::LightningError, false),
+        ] {
+            let error = LdkServerError {
+                error_code: code,
+                message: "no".into(),
+            };
+            let answer = call_to_open(ready(Err::<(), _>(error))).await;
+            assert_eq!(
+                matches!(answer, Err(BackendError::MayOpen(_))),
+                may_open,
+                "{answer:?}"
+            );
+        }
+        // Longer than LDK keeps a channel without a funding: 60 ticks of a minute.
+        assert!(OPEN_ENDS_AFTER > Duration::from_secs(3_660));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_channel_that_is_dropped_right_after_its_funding_was_opened() {
         // No look saw it, and we have paid for it: asked for again, it would be paid for again.
         let events = [
@@ -773,7 +815,7 @@ mod tests {
         // It keeps us waiting for its signature: there may be a channel yet.
         let (answer, took) = asked(vec![funded], pending()).await;
         assert!(
-            matches!(answer, Err(BackendError::Unavailable(_))),
+            matches!(answer, Err(BackendError::MayOpen(_))),
             "{answer:?}"
         );
         assert_eq!(took, FUNDING_WAIT);
@@ -787,7 +829,7 @@ mod tests {
         // Not in the list with a funding, and no event: refused, or funded and dropped.
         let (answer, took) = asked(vec![unfunded], ready(None)).await;
         assert!(
-            matches!(answer, Err(BackendError::Unavailable(_))),
+            matches!(answer, Err(BackendError::MayOpen(_))),
             "{answer:?}"
         );
         assert!(took >= FUNDING_WAIT, "{took:?}");
@@ -804,7 +846,7 @@ mod tests {
         // It never does: there may be a channel, so this is no refusal, though each look was one.
         let (answer, took) = asked(vec![refused_look], ready(None)).await;
         assert!(
-            matches!(answer, Err(BackendError::Unavailable(_))),
+            matches!(answer, Err(BackendError::MayOpen(_))),
             "{answer:?}"
         );
         assert!(took >= FUNDING_WAIT, "{took:?}");
@@ -820,7 +862,7 @@ mod tests {
         let answer = funding_outpoint(look, ready(None)).await;
         let took = start.elapsed();
         assert!(
-            matches!(answer, Err(BackendError::Unavailable(_))),
+            matches!(answer, Err(BackendError::MayOpen(_))),
             "{answer:?}"
         );
         assert!(took <= FUNDING_WAIT + POLL, "{took:?}");

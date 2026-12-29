@@ -239,11 +239,6 @@ async fn a_cancel_between_noticing_the_payment_and_opening_gives_it_back() {
         .to_seller(&mut seller, &stage.canceled())
         .await
         .expect("canceled");
-    assert_eq!(seller.state(), SellerState::Canceled);
-    assert!(matches!(
-        stage.payment(&buyer).await,
-        PaymentState::Failed { .. }
-    ));
     assert!(
         seller
             .tick(&stage.seller_node, NOW)
@@ -251,6 +246,11 @@ async fn a_cancel_between_noticing_the_payment_and_opening_gives_it_back() {
             .expect("tick")
             .is_empty()
     );
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(matches!(
+        stage.payment(&buyer).await,
+        PaymentState::Failed { .. }
+    ));
     assert_eq!(stage.channels(), 0);
 }
 

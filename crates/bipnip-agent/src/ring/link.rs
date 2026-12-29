@@ -161,13 +161,14 @@ pub async fn step(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
-    let ticked = run.tick(&checked, now).await;
+    let ticked = run.step(&checked, now, &|run| store.save(run)).await;
     report.problems.extend(checked.notes());
     match ticked {
         Ok(messages) => {
             store.save(run)?;
             send_or_owe(run, messages, link, store, &mut report, now).await?;
         }
+        Err(RingRunError::Store(e)) => return Err(e),
         Err(e) => {
             // What it learned before the node failed is kept: that a bond claim expired, say. A
             // channel report such a look made and did not send is not on record as sent, so the
