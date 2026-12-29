@@ -26,8 +26,8 @@ use crate::lease::store::StoreError;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret, splice};
 use crate::lease_wire;
 use crate::ring::run::{
-    JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
-    RingRun, RingRunError, RingState, open_retry_secs,
+    JoinRequest, RING_ANSWER_GRACE_SECS, RING_ENDING_GRACE_SECS, RING_OF_TWO_WAIT_SECS,
+    RING_SEND_AGAIN_FIRST_SECS, RingRun, RingRunError, RingState, open_retry_secs,
 };
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
@@ -224,15 +224,46 @@ impl Table {
         i: usize,
         incoming: RingIncoming,
     ) -> Result<Vec<Message>, RingRunError> {
+        self.deliver_at(run, i, incoming, NOW).await
+    }
+
+    /// The instance sends `incoming` to member `i`, which reads it at `now`.
+    async fn deliver_at(
+        &self,
+        run: &mut RingRun,
+        i: usize,
+        incoming: RingIncoming,
+        now: u64,
+    ) -> Result<Vec<Message>, RingRunError> {
         let member = &self.members[i];
         run.on_message(
             incoming,
             &self.instance.public_key(),
             &member.identity,
             &member.node,
-            NOW,
+            now,
         )
         .await
+    }
+
+    /// The instance's word that every member of `order` committed to `ring`.
+    fn opens(&self, order: &[usize], ring: &Ring) -> RingIncoming {
+        RingIncoming::Open {
+            order_id: self.order_id,
+            open: self.open(order, ring),
+        }
+    }
+
+    /// The instance's report of how `ring` ended.
+    fn closes(&self, ring: &Ring, verified: Vec<u8>, slashed: Vec<u8>) -> RingIncoming {
+        RingIncoming::Closed {
+            order_id: self.order_id,
+            closed: RingClosed {
+                ring_id: ring.id(),
+                verified,
+                slashed,
+            },
+        }
     }
 
     /// What member `i` sent, as the instance passes it on.
@@ -1229,14 +1260,14 @@ async fn a_ring_can_be_left_while_it_fills_and_refusals_end_what_they_refuse() {
     }
     assert_eq!(creator.state(), RingState::Offering);
     assert!(
-        creator.cancel(9).is_err(),
+        creator.cancel(9, NOW).is_err(),
         "nothing to cancel without an order id"
     );
     table
         .deliver(&mut creator, 0, echo(offer, 1))
         .await
         .expect("echo");
-    let cancel = creator.cancel(9).expect("cancel");
+    let cancel = creator.cancel(9, NOW).expect("cancel");
     assert_eq!(cancel[0].get_inner_message_kind().action, Action::Cancel);
     assert_eq!(creator.state(), RingState::Canceled);
     assert!(creator.ended());
@@ -1289,7 +1320,7 @@ async fn a_ring_can_be_left_while_it_fills_and_refusals_end_what_they_refuse() {
     );
     assert_eq!(runs[1].state(), RingState::Committed);
     assert!(
-        runs[1].cancel(9).is_err(),
+        runs[1].cancel(9, NOW).is_err(),
         "no backing out after the roster"
     );
 }
@@ -2412,9 +2443,24 @@ fn as_json(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// A commit goes out again after a growing wait while the ring waits for commits: a relay took
-/// it, but an instance that was down then never reads it (#74). Not once a bond invoice came:
-/// the instance asks for bonds only when it holds every commit.
+/// Checks that `messages` is one commit to `ring`, signed by `identity`. Not the same bytes as the
+/// commit before it: each is signed anew.
+fn assert_one_commit(messages: &[Message], ring: &Ring, identity: &Keys) {
+    let [commit] = messages else {
+        panic!("expected the commit, got {messages:?}");
+    };
+    let Some(Payload::Ring(RingPayload::Commit(commit))) = &commit.get_inner_message_kind().payload
+    else {
+        panic!("not a commit");
+    };
+    commit
+        .verify(ring, &identity.public_key())
+        .expect("the commit verifies");
+}
+
+/// A commit goes out again after a growing wait until the ring opens: a relay took it, but an
+/// instance that was down then never reads it (#74). Also after a bond invoice, which shows that
+/// the instance has the commit: a repeat is answered with what we missed since.
 #[tokio::test]
 async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
@@ -2433,23 +2479,15 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     let again = run
         .repeats(identity, NOW + FIRST, Repeats::Answered)
         .expect("repeats");
-    let [commit] = again.as_slice() else {
-        panic!("expected the commit, got {again:?}");
-    };
-    let Some(Payload::Ring(RingPayload::Commit(commit))) = &commit.get_inner_message_kind().payload
-    else {
-        panic!("not a commit");
-    };
-    commit
-        .verify(&ring, &identity.public_key())
-        .expect("the commit sent again verifies");
+    assert_one_commit(&again, &ring, identity);
     run.note_sent(NOW + FIRST, &again, true);
     // The wait doubles, and the record survives a restart.
     let run = restarted(run);
     assert!(!run.send_again_due(NOW + 3 * FIRST - 1, Repeats::Answered));
     assert!(run.send_again_due(NOW + 3 * FIRST, Repeats::Answered));
 
-    // In a bonded ring, a bond invoice shows the instance holds every commit.
+    // In a bonded ring it goes on after the bond invoice, with the bond paid too: `ring-open`, or
+    // the cancel of a ring whose bonds were not all paid, can be lost as well.
     let table = Table::bonded(3);
     let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
     let mut run = runs.remove(0);
@@ -2466,12 +2504,19 @@ async fn a_commit_is_sent_again_until_the_instance_shows_it_has_it() {
     );
     let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
     table.deliver(&mut run, 0, invoice).await.expect("invoice");
-    assert!(!run.send_again_due(NOW + FIRST, Repeats::Answered));
-    assert!(
-        run.repeats(identity, NOW + FIRST, Repeats::Answered)
-            .expect("repeats")
-            .is_empty()
-    );
+    run.tick(&table.members[0].node, NOW).await.expect("pays");
+    assert_eq!(run.bond_status(), "sent");
+    assert!(!run.send_again_due(NOW + FIRST - 1, Repeats::Answered));
+    let again = run
+        .repeats(identity, NOW + FIRST, Repeats::Answered)
+        .expect("repeats");
+    assert_one_commit(&again, &ring, identity);
+    // Once the ring is open there is nothing to ask for.
+    table
+        .deliver(&mut run, 0, table.opens(&[0, 1, 2], &ring))
+        .await
+        .expect("open");
+    assert!(!run.send_again_due(NOW + 9 * FIRST, Repeats::Answered));
 }
 
 /// While the ring is open, our channel report goes out again until the next member's
@@ -2819,7 +2864,7 @@ async fn a_finished_ring_run_is_put_away_once_it_is_old() {
     let table = Table::new(2);
     let mut runs = table.seated().await;
     // The creator withdraws the ring while it fills; the other member still holds its slot.
-    runs[0].cancel(9).expect("cancel");
+    runs[0].cancel(9, NOW).expect("cancel");
     for run in &runs {
         store.save(run).expect("save");
     }
@@ -3110,10 +3155,15 @@ async fn an_unanswered_offer_or_take_ends_an_hour_past_the_rings_expiry() {
         serde_json::from_str(&fresh.to_json().expect("json")).expect("record");
     assert!(record.get("order_expires_at").is_none(), "{record}");
 
-    // Runs the instance answered wait for it, whatever the time.
+    // Runs the instance answered wait for it for as long as the order can still become a ring:
+    // one that filled at the last moment, for its whole window, and a day more.
+    let given_up_at = expires_at + table.window_secs + RING_ENDING_GRACE_SECS;
     for mut run in table.seated().await {
-        assert!(!run.expire_unanswered(u64::MAX));
+        assert!(!run.expire_unanswered(given_up_at - 1));
         assert_eq!(run.state(), RingState::Seated);
+        assert!(run.expire_unanswered(given_up_at));
+        assert_eq!(run.state(), RingState::Canceled);
+        assert!(run.finished());
     }
 }
 
@@ -4315,4 +4365,472 @@ async fn a_ring_store_holds_the_channels_of_the_runs_it_loads() {
     let _loaded = load(&held);
     assert!(held.opened_held(&ours) && held.taken_held(&theirs));
     assert!(!held.opened_held(&theirs) && !held.taken_held(&ours));
+}
+
+/// A member that was never told to open says nothing in public about the member before it: that
+/// one owed no channel either. Not even when others opened, and only our `ring-open` was lost.
+#[tokio::test]
+async fn a_ring_that_never_opened_for_a_member_is_not_written_up() {
+    let table = Table::new(3);
+    for verified in [vec![], vec![1]] {
+        let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+        let closed = table.closes(&ring, verified, vec![]);
+        table
+            .deliver(&mut runs[1], 1, closed)
+            .await
+            .expect("closed");
+        assert_eq!(runs[1].state(), RingState::Partial);
+        assert!(!runs[1].outcome_owed());
+        assert!(restarted(runs.remove(1)).finished());
+    }
+
+    // The bond it is owed is claimed all the same.
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let closed = table.closes(&ring, vec![1, 2], vec![0]);
+    table
+        .deliver(&mut runs[1], 1, closed)
+        .await
+        .expect("closed");
+    assert!(!runs[1].outcome_owed() && !runs[1].finished());
+    let claim = runs[1]
+        .tick(&table.members[1].node, NOW)
+        .await
+        .expect("tick");
+    claimed_invoice(&claim, &ring);
+}
+
+/// The instance sends its closing report once, and it can be lost. A run does not wait for it for
+/// good: it ends a day after the window, in a ring with a bond once a bond can no longer be
+/// claimed either. It then says in public only what its own node saw.
+#[tokio::test]
+async fn a_run_that_never_hears_how_its_ring_ended_ends_by_itself() {
+    for table in [Table::new(3), Table::bonded(3)] {
+        let order = [0, 1, 2];
+        let claims = if table.bond_sat > 0 {
+            BOND_CLAIM_WINDOW_SECS
+        } else {
+            0
+        };
+        let (mut runs, ring) = table.opened(&order).await;
+        let given_up_at = ring.window_ends_at() + RING_ENDING_GRACE_SECS + claims;
+        // Member 0 opened to member 1, whose node saw the channel. No relay took its verification.
+        let report = runs[0].tick(&table.members[0].node, NOW + 10).await;
+        let report = Table::relayed(&report.expect("tick")[0]);
+        table
+            .deliver(&mut runs[1], 1, report)
+            .await
+            .expect("report");
+        table.confirm_all();
+        let node = &table.members[1].node;
+        let owed = runs[1].tick(node, NOW + 20).await.expect("tick");
+        assert!(runs[1].incoming_confirmed() && !owed.is_empty());
+        runs[1].set_unsent(owed);
+        // Member 2 never got the roster's answer back: it is still where it committed.
+        let (mut committed, _) = table.committed(&order).await;
+        runs[2] = committed.remove(2);
+
+        for (i, run) in runs.into_iter().enumerate() {
+            let mut run = restarted(run);
+            let was = run.state();
+            assert!(!run.expire_unanswered(given_up_at - 1), "member {i}");
+            assert_eq!(run.state(), was);
+            assert!(run.expire_unanswered(given_up_at), "member {i}");
+            assert_eq!(run.state(), RingState::Partial);
+            assert!(run.ended() && run.unsent().is_empty());
+            // Only member 1 has something to say: the channel opened to it is there.
+            let run = restarted(run);
+            assert_eq!(run.outcome_owed(), i == 1, "member {i}");
+            assert_eq!(run.finished(), i != 1, "member {i}");
+            if i == 1 {
+                let said = run.outcome().expect("an outcome").result;
+                assert_eq!(said, mostro_core::outcome::OutcomeResult::Opened);
+                let event = run.outcome_event().expect("an outcome").expect("valid");
+                let event = event.finalize(&table.members[1].identity).expect("event");
+                assert_eq!(event.created_at.as_secs(), given_up_at);
+            }
+        }
+    }
+}
+
+/// Until then a late closing report still counts, and so does the bond it says we are owed.
+#[tokio::test]
+async fn a_closing_report_that_comes_days_later_still_brings_the_bond_owed_to_us() {
+    let table = Table::bonded(3);
+    let (runs, ring) = table.opened(&[0, 1, 2]).await;
+    let late = ring.window_ends_at() + BOND_CLAIM_WINDOW_SECS;
+    let mut run = runs.into_iter().nth(1).expect("member 1");
+    assert!(!run.expire_unanswered(late));
+    let closed = table.closes(&ring, vec![1, 2], vec![0]);
+    table
+        .deliver_at(&mut run, 1, closed, late)
+        .await
+        .expect("closed");
+    let claim = run.tick(&table.members[1].node, late).await.expect("tick");
+    claimed_invoice(&claim, &ring);
+    // From here on the claim decides when the run ends.
+    assert!(!run.expire_unanswered(late + 2 * RING_ENDING_GRACE_SECS));
+    assert_eq!(run.state(), RingState::Partial);
+}
+
+/// A member whose window is over and that heard nothing sends its commit again, and the instance
+/// answers with the closing report. It waits a little first: the report is on its way then.
+#[tokio::test]
+async fn a_member_that_misses_the_closing_report_asks_for_it_after_the_window() {
+    const FIRST: u64 = RING_SEND_AGAIN_FIRST_SECS;
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let identity = &table.members[0].identity;
+    let mut run = runs.remove(0);
+    // Its commit went out at the start, and again once.
+    let commit = ring_wire::commit(table.order_id, &ring, identity);
+    run.note_sent(NOW, std::slice::from_ref(&commit), false);
+    run.note_sent(NOW + FIRST, std::slice::from_ref(&commit), true);
+    let mut out = run
+        .tick(&table.members[0].node, NOW + 10)
+        .await
+        .expect("tick");
+    run.note_sent(NOW + 10, &out, false);
+    let end = ring.window_ends_at();
+    // The channel report until the window ends; then nothing; then the commit, alone.
+    let again = |run: &RingRun, now| {
+        run.repeats(identity, now, Repeats::Answered)
+            .expect("repeats")
+    };
+    assert_eq!(as_json(&again(&run, end - 1)), as_json(&out));
+    assert!(!run.send_again_due(end, Repeats::Answered));
+    assert!(!run.send_again_due(end + FIRST - 1, Repeats::Answered));
+    for repeats in [Repeats::Answered, Repeats::Once] {
+        assert!(run.send_again_due(end + FIRST, repeats));
+    }
+    out = again(&run, end + FIRST);
+    let [asked] = out.as_slice() else {
+        panic!("expected the commit alone, got {out:?}");
+    };
+    assert_eq!(asked.get_inner_message_kind().action, Action::RingCommit);
+    // Less and less often, up to once an hour, until it hears how the ring ended.
+    run.note_sent(end + FIRST, &out, true);
+    let mut run = restarted(run);
+    assert!(!run.send_again_due(end + 4 * FIRST, Repeats::Answered));
+    assert!(run.send_again_due(end + 5 * FIRST, Repeats::Answered));
+    let closed = table.closes(&ring, vec![], vec![]);
+    table
+        .deliver_at(&mut run, 0, closed, end + 5 * FIRST)
+        .await
+        .expect("closed");
+    assert!(run.ended());
+    assert!(!run.send_again_due(end + 9 * FIRST, Repeats::Answered));
+}
+
+/// An answer to a repeat can cross the message it repeats, so a run hears some things twice.
+#[tokio::test]
+async fn what_the_instance_says_again_changes_nothing() {
+    let table = Table::bonded(3);
+    let order = [0, 1, 2];
+    let (mut runs, ring) = table.committed(&order).await;
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
+    let node = &table.members[1].node;
+    let run = &mut runs[1];
+    table
+        .deliver(run, 1, invoice.clone())
+        .await
+        .expect("invoice");
+    run.tick(node, NOW).await.expect("pays");
+    assert_eq!(table.payments(), 1);
+    let (opens, closed) = (
+        table.opens(&order, &ring),
+        table.closes(&ring, vec![1, 2], vec![0]),
+    );
+    table.deliver(run, 1, opens.clone()).await.expect("open");
+    for again in [&opens, &invoice] {
+        let out = table.deliver(run, 1, again.clone()).await.expect("again");
+        assert!(out.is_empty());
+        assert_eq!(run.state(), RingState::Open);
+    }
+    // Another invoice is not a repeat.
+    let another = table.bond_invoice(&ring, &table.house, BOND, 300, 6).await;
+    let refused = table.deliver(run, 1, another).await;
+    assert!(
+        matches!(refused, Err(RingRunError::OutOfOrder(_))),
+        "{refused:?}"
+    );
+    table.deliver(run, 1, closed.clone()).await.expect("closed");
+    claimed_invoice(&run.tick(node, NOW + 10).await.expect("tick"), &ring);
+    let before = run.to_json().expect("json");
+    // Again with nothing owed, as if the instance had thought better of it.
+    for again in [closed, table.closes(&ring, vec![0, 1, 2], vec![])] {
+        let out = table.deliver_at(run, 1, again, NOW + 20).await;
+        assert!(out.expect("again").is_empty());
+        assert_eq!(run.to_json().expect("json"), before);
+    }
+    assert_eq!(table.payments(), 1);
+}
+
+/// The instance refuses a message sent again while it has nothing to tell yet. That is no problem
+/// to report, every hour until the last member committed. Any other refusal is, and so is one of
+/// a message sent once.
+#[tokio::test]
+async fn a_refusal_of_a_repeat_is_no_problem_and_changes_nothing() {
+    let table = Table::new(3);
+    let refusal = |reason| RingIncoming::Refused {
+        order_id: Some(table.order_id),
+        request_id: None,
+        reason: Some(reason),
+    };
+    let (committed, ring) = table.committed(&[0, 1, 2]).await;
+    let (opened, _) = table.opened(&[0, 1, 2]).await;
+    let commit = [ring_wire::commit(
+        table.order_id,
+        &ring,
+        &table.members[0].identity,
+    )];
+    for mut run in [committed, opened]
+        .into_iter()
+        .flat_map(|runs| runs.into_iter().take(1))
+    {
+        let was = run.state();
+        run.note_sent(NOW, &commit, false);
+        let once = table
+            .deliver(&mut run, 0, refusal(CantDoReason::NotAllowedByStatus))
+            .await;
+        assert!(matches!(once, Err(RingRunError::Refused(_))), "{once:?}");
+        run.note_sent(NOW + 300, &commit, true);
+        let again = table
+            .deliver(&mut run, 0, refusal(CantDoReason::NotAllowedByStatus))
+            .await;
+        assert!(again.expect("nothing to tell yet").is_empty());
+        let other = table
+            .deliver(&mut run, 0, refusal(CantDoReason::NotFound))
+            .await;
+        assert!(matches!(other, Err(RingRunError::Refused(_))), "{other:?}");
+        assert_eq!(run.state(), was);
+    }
+}
+
+/// Once the window is over nobody counts on us any more: the operator can end a run that still
+/// waits. Before that, a member that committed stays in.
+#[tokio::test]
+async fn a_run_can_be_ended_by_hand_once_the_window_is_over() {
+    let table = Table::new(3);
+    let order = [0, 1, 2];
+    let (mut opened, ring) = table.opened(&order).await;
+    let (mut committed, _) = table.committed(&order).await;
+    let end = ring.window_ends_at();
+    for run in [&mut opened[0], &mut committed[0]] {
+        let was = run.state();
+        let refused = run.cancel(9, end - 1);
+        assert!(
+            matches!(refused, Err(RingRunError::OutOfOrder(_))),
+            "{refused:?}"
+        );
+        assert_eq!(run.state(), was);
+        // The ring is over for the instance as well: there is nothing to tell it.
+        assert!(run.cancel(9, end).expect("cancel").is_empty());
+        assert_eq!(run.state(), RingState::Partial);
+        assert!(run.finished());
+        assert!(run.cancel(9, end).is_err(), "only once");
+    }
+}
+
+/// A cancel that could not be saved leaves nothing of itself in the run: what we owe and wait for
+/// is there again, and it can be asked for once more.
+#[tokio::test]
+async fn a_cancel_that_was_not_saved_leaves_no_trace_in_the_run() {
+    let table = Table::new(3);
+    let order = [0, 1, 2];
+    let (mut opened, ring) = table.opened(&order).await;
+    let (mut committed, _) = table.committed(&order).await;
+    let mut seated = table.seated().await;
+    let end = ring.window_ends_at();
+    // The last member opens, and the first one waits for that channel to confirm.
+    let out = opened[2].tick(&table.members[2].node, NOW).await;
+    let report = Table::relayed(&out.expect("tick").remove(0));
+    let reported = table.deliver(&mut opened[0], 0, report).await;
+    reported.expect("report");
+    let waits = opened[0].tick(&table.members[0].node, NOW).await;
+    waits.expect("tick");
+    assert!(opened[0].waiting_on().is_some());
+    for (run, at) in [
+        (&mut seated[0], NOW),
+        (&mut committed[0], end),
+        (&mut opened[0], end),
+    ] {
+        run.set_unsent(vec![ring_wire::cancel(table.order_id, 1)]);
+        let shown = |run: &RingRun| {
+            let waiting_on = run.waiting_on().map(str::to_string);
+            (run.to_json().expect("json"), waiting_on)
+        };
+        let before = shown(run);
+        // Asked for twice: neither leaves anything behind.
+        for _ in 0..2 {
+            let kept = run.before_cancel();
+            run.cancel(9, at).expect("cancel");
+            assert_ne!(shown(run), before);
+            run.cancel_not_saved(kept);
+            assert_eq!(shown(run), before);
+        }
+    }
+}
+
+/// A member whose roster never came learns from the closing report that the ring is over.
+#[tokio::test]
+async fn a_closing_report_ends_a_member_that_never_got_the_roster() {
+    let table = Table::new(3);
+    let ring = table.roster(&[0, 1, 2]).validate().expect("ring");
+    let mut runs = table.seated().await;
+    let closed = table.closes(&ring, vec![], vec![]);
+    table
+        .deliver(&mut runs[1], 1, closed)
+        .await
+        .expect("closed");
+    assert_eq!(runs[1].state(), RingState::Canceled);
+    assert!(restarted(runs.remove(1)).finished());
+}
+
+/// The instance dates the roster, and with it the end of the window. A member does not commit to
+/// one dated ahead of its clock: with a date far off it could be told to open months later.
+#[tokio::test]
+async fn a_roster_dated_ahead_gets_no_commit_before_its_time() {
+    let table = Table::new(3);
+    let ahead = mostro_core::node_binding::MAX_FUTURE_SKEW_SECS;
+    let roster = |at: u64| RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: RingRoster::from_seats(
+            table.terms(),
+            table.members.iter().map(Member::seat).collect(),
+            at,
+        )
+        .expect("roster"),
+    };
+    let mut runs = table.seated().await;
+    // Clocks differ a little.
+    let out = table.deliver(&mut runs[0], 0, roster(NOW + ahead)).await;
+    assert_eq!(out.expect("roster").len(), 1, "our commit");
+
+    let run = &mut runs[1];
+    let early = roster(NOW + ahead + 1);
+    let refused = table.deliver(run, 1, early.clone()).await;
+    assert!(
+        matches!(refused, Err(RingRunError::OutOfOrder(_))),
+        "{refused:?}"
+    );
+    assert_eq!(run.state(), RingState::Seated);
+    assert!(run.waiting_on().expect("a reason").contains("clock"));
+    // It is looked at again: a clock that was behind is set right.
+    let out = table.deliver_at(run, 1, early, NOW + 1).await;
+    assert_eq!(out.expect("roster").len(), 1, "our commit");
+    assert_eq!(run.waiting_on(), None);
+
+    // The member is free to leave meanwhile.
+    let far = roster(NOW + 365 * 86_400);
+    let refused = table.deliver(&mut runs[2], 2, far).await;
+    assert!(matches!(refused, Err(RingRunError::OutOfOrder(_))));
+    assert_eq!(runs[2].cancel(9, NOW).expect("cancel").len(), 1);
+}
+
+/// A ring opens in the first half of its window or not at all. A member that gets the roster
+/// later does not commit, and locks no bond.
+#[tokio::test]
+async fn a_roster_that_comes_too_late_gets_no_commit() {
+    let table = Table::bonded(3);
+    let roster = table.roster(&[0, 1, 2]);
+    let ring = roster.validate().expect("ring");
+    let half = NOW + table.window_secs / 2;
+    let incoming = || RingIncoming::Roster {
+        order_id: table.order_id,
+        roster: roster.clone(),
+    };
+    for late in [half, ring.window_ends_at(), ring.window_ends_at() + 86_400] {
+        let mut run = table.seated().await.remove(0);
+        let refused = table.deliver_at(&mut run, 0, incoming(), late).await;
+        assert!(
+            matches!(refused, Err(RingRunError::NoCommit(_))),
+            "{refused:?}"
+        );
+        assert_eq!(run.state(), RingState::Canceled);
+        assert!(run.finished());
+        let bond = table.bond_invoice(&ring, &table.house, BOND, 300, 7).await;
+        assert!(table.deliver_at(&mut run, 0, bond, late).await.is_err());
+        run.tick(&table.members[0].node, late).await.expect("tick");
+        assert_eq!(table.payments(), 0);
+    }
+    let mut run = table.seated().await.remove(0);
+    let out = table.deliver_at(&mut run, 0, incoming(), half - 1).await;
+    assert_eq!(out.expect("roster").len(), 1, "our commit");
+    // The roster we committed to may come again at any time.
+    let out = table
+        .deliver_at(&mut run, 0, incoming(), ring.window_ends_at() + 1)
+        .await;
+    assert!(out.expect("the same roster").is_empty());
+    assert_eq!(run.state(), RingState::Committed);
+}
+
+/// A step of member 0's run in which the roster comes in, behind the daemon's guard, which lets it
+/// open only to `allowed`: the run after it, and the problems it told of. There is no relay, so a
+/// commit it made is still owed.
+async fn guarded_step(table: &Table, allowed: Vec<String>, name: &str) -> (RingRun, Vec<String>) {
+    use nostr_sdk::prelude::Client;
+
+    use crate::daemon::policy::{Ask, Grant, Guard, PolicyStore};
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let grants = PolicyStore::open(&dir).expect("store");
+    let policy = crate::config::PolicyConfig {
+        allowed_peers: allowed,
+        ..Default::default()
+    };
+    let grant = Grant::new("ring-01".into(), NOW, Ask::default(), false);
+    let own = &table.members[0];
+    let guard = Guard::new(&own.node, &grants, &policy, grant);
+    let mut run = table.seated().await.remove(0);
+    let roster = Message::new_order(
+        Some(table.order_id),
+        None,
+        None,
+        Action::RingRoster,
+        Some(Payload::Ring(RingPayload::Roster(table.roster(&[0, 1, 2])))),
+    );
+    let event = lease_wire::seal_for_peer(&roster, &table.instance, own.trade.public_key());
+    let mut link = Link::shared(
+        Client::default(),
+        own.identity.clone(),
+        own.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    link.deliver(vec![event.expect("seal")], true);
+    let report = step(&mut run, &mut link, &guard, &store, NOW).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    (run, report.expect("step").problems)
+}
+
+/// With `allowed_peers` set, a member asks before it commits whether it may open to the next
+/// member: once it committed, a channel it is not allowed to open fails the ring for the others,
+/// and costs it its bond.
+#[tokio::test]
+async fn a_member_commits_only_where_it_may_open() {
+    let table = Table::bonded(3);
+    let id = |i: usize| table.members[i].node.id();
+    // Member 0 opens to member 1 and receives from member 2.
+    let (run, problems) = guarded_step(&table, vec![id(2)], "unlisted").await;
+    assert_eq!(run.state(), RingState::Canceled);
+    assert!(run.finished() && run.unsent().is_empty());
+    let [why] = problems.as_slice() else {
+        panic!("expected one problem, got {problems:?}");
+    };
+    assert!(why.contains("allowed_peers"), "{why}");
+    // The member before us need not be on the list, and an empty list means any node.
+    for (allowed, name) in [(vec![id(1)], "listed"), (vec![], "any")] {
+        let (run, _) = guarded_step(&table, allowed, name).await;
+        assert_eq!(run.state(), RingState::Committed, "{name}");
+        let [commit] = run.unsent() else {
+            panic!("expected the commit, got {:?}", run.unsent());
+        };
+        assert_eq!(commit.get_inner_message_kind().action, Action::RingCommit);
+    }
 }

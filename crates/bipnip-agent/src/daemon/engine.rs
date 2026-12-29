@@ -614,9 +614,9 @@ async fn cancel_run(
             }
         }
         Run::Ring(run) => {
-            let before = run.state();
+            let before = run.before_cancel();
             let out = run
-                .cancel(request_id)
+                .cancel(request_id, unix_now())
                 .map_err(|e| ApiError::refused(e.to_string()))?;
             let save = |run: &RingRun| rings.save(run);
             save_canceled(run, halted, save, |run| run.cancel_not_saved(before))?;

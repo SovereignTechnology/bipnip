@@ -2924,6 +2924,79 @@ async fn a_seller_checks_its_offers_rules_on_its_own_graph() {
     assert_eq!(seller.state(), SellerState::Invoiced);
 }
 
+/// With `allowed_peers` set, a seller asks whether it may open to the buyer's node before it sends
+/// an invoice: once the buyer has paid, a channel it is not allowed to open costs the buyer the
+/// wait for its money. The instance hears at once, so the buyer has its bond back too.
+#[tokio::test]
+async fn a_seller_bills_only_a_buyer_it_may_open_to() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::config::PolicyConfig;
+    use crate::daemon::policy::{Ask, Grant, Guard, PolicyStore};
+    use crate::lease::link::{Link, step_seller};
+    use crate::lease::store::LeaseStore;
+
+    let stage = Stage::new();
+    let dir = std::env::temp_dir().join(format!("bipnip-seller-peers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let grants = PolicyStore::open(&dir).expect("store");
+    let only = |allowed_peers: Vec<String>| PolicyConfig {
+        allowed_peers,
+        ..Default::default()
+    };
+    let grant = || Grant::new("seller-01".into(), NOW, Ask::default(), false);
+    let (_buyer, take) = stage.take(stage.take_request()).await;
+    let (buyer, another) = (stage.buyer_node.id(), stage.seller_node.id());
+
+    for policy in [only(vec![another.clone(), buyer.clone()]), only(vec![])] {
+        let guard = Guard::new(&stage.seller_node, &grants, &policy, grant());
+        let mut seller = stage.offered().await;
+        let (incoming, sender) = Stage::sent(&take, &stage.instance, &stage.seller.trade);
+        let out = seller.on_message(incoming, &sender, &guard, NOW).await;
+        let bill = to_instance(out.expect("take"));
+        assert_eq!(bill.get_inner_message_kind().action, Action::LeaseInvoice);
+        assert_eq!(seller.state(), SellerState::Invoiced);
+        assert_eq!(seller.take_note(), None);
+    }
+
+    let policy = only(vec![another]);
+    let guard = Guard::new(&stage.seller_node, &grants, &policy, grant());
+    let invoices = || stage.world.lock().expect("world").invoices.len();
+    let before = invoices();
+    let mut seller = stage.offered().await;
+    let (incoming, sender) = Stage::sent(&take, &stage.instance, &stage.seller.trade);
+    let out = seller.on_message(incoming, &sender, &guard, NOW).await;
+    let answer = to_instance(out.expect("take"));
+    let answer = answer.get_inner_message_kind();
+    assert_eq!(
+        (&answer.action, answer.id),
+        (&Action::Cancel, Some(stage.order_id))
+    );
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert!(seller.finished());
+    assert_eq!(invoices(), before, "nothing to pay");
+
+    // The step that reads the take tells the operator why, once.
+    let mut seller = stage.offered().await;
+    let take = lease_wire::seal_for_peer(&take, &stage.instance, stage.seller.trade.public_key());
+    let mut link = Link::shared(
+        Client::default(),
+        stage.seller.identity.clone(),
+        stage.seller.trade.clone(),
+        stage.instance_key(),
+        0,
+    );
+    link.deliver(vec![take.expect("seal")], true);
+    let leases = LeaseStore::open(&dir).expect("store");
+    let report = step_seller(&mut seller, &mut link, &guard, &leases, NOW).await;
+    let problems = report.expect("step").problems;
+    let told = |problem: &&String| problem.contains("allowed_peers") && problem.contains(&buyer);
+    assert_eq!(problems.iter().filter(told).count(), 1, "{problems:?}");
+    assert_eq!(seller.state(), SellerState::Canceled);
+    assert_eq!(seller.take_note(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_finished_lease_owes_a_signed_outcome_its_author_can_be_checked_against() {
     use mostro_core::outcome::{ClosedBy as Closer, Outcome, OutcomeResult, Role};

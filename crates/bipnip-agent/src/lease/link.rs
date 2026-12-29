@@ -585,6 +585,7 @@ pub async fn step_seller(
                 store.save_seller(run)?;
                 link.mark_done(message.id);
                 report.handled += 1;
+                report.problems.extend(run.take_note());
                 if !send_all(link, &outgoing, &mut report).await {
                     run.set_unsent(true);
                     store.save_seller(run)?;

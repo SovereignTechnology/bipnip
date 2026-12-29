@@ -36,7 +36,7 @@
 use crate::stall::{Dial, Stall};
 use bipnip_ln::{BackendError, ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
-use mostro_core::node_binding::Network;
+use mostro_core::node_binding::{MAX_FUTURE_SKEW_SECS, Network};
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
 use mostro_core::prelude::{Action, CantDoReason, Message};
 use mostro_core::ring::{Ring, RingTerms};
@@ -79,6 +79,19 @@ fn send_again_wait(again: u32) -> u64 {
 /// never answered (#108).
 pub const RING_ANSWER_GRACE_SECS: u64 = 3_600;
 
+/// How long past the end of its window a member still waits to hear how its ring ended, before
+/// its run ends without that. The instance sends its closing report once, and it can be lost like
+/// any message; one that is gone for good answers no repeat either. In a ring with a bond the
+/// time to claim one comes on top: until then a late report can still say that one is owed to us.
+pub const RING_ENDING_GRACE_SECS: u64 = 86_400;
+
+/// When half of the ring's window is over. Its instance opens it before that or not at all: the
+/// members have the other half to open their channels in.
+fn half_over(ring: &Ring) -> u64 {
+    ring.created_at
+        .saturating_add(ring.terms.open_window_secs / 2)
+}
+
 /// The messages a member sends again while the instance has not acted on them.
 const REPEATED: [Action; 5] = [
     Action::RingOffer,
@@ -110,6 +123,8 @@ pub enum RingRunError {
     Wire(RingWireError),
     /// Well-formed and consistent, but not the ring we are in; the reason says how.
     NotOurRing(&'static str),
+    /// Our ring, but we do not commit to it, and our run is over; the reason says why.
+    NoCommit(String),
     /// Our node could not be asked, or refused.
     Node(String),
     /// The instance refused what we sent.
@@ -128,6 +143,7 @@ impl std::fmt::Display for RingRunError {
             RingRunError::OutOfOrder(what) => write!(f, "out of order: {what}"),
             RingRunError::Wire(e) => write!(f, "{e}"),
             RingRunError::NotOurRing(what) => write!(f, "not our ring: {what}"),
+            RingRunError::NoCommit(why) => write!(f, "we do not commit to the ring: {why}"),
             RingRunError::Node(e) => write!(f, "node: {e}"),
             RingRunError::Refused(Some(reason)) => write!(f, "the instance refused: {reason:?}"),
             RingRunError::Refused(None) => write!(f, "the instance refused"),
@@ -157,6 +173,16 @@ impl From<bipnip_ln::BackendError> for RingRunError {
     }
 }
 
+/// What a run holds of all that its [`cancel`](RingRun::cancel) changes.
+#[derive(Debug, Clone)]
+pub struct BeforeCancel {
+    state: RingState,
+    closed_at: Option<u64>,
+    outcome_sent: bool,
+    waiting_on: Option<String>,
+    unsent: Vec<Message>,
+}
+
 /// Where a member's part in a ring stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -173,9 +199,9 @@ pub enum RingState {
     Open,
     /// The ring ended with every channel confirmed.
     Success,
-    /// The ring ended with some channels missing.
+    /// The ring ended with some channels missing, or without our hearing how it ended.
     Partial,
-    /// Over before the roster was fixed.
+    /// Over before we committed or, in a ring with a bond, before every bond was locked.
     Canceled,
 }
 
@@ -523,9 +549,12 @@ impl RingRun {
     }
 
     /// What the instance must still act on at `now` of what this member sent: its offer or its
-    /// take until the instance answers it and the roster is in, its commit while no bond invoice
-    /// shows the instance holds every commit, its channel report until the next member's
-    /// verification comes back, and its own verification while the ring is open. The offer and
+    /// take until the instance answers it and the roster is in, its commit until the ring opens,
+    /// its channel report until the next member's verification comes back, and its own
+    /// verification while the ring is open. The commit once more when the window is over and the
+    /// closing report has not come: the instance answers a repeat with what it last had to tell
+    /// this member, which may be the message that was lost. Not right at the window's end: the
+    /// instance needs a moment to close the ring, and refuses a repeat until then. The offer and
     /// the take only before the ring's expiry: the instance answers a repeat with what its first
     /// copy made, and refuses one once the ring ended (#108). The offer and the take only to an
     /// instance that says it answers a repeat that way (`repeats`, #115): to any other each goes
@@ -535,11 +564,10 @@ impl RingRun {
     /// A joiner stored before the order's expiry was kept knows none, and does not send its take
     /// again. Edge reports only before the window ends: the instance refuses them after it.
     fn owed_to_instance(&self, now: u64, repeats: Repeats) -> Vec<Action> {
-        let window_open = self
-            .roster
-            .as_ref()
-            .and_then(|roster| Ring::parse(&roster.ring).ok())
-            .is_some_and(|ring| now < ring.window_ends_at());
+        let window_ends_at = self.window_ends_at();
+        let window_open = window_ends_at.is_some_and(|at| now < at);
+        let ending_due =
+            window_ends_at.is_some_and(|at| now >= at.saturating_add(RING_SEND_AGAIN_FIRST_SECS));
         let expires_at = self
             .offer
             .as_ref()
@@ -557,7 +585,8 @@ impl RingRun {
                 Some(_) => vec![Action::RingOffer],
                 None => vec![Action::TakeRingSlot],
             },
-            RingState::Committed if self.bond.is_none() => vec![Action::RingCommit],
+            RingState::Committed => vec![Action::RingCommit],
+            RingState::Open if ending_due => vec![Action::RingCommit],
             RingState::Open if window_open => {
                 let mut owed = Vec::new();
                 if self.out_outpoint.is_some() && !self.out_confirmed {
@@ -588,10 +617,11 @@ impl RingRun {
     /// is never read (#74, #108). Each message's wait grows with its repeats
     /// ([`RING_SEND_AGAIN_FIRST_SECS`], doubling up to an hour), and one that no relay took is
     /// due at each step until one does. The instance answers a repeated offer or take with what
-    /// its first copy made. It refuses a commit, a channel report or a verification it already
-    /// has, and a refusal leaves `Committed` and `Open` as they are. The offer and the take go
-    /// again only when `repeats` says the instance answers a repeat with what its first copy
-    /// made (#115). Never while an older message is still owed.
+    /// its first copy made, and any other repeat with what this member may have missed: the bond
+    /// invoice, `ring-open`, the next member's verification or how the ring ended. It refuses one
+    /// when it has nothing to tell yet, and a refusal leaves `Committed` and `Open` as they are.
+    /// The offer and the take go again only when `repeats` says the instance answers a repeat
+    /// with what its first copy made (#115). Never while an older message is still owed.
     pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
         self.unsent.is_empty()
             && self
@@ -660,6 +690,14 @@ impl RingRun {
         Ok(out)
     }
 
+    /// When the ring's window ends, once its roster passed our checks.
+    fn window_ends_at(&self) -> Option<u64> {
+        let roster = self.roster.as_ref()?;
+        Ring::parse(&roster.ring)
+            .ok()
+            .map(|ring| ring.window_ends_at())
+    }
+
     /// The ring's terms: what the order showed, and what the roster is held to.
     pub fn terms(&self) -> &RingTerms {
         &self.terms
@@ -686,30 +724,73 @@ impl RingRun {
         self.ended() && !self.outcome_owed()
     }
 
-    /// Ends the run when the instance never answered our offer or our slot take, an hour past
-    /// the ring's expiry ([`RING_ANSWER_GRACE_SECS`]). One that reached a relay while the
-    /// instance was down is never read, and nothing else ends `Offering` or `Joining` (#108).
-    /// Nothing is paid or locked before the roster is fixed, so nothing is lost, and by then the
-    /// instance takes neither the offer nor a take for that ring. What is still owed of the
-    /// offer or the take is dropped with it. The caller asks only in a round whose relay fetch
-    /// worked, after that round's messages: an answer sent in time is applied first. A joiner
-    /// stored before the order's expiry was kept has none, and waits for the instance as before.
-    /// True when it ended the run.
+    /// Ends a run that waits for a word of the instance's that can no longer come, or that would
+    /// change nothing any more. True when it ended the run. Until the roster is in, nothing is
+    /// paid or locked, so nothing is lost with it:
+    ///
+    /// - Our offer or our slot take was never answered, an hour past the ring's expiry
+    ///   ([`RING_ANSWER_GRACE_SECS`]): one that reached a relay while the instance was down is
+    ///   never read (#108), and by then the instance takes neither.
+    /// - We hold a slot, and no ring came of the order: a day past the last moment one that
+    ///   filled as the order expired could still be open.
+    /// - We committed, and never heard how the ring ended: a day past its window
+    ///   ([`RING_ENDING_GRACE_SECS`]), and past the time to claim a bond in a ring with one.
+    ///
+    /// What is still owed to the instance is dropped with it. The caller asks only in a round
+    /// whose relay fetch worked, after that round's messages: a word sent in time is applied
+    /// first. A joiner stored before the order's expiry was kept has none, and waits for the
+    /// instance until it has the roster.
     pub fn expire_unanswered(&mut self, now: u64) -> bool {
         let expires_at = self
             .offer
             .as_ref()
             .map(|offer| offer.expires_at)
             .or(self.order_expires_at);
-        let unanswered = matches!(self.state, RingState::Offering | RingState::Joining);
-        match expires_at {
-            Some(at) if unanswered && now >= at.saturating_add(RING_ANSWER_GRACE_SECS) => {
-                self.state = RingState::Canceled;
-                self.unsent.clear();
-                true
+        let (from, waits) = match self.state {
+            RingState::Offering | RingState::Joining => (expires_at, RING_ANSWER_GRACE_SECS),
+            RingState::Seated => {
+                let window = self.terms.open_window_secs;
+                (expires_at, window.saturating_add(RING_ENDING_GRACE_SECS))
             }
-            _ => false,
+            RingState::Committed | RingState::Open if self.terms.bond_sat > 0 => (
+                self.window_ends_at(),
+                RING_ENDING_GRACE_SECS.saturating_add(BOND_CLAIM_WINDOW_SECS),
+            ),
+            RingState::Committed | RingState::Open => {
+                (self.window_ends_at(), RING_ENDING_GRACE_SECS)
+            }
+            RingState::Success | RingState::Partial | RingState::Canceled => return false,
+        };
+        if from.is_none_or(|from| now < from.saturating_add(waits)) {
+            return false;
         }
+        if matches!(self.state, RingState::Committed | RingState::Open) {
+            self.end_unheard(now);
+        } else {
+            self.leave();
+        }
+        true
+    }
+
+    /// Ends the run of a ring that did not open for us.
+    fn leave(&mut self) {
+        self.state = RingState::Canceled;
+        self.waiting_on = None;
+        self.unsent.clear();
+    }
+
+    /// Ends the run at `now`, its window over, without a closing report. In public it then says
+    /// only what our own node saw: the channel opened to us, if it confirmed one. Without the
+    /// report we cannot know that one is missing (it may only not have been reported to us), nor
+    /// that a bond is owed to us.
+    fn end_unheard(&mut self, now: u64) {
+        if !self.in_confirmed {
+            self.outcome_sent = true;
+        }
+        self.state = RingState::Partial;
+        self.closed_at = Some(now);
+        self.waiting_on = None;
+        self.unsent.clear();
     }
 
     /// True once the ring is over for us (and any bond we are owed is paid), whether or not the
@@ -1168,6 +1249,14 @@ impl RingRun {
                 if matches!(self.state, RingState::Offering | RingState::Joining) {
                     self.state = RingState::Canceled;
                 }
+                // The answer to a message sent again while the instance has nothing to tell yet
+                // (others have to commit, say): nothing is wrong, and it would come every hour.
+                if matches!(self.state, RingState::Committed | RingState::Open)
+                    && *reason == Some(CantDoReason::NotAllowedByStatus)
+                    && self.sent_at.iter().any(|sent| sent.again > 0)
+                {
+                    return Ok(Vec::new());
+                }
                 // A claim the instance refused (it may not have settled the bond yet) is set
                 // aside, and a new one goes out later. Only a refusal that names the claim's
                 // request id: a late refusal of a repeated channel report leaves the claim alone.
@@ -1237,6 +1326,33 @@ impl RingRun {
                 else {
                     return Err(RingRunError::NotOurRing("our node is not in the roster"));
                 };
+                // Asked before we commit: after it, a channel we may not open fails the ring for
+                // the others and costs us our bond. The member before us opens to us, so our list
+                // need not name it.
+                if let Some(why) = backend.refuses_peer(&next.to_string()) {
+                    self.leave();
+                    return Err(RingRunError::NoCommit(why));
+                }
+                // The instance dates the roster, and the window with it. One that comes in the
+                // second half of its window gets no commit: the ring does not open any more, and
+                // a bond would be locked for nothing.
+                if now >= half_over(&ring) {
+                    self.leave();
+                    return Err(RingRunError::NoCommit(
+                        "its roster came when half of the window was over, too late for it to open"
+                            .into(),
+                    ));
+                }
+                // Nor does one dated ahead: we could be told to open long after we committed.
+                // Clocks differ a little; when ours is behind by more, the operator sees it here,
+                // and the roster is looked at again.
+                if ring.created_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+                    self.waiting_on =
+                        Some("the ring's roster is dated ahead of this computer's clock".into());
+                    return Err(RingRunError::OutOfOrder(
+                        "the roster is dated ahead of our clock",
+                    ));
+                }
                 // The ring's rules, on our own node's graph: the instance checked them on its
                 // graph, which we do not take on its word. A miss may be gossip that has not
                 // reached our node yet, so the roster is looked at again later.
@@ -1265,6 +1381,7 @@ impl RingRun {
                 self.in_before = channel_names(backend, &previous).await?;
                 self.roster = Some(roster);
                 self.state = RingState::Committed;
+                self.waiting_on = None;
                 Ok(vec![ring_wire::commit(order_id, &ring, identity)])
             }
             (RingIncoming::BondInvoice { invoice, .. }, RingState::Committed) => {
@@ -1307,6 +1424,13 @@ impl RingRun {
                 self.state = RingState::Open;
                 // It can only have waited on its bond, and now every bond is locked.
                 self.waiting_on = None;
+                Ok(Vec::new())
+            }
+            // Again, as the answer to a commit sent again; the first may have crossed it.
+            (RingIncoming::Open { .. }, RingState::Open) => Ok(Vec::new()),
+            (RingIncoming::BondInvoice { invoice, .. }, RingState::Open)
+                if (self.bond.as_ref()).is_some_and(|bond| bond.invoice == invoice.invoice) =>
+            {
                 Ok(Vec::new())
             }
             (RingIncoming::EdgeOpened { edge, .. }, RingState::Open) => {
@@ -1355,6 +1479,11 @@ impl RingRun {
             (RingIncoming::Closed { closed, .. }, RingState::Committed | RingState::Open) => {
                 let (ring, _) = self.checked_roster(now)?;
                 closed.check(&ring)?;
+                // We were never told to open, so as far as we know neither was the member before
+                // us: a channel from it is not missing, and in public we say nothing.
+                if self.state == RingState::Committed {
+                    self.outcome_sent = true;
+                }
                 self.state = if closed.is_complete(&ring) {
                     RingState::Success
                 } else {
@@ -1369,18 +1498,28 @@ impl RingRun {
                 self.slashed = closed.slashed;
                 Ok(Vec::new())
             }
+            // Again, as the answer to a repeat of ours that crossed the first. What the first one
+            // said stands.
+            (RingIncoming::Closed { .. }, RingState::Success | RingState::Partial) => {
+                Ok(Vec::new())
+            }
+            // The roster never reached us, or was not one we could commit to.
+            (RingIncoming::Closed { .. }, RingState::Seated) => {
+                self.leave();
+                Ok(Vec::new())
+            }
             // In a ring with a bond, the instance cancels after the commits when a bond was not
             // paid in time. Nothing was opened: no member is told to open before every bond is
             // locked.
             (RingIncoming::Canceled { .. }, RingState::Committed) if self.terms.bond_sat > 0 => {
-                self.state = RingState::Canceled;
+                self.leave();
                 Ok(Vec::new())
             }
             (
                 RingIncoming::Canceled { .. },
                 RingState::Offering | RingState::Joining | RingState::Seated,
             ) => {
-                self.state = RingState::Canceled;
+                self.leave();
                 Ok(Vec::new())
             }
             _ => Err(RingRunError::OutOfOrder(
@@ -1554,14 +1693,11 @@ impl RingRun {
             // It waits only while its next look still comes in the first half of the window: one
             // poll away, or as far as its last two looks were apart, if more.
             let wait = RING_OF_TWO_WAIT_SECS.min(ring.terms.open_window_secs / 10);
-            let cutoff = ring
-                .created_at
-                .saturating_add(ring.terms.open_window_secs / 2);
             let next_look = now.saturating_add(self.poll_secs.max(self.look_gap));
             let waits = next == previous
                 && own.serialize() > next.serialize()
                 && now < seen_open.saturating_add(wait)
-                && next_look < cutoff;
+                && next_look < half_over(&ring);
             let first_shown = channels.iter().any(|channel| {
                 !channel.local_initiator
                     && channel.capacity_sat == capacity
@@ -1777,20 +1913,47 @@ impl RingRun {
         }
     }
 
-    /// While the ring is still filling: withdraws it if we created it, or gives our slot back.
-    pub fn cancel(&mut self, request_id: u64) -> Result<Vec<Message>, RingRunError> {
+    /// While the ring is still filling: withdraws it if we created it, or gives our slot back. A
+    /// member that committed stays in for as long as the window is open: the others count on its
+    /// channel. After that this ends the run without waiting longer to hear how the ring ended,
+    /// and gives up a bond that may be owed to us; there is nothing to tell the instance.
+    pub fn cancel(&mut self, request_id: u64, now: u64) -> Result<Vec<Message>, RingRunError> {
         match (self.state, self.order_id) {
             (RingState::Seated, Some(order_id)) => {
-                self.state = RingState::Canceled;
+                self.leave();
                 Ok(vec![ring_wire::cancel(order_id, request_id)])
+            }
+            (RingState::Committed | RingState::Open, _) => {
+                if self.window_ends_at().is_some_and(|at| now < at) {
+                    return Err(RingRunError::OutOfOrder(
+                        "we committed to this ring: its run can be ended once its window is over",
+                    ));
+                }
+                self.end_unheard(now);
+                Ok(Vec::new())
             }
             _ => Err(RingRunError::OutOfOrder("nothing to cancel at this point")),
         }
     }
 
-    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
-    /// it can be asked for again.
-    pub fn cancel_not_saved(&mut self, before: RingState) {
-        self.state = before;
+    /// What a [`cancel`](Self::cancel) made now would change, as it is.
+    pub fn before_cancel(&self) -> BeforeCancel {
+        BeforeCancel {
+            state: self.state,
+            closed_at: self.closed_at,
+            outcome_sent: self.outcome_sent,
+            waiting_on: self.waiting_on.clone(),
+            unsent: self.unsent.clone(),
+        }
+    }
+
+    /// Puts back what was there before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again and nothing we owe or wait for is lost.
+    pub fn cancel_not_saved(&mut self, before: BeforeCancel) {
+        self.state = before.state;
+        self.closed_at = before.closed_at;
+        self.outcome_sent = before.outcome_sent;
+        self.waiting_on = before.waiting_on;
+        self.unsent = before.unsent;
     }
 }
