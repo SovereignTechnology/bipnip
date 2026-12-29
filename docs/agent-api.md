@@ -151,7 +151,8 @@ grant shows it), and `grep -l seen_out <data_dir>/policy/grant-*.json` to name n
 from starting any lease or ring, also when that run is over. With the agent stopped, move those it names to
 `policy/done` by hand, once their runs are over and no sooner than a day after those runs began: a grant moved
 earlier no longer counts towards the day's limits. The agent makes that directory only when it first puts a run
-away, so make it yourself if it is not there: `mkdir -m 700 <data_dir>/policy/done`.
+away, so make it yourself if it is not there: `mkdir -m 700 <data_dir>/policy/done`. An agent from before a grant
+noted an open without an answer refuses such a grant in the same way: look for `unanswered` as well.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
