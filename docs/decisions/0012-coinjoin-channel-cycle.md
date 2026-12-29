@@ -43,7 +43,7 @@ in a Mostro trade over channels nobody can see, mixed again when they leave.
 ### Who does what
 
 - **vortex-ng** does every on-chain step: the mixing rounds, the rounds whose taker output funds a channel,
-  and the CoinJoins after the closes. It runs as bipnip's executor (`vortexngd`, `docs/executor-api.md`) and
+  and the CoinJoins after the closes. It runs as bipnip's executor (`vortexd`, `docs/executor-api.md`) and
   holds its own wallet; bipnip never sees those keys.
 - **bipnip** chooses what to open and buys the liquidity: an `OpenIntent` for channel 1, a lease (funded by
   the seller's executor) for channel 2. It checks every channel on its own node as today.
@@ -127,9 +127,9 @@ end-to-end test's.
   transaction had three equal P2TR outputs, the funding output one of them, and the channel opened private and
   stayed out of the graph. The opening node's own wallet built and funded that transaction
   (`wallet psbt fund`), so this shows the order of the calls, not an open from a transaction the node did not
-  build; vortex-ng's channel-open test has to show that. The same held for LND's production taproot type (`TAPROOT`,
-  `lncli --channel_type taproot`) and for the older staging one (`SIMPLE_TAPROOT`, `taproot-staging`);
-  vortex-ng uses the production type.
+  build. vortex-ng's channel-open test (`regtest_open`) shows that one: its opening node's wallet is empty. The
+  same held for LND's production taproot type (`TAPROOT`, `lncli --channel_type taproot`) and for the older
+  staging one (`SIMPLE_TAPROOT`, `taproot-staging`); vortex-ng uses the production type.
 - LND **refuses a public taproot channel** ("taproot channels must be private").
 - A **public anchors channel** funded the same way opened with a P2WSH funding output and was announced.
 - Cancelling before the commitment signatures (`shim_cancel`) leaves nothing pending. After them, abandoning
@@ -151,7 +151,7 @@ end-to-end test's.
 ## Building it
 
 1. vortex-ng: a mix plan (`vortex-ng mix --rounds N`, with the makers already used left out), then the
-   channel open in the taker (`ChannelFunder`, the commitment step before signing), then `vortexngd` as the
+   channel open in the taker (`ChannelFunder`, the commitment step before signing), then `vortexd` as the
    executor.
 2. bipnip: the buyer checks the channel type (ADR 0003 says it does; `ChannelView` has no type yet), the v2
    lease contract and tags, the executor in the seller's run, the buyer's check that a CoinJoin-funded
