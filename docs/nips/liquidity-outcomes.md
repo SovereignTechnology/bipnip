@@ -50,7 +50,9 @@ is not written up.
 Anyone may publish an event that names a node, and a relay gives only so many for one request, the newest
 first. So a node with a bad record could bury it under events of its own. A reader pages back to the oldest
 event, and asks by itself for what the instances it trusts wrote. If it does not get to the end, it says so:
-what is missing may be the bad part.
+what is missing may be the bad part. Even at the end it knows only what the relays that answered gave: one
+that is down may hold more, and one that gives out expired events, which a reader drops, can look as if it
+held nothing more. So a record without a bad outcome is not proof that there is none.
 
 A reader:
 

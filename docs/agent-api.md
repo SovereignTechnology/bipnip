@@ -83,8 +83,10 @@ Anyone may publish an outcome event that names a node, so whoever has a bad reco
 events of their own. The agent reads back to the oldest (up to 4,000 events in 20 seconds), and asks by
 itself for what the configured instances said, where nobody else's events are in the way. `complete` and
 `records_complete` are false when a relay gave less than it holds: then a record may look better than it is.
-For one node ask `record`, which reads about that node alone. Not every such trick shows: a relay that
-still gives out expired events can look as if it had nothing more.
+For one node ask `record`, which reads about that node alone. True means that the relays that answered were
+read to the end. It says nothing about a relay that did not answer: what only that one holds is missing
+without a word. Nor does every trick show: a relay that still gives out expired events, or that gives only a
+few events for one request, can look as if it had nothing more.
 
 `orders` and `record` only read the relays, so the agent answers them beside its runs rather than between
 them: a relay that is slow to answer holds up no run and no other request.

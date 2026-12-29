@@ -35,9 +35,10 @@ pub const PAGE_EVENTS: usize = 500;
 /// merged read at `max_pages * page` events, whatever the number of relays.
 pub const MAX_PAGES: usize = 8;
 
-/// The fewest events a relay is taken to give in one page when it holds more. A page of
-/// repeats smaller than this ends a relay's read; a relay that caps pages lower could hide part
-/// of a flooded second without the read saying so. Relays cap pages in the hundreds.
+/// The fewest events a relay is taken to give in one page when it holds more: relays cap pages in
+/// the hundreds. A page of repeats smaller than this ends a relay's read if nothing older comes
+/// after it. So the one thing a relay that caps pages lower can hide without the read saying so is
+/// more of the oldest second it gave.
 const MIN_PAGE_CAP: usize = 100;
 
 /// How many nodes of one instance are looked at to find the one that still stands, the last bound
@@ -281,6 +282,9 @@ where
     let mut mine = HashSet::new();
     let mut until: Option<Timestamp> = None;
     let mut skipped = false;
+    // A second was stepped past whose page was as big as the relay gives, yet smaller than relays
+    // cap one at.
+    let mut doubted = false;
     let mut strayed = false;
     // The most events this relay gave in one page: a lower bound on its page cap.
     let mut biggest = 0usize;
@@ -318,21 +322,31 @@ where
             read.complete = !skipped && !strayed;
             return read;
         };
+        // Older events that the page before did not bring: the relay caps pages at that size after
+        // all, and may hold more of the second stepped past.
+        skipped |= doubted;
         until = Some(if new == 0 {
             // Nothing new: the page held only events at `oldest`, the second the cursor stands
-            // on, all read before. Fewer than the relay has given in one page, or fewer than any
-            // relay caps a page at, means it stopped because it holds nothing more at or before
-            // that second: the end.
-            if got < biggest || got < page.min(MIN_PAGE_CAP) {
+            // on, all read before. Fewer than the relay has given in one page means it stopped
+            // because it holds nothing more at or before that second: the end.
+            if got < biggest {
                 read.complete = !skipped && !strayed;
                 return read;
             }
             // As many as its biggest page: its cap may hide more in that second. Step past it
-            // to read what is older, but the read can no longer prove it saw everything.
-            skipped = true;
+            // to read what is older, but the read can no longer prove it saw everything. Unless
+            // the page is smaller than any relay caps one at, and nothing older comes.
+            if got < page.min(MIN_PAGE_CAP) {
+                doubted = true;
+            } else {
+                skipped = true;
+            }
             match oldest.as_secs().checked_sub(1) {
                 Some(earlier) => Timestamp::from(earlier),
-                None => return read,
+                None => {
+                    read.complete = !skipped && !strayed;
+                    return read;
+                }
             }
         } else {
             oldest
@@ -1009,7 +1023,9 @@ pub async fn fetch_outcomes(
     let (anyones, by_trusted) = tokio::join!(read(about), read(trusted_filter));
     let mut all = anyones?;
     if let Ok(more) = by_trusted {
-        // A relay can stop part-way through one query even if it finished the other.
+        // A relay can stop part-way through one request though it finished the other, or refused
+        // it and so was left out there. Without this read nothing is missing that the first has
+        // not said is missing.
         all.complete &= more.complete;
         let known: HashSet<EventId> = all.events.iter().map(|event| event.id).collect();
         let new = |event: &Event| !known.contains(&event.id);
@@ -1404,6 +1420,36 @@ mod tests {
         assert!(!read.complete);
     }
 
+    /// A page of all there is and a page cut by a low cap look the same. What is older tells them
+    /// apart: a relay that held it back caps pages at that size, so it may hold more of the second
+    /// before it as well.
+    #[tokio::test]
+    async fn a_small_page_is_the_end_only_if_nothing_older_comes() {
+        let keys = Keys::generate();
+        let page = |events: &[Event]| Page {
+            events: events.to_vec(),
+            end: PageEnd::Stored,
+            strayed: false,
+        };
+        let one_second: Vec<Event> = (0..3).map(|n| note_at(&keys, 2_000, n)).collect();
+        let older = [note_at(&keys, 1_000, 99)];
+        // Three events are all it holds, or one.
+        for held in [&one_second[..], &one_second[..1]] {
+            let read = scripted(vec![page(held), page(held)], 8).await;
+            assert_eq!(read.events.len(), held.len());
+            assert!(read.complete);
+        }
+        // It gives three at most, and held an older one back.
+        let capped = vec![page(&one_second), page(&one_second), page(&older)];
+        let read = scripted(capped, 8).await;
+        assert!(read.events.contains(&older[0]), "the older one is read");
+        assert!(!read.complete);
+        // Nothing is older than the first second there is.
+        let first = [note_at(&keys, 0, 7)];
+        let read = scripted(vec![page(&first), page(&first)], 2).await;
+        assert!(read.complete);
+    }
+
     #[test]
     fn the_merged_read_keeps_to_its_event_budget() {
         let keys = Keys::generate();
@@ -1542,7 +1588,7 @@ mod tests {
             .expect("sign")
     }
 
-    /// A stranger's flood, newer than the instance's answer and more than the read's whole
+    /// A stranger's flood, newer than the instance's answer and as much as the read's whole
     /// budget: the answer is read, and the read knows it saw everything (AUD-11).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_strangers_flood_takes_nothing_from_the_instances_messages() {
@@ -1559,17 +1605,17 @@ mod tests {
         let client = connected(&relays).await.expect("connect");
         let since = Timestamp::from(500);
 
-        // Whoever wrote them, as it was asked before: two pages of ten end in the flood.
+        // Whoever wrote them, as it was asked before: three pages of ten end in the flood.
         let anyone = Filter::new()
             .kind(Kind::PrivateDirectMessage)
             .pubkey(us)
             .since(since);
-        let flooded = fetch_paged(&client, anyone, 10, 2).await.expect("read");
+        let flooded = fetch_paged(&client, anyone, 10, 3).await.expect("read");
         assert!(!flooded.complete);
         assert!(!flooded.events.contains(&answer));
 
         let ours = mail(instance.public_key(), [us], since);
-        let read = fetch_paged(&client, ours, 10, 2).await.expect("read");
+        let read = fetch_paged(&client, ours, 10, 3).await.expect("read");
         assert!(read.complete);
         assert_eq!(read.events, vec![answer]);
         client.shutdown().await;
