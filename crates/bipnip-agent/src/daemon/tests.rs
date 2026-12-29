@@ -461,6 +461,7 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         assert_eq!(recorded["orders"][0]["seller_record"]["kept"], json!(0));
         assert_eq!(recorded["orders"][0]["seller_record"]["subjects"], json!(0));
         assert!(recorded.get("records_failed").is_none(), "{recorded}");
+        assert_eq!(recorded["records_complete"], json!(true));
         // A named instance that is not configured is refused before anything is read.
         let elsewhere = error(
             &buyer.socket(),

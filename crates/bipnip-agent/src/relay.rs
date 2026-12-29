@@ -19,7 +19,7 @@ use nostr_sdk::prelude::{
     Relay, RelayMessage, RelayNotification, RelayStatus, ReqExitPolicy, StreamExt,
     SubscribeAutoCloseOptions, SubscriptionId, Timestamp,
 };
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceConfig, InstanceEntry, MAX_POW_BITS};
@@ -44,9 +44,9 @@ const MIN_PAGE_CAP: usize = 100;
 /// first. An instance runs one node; the others are those it has moved away from.
 const MAX_INSTANCE_NODES: usize = 5;
 
-/// How long the lookup of an instance's node may take. The daemon looks at no run meanwhile, and a
-/// payment of another run may be on its last try ([`crate::payee`]), two minutes before its invoice
-/// expires.
+/// How long the lookup of a node that a run starts with may take, a seller's or an instance's. The
+/// daemon looks at no run meanwhile, and a payment of another run may be on its last try
+/// ([`crate::payee`]), two minutes before its invoice expires.
 const NODE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Why a request that got no answer in time ended.
@@ -357,6 +357,19 @@ pub async fn fetch_paged(
     page: usize,
     max_pages: usize,
 ) -> Result<Paged, String> {
+    fetch_paged_within(Duration::MAX, client, filter, page, max_pages).await
+}
+
+/// [`fetch_paged`], which may take as long as `limit`. What a relay has not given by then is left
+/// out, and the read does not count as complete.
+async fn fetch_paged_within(
+    limit: Duration,
+    client: &Client,
+    filter: Filter,
+    page: usize,
+    max_pages: usize,
+) -> Result<Paged, String> {
+    let began = Instant::now();
     let relays = client.relays().await;
     if relays.is_empty() {
         return Err("no relays".into());
@@ -366,7 +379,8 @@ pub async fn fetch_paged(
         let filter = filter.clone();
         reads.spawn(async move {
             let read = read_relay(&filter, page, max_pages, |one| {
-                read_page(&relay, one, page, RELAY_TIMEOUT)
+                let left = limit.saturating_sub(began.elapsed());
+                read_page(&relay, one, page, left.min(RELAY_TIMEOUT))
             })
             .await;
             (index, url, read)
@@ -559,24 +573,45 @@ pub async fn publish(event: &Event, relays: &[String]) -> Result<PublishReport, 
 }
 
 /// Every verified binding statement the relays hold for `node_pubkey` (66 hex), binds and
-/// revocations alike, for `node_binding::is_bound` to resolve.
+/// revocations alike, the oldest first, for [`latest_for_node`] to resolve.
+///
+/// Anyone may publish an event that names a node, and a relay gives only so many for one request:
+/// asked once, it may give nothing but strangers' events of a node that is bound. So this looks as
+/// it is done right before a payment ([`crate::payee`]): at everything that names the node, and at
+/// what the key that it is bound to published. An error when a relay that answers does not give all
+/// it holds, since the statement that counts may be in the rest. A relay that gives nothing at all
+/// is left out.
 pub async fn fetch_statements(
     node_pubkey: &str,
     relays: &[String],
 ) -> Result<Vec<SignedStatement>, String> {
-    let client = connected(relays).await?;
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_NODE_BINDING))
-        .identifier(node_pubkey);
-    let fetched = client.fetch_events(filter).timeout(RELAY_TIMEOUT).await;
-    client.shutdown().await;
-    let events = fetched.map_err(|e| format!("fetch: {e}"))?;
-    let mut statements: Vec<SignedStatement> = events
-        .iter()
-        .filter_map(|event| SignedStatement::from_event(event).ok())
-        .filter(|s| s.statement.node_pubkey.to_string() == node_pubkey)
-        .collect();
-    statements.sort_by_key(|s| s.statement.created_at);
+    let client = knowing(relays).await?;
+    timeout(NODE_TIMEOUT, node_statements(&client, node_pubkey))
+        .await
+        .unwrap_or_else(|_| Err("it took too long".into()))
+        .map_err(|why| format!("the node's binding statements could not all be read ({why})"))
+}
+
+/// [`fetch_statements`] from the relays of `client`, for as long as they take. An error says why.
+async fn node_statements(client: &Client, node: &str) -> Result<Vec<SignedStatement>, String> {
+    let key = node.parse().map_err(|_| "it is not a node key")?;
+    let now = || Timestamp::now().as_secs();
+    let (look, walk) = Look::at(client, node).await?;
+    let said = walk.statements(now());
+    let bound = latest_for_node(&key, &said, now())
+        .map(|signed| &signed.statement)
+        .filter(|statement| statement.action == BindingAction::Bind)
+        .and_then(|statement| PublicKey::from_hex(&statement.nostr_pubkey).ok());
+    let found = Found::all([walk, look.by(bound.as_slice()).await]);
+    if let Some(why) = found.missing {
+        return Err(why);
+    }
+    // What a key published may be of another node as well, and what is read twice is there twice.
+    let mut statements = found.statements(now());
+    statements.retain(|signed| signed.statement.node_pubkey == key);
+    let order =
+        |signed: &SignedStatement| (signed.statement.created_at, signed.node_signature.clone());
+    statements.sort_by_cached_key(order);
     statements.dedup();
     Ok(statements)
 }
@@ -944,19 +979,44 @@ pub fn newest_open_orders(
 }
 
 /// Every outcome event (kind 8735) that names any of `nodes` (66 hex each) in an `n` tag, as the
-/// relays hold them, in one request. Nothing is checked here: [`crate::record::read`] does that.
-pub async fn fetch_outcomes(client: &Client, nodes: &[String]) -> Result<Vec<Event>, String> {
+/// relays hold them. Nothing is checked here: [`crate::record::read`] does that.
+///
+/// Anyone may publish an event that names a node, and a relay gives only its newest ones for one
+/// request. So whoever has a bad record could put junk in front of it. The events are read a page
+/// at a time, back to the oldest, and [`Paged::complete`] says whether that was reached: if not, a
+/// record may look better than it is. What `trusted` published is asked for by itself, too, where
+/// nobody else's events can stand in front.
+///
+/// All of it takes no longer than one request may. It goes over the client's own connections, so
+/// events that the SDK drops without a word (expired ones, above all) are not noticed: a relay that
+/// still gives those can be made to look as if it held nothing more. A payment, which must not rely
+/// on that, looks in another way ([`crate::statements`]).
+pub async fn fetch_outcomes(
+    client: &Client,
+    nodes: &[String],
+    trusted: &[PublicKey],
+) -> Result<Paged, String> {
     use mostro_core::outcome::KIND_LIQUIDITY_OUTCOME;
     use nostr_sdk::prelude::SingleLetterTag;
-    let filter = Filter::new()
+    let about = Filter::new()
         .kind(Kind::Custom(KIND_LIQUIDITY_OUTCOME))
         .custom_tags(SingleLetterTag::LOWERCASE_N, nodes.iter().cloned());
-    let events = client
-        .fetch_events(filter)
-        .timeout(RELAY_TIMEOUT)
-        .await
-        .map_err(|e| format!("fetch: {e}"))?;
-    Ok(events.into_iter().collect())
+    let read = |filter| fetch_paged_within(RELAY_TIMEOUT, client, filter, PAGE_EVENTS, MAX_PAGES);
+    let by_trusted = async {
+        if trusted.is_empty() {
+            return Ok(Paged::default());
+        }
+        read(about.clone().authors(trusted.iter().copied())).await
+    };
+    let (anyones, by_trusted) = tokio::join!(read(about.clone()), by_trusted);
+    let mut all = anyones?;
+    // Without it nothing is missing that the first read has not said is missing.
+    if let Ok(more) = by_trusted {
+        let known: HashSet<EventId> = all.events.iter().map(|event| event.id).collect();
+        let new = |event: &Event| !known.contains(&event.id);
+        all.events.extend(more.events.into_iter().filter(new));
+    }
+    Ok(all)
 }
 
 /// What one request for every instance's orders found.
@@ -1071,7 +1131,7 @@ mod tests {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
     use secp256k1::{Secp256k1, SecretKey};
 
-    use crate::statements::tests::{Fake, Finds, Way};
+    use crate::statements::tests::{Fake, Finds, Way, flood};
 
     fn node_key(n: u8) -> (SecretKey, secp256k1::PublicKey) {
         let mut b = [0u8; 32];
@@ -1673,6 +1733,79 @@ mod tests {
                 .expect("fetch")
                 .is_empty()
         );
+    }
+
+    /// Anyone may publish what names a node. A take must find the binding behind it, or say that it
+    /// could not look: it must not take a bound node for one that is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_events_do_not_make_a_bound_node_look_unbound() {
+        let keys = Keys::generate();
+        let (_, key) = node_key(1);
+        let node = key.to_string();
+        let bound = (100, binding(&keys, 1, Action::Bind, 100).as_json());
+        let revoked = (200, binding(&keys, 1, Action::Revoke, 200).as_json());
+        let latest = async |fakes: Vec<Fake>| {
+            let mut relays = Vec::new();
+            for fake in fakes {
+                relays.push(fake.run().await);
+            }
+            let said = fetch_statements(&node, &relays).await?;
+            let latest = latest_for_node(&key, &said, 1_000);
+            Ok::<_, String>(latest.map(|signed| signed.statement.action))
+        };
+        // More than a relay gives for one request, and newer than the binding.
+        let mut rows = flood(&node, 1_000, 250, &[]);
+        rows.push(bound.clone());
+        let flooded = Fake::holding(rows);
+        assert_eq!(latest(vec![flooded.clone()]).await, Ok(Some(Action::Bind)));
+        // More than is read of one relay, and a relay that breaks off.
+        let mut rows = flood(&node, 1_000, 4_100, &[]);
+        rows.push(bound.clone());
+        let too_many = Fake::holding(rows);
+        let cut = Fake {
+            ways: vec![Way::BreaksOff],
+            ..flooded
+        };
+        for fake in [too_many, cut] {
+            let why = latest(vec![fake]).await.expect_err("nothing is proven");
+            assert!(why.contains("could not all be read"), "{why}");
+        }
+        // A revocation that one relay does not find by the node's name is found by the key.
+        let shy = Fake {
+            finds: Finds::Nothing,
+            ..Fake::holding(vec![revoked])
+        };
+        let both = vec![Fake::holding(vec![bound.clone()]), shy];
+        assert_eq!(latest(both).await, Ok(Some(Action::Revoke)));
+        // One that gives nothing is left out, and a node nobody speaks of is bound to nothing.
+        let mute = Fake {
+            ways: vec![Way::Refuses],
+            ..Fake::default()
+        };
+        let both = vec![mute, Fake::holding(vec![bound])];
+        assert_eq!(latest(both).await, Ok(Some(Action::Bind)));
+        assert_eq!(latest(vec![Fake::default()]).await, Ok(None));
+    }
+
+    /// A relay that takes its time holds up nobody who waits for the answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_ends_in_time_and_says_that_it_is_not_all() {
+        let keys = Keys::generate();
+        let row = |at: u64| (at, note_at(&keys, at, 0).as_json());
+        let slow = Fake {
+            slow: Duration::from_millis(400),
+            ..Fake::holding((1..=6).map(row).collect())
+        };
+        let client = connected(&[slow.run().await]).await.expect("connect");
+        let filter = Filter::new().author(keys.public_key());
+        let began = Instant::now();
+        let limit = Duration::from_millis(1_000);
+        let read = fetch_paged_within(limit, &client, filter, 2, MAX_PAGES).await;
+        let read = read.expect("it gave something");
+        assert!(began.elapsed() < Duration::from_millis(1_900));
+        assert!(!read.complete);
+        assert!((1..6).contains(&read.events.len()), "{}", read.events.len());
+        client.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

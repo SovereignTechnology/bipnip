@@ -47,6 +47,11 @@ is not written up.
 
 ## Reading outcomes
 
+Anyone may publish an event that names a node, and a relay gives only so many for one request, the newest
+first. So a node with a bad record could bury it under events of its own. A reader pages back to the oldest
+event, and asks by itself for what the instances it trusts wrote. If it does not get to the end, it says so:
+what is missing may be the bad part.
+
 A reader:
 
 1. checks the event, then that `content` binds the author to one of the two nodes (or that the author is an
