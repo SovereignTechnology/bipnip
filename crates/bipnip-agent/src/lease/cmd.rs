@@ -331,8 +331,8 @@ pub async fn take(
 }
 
 /// Everything [`take`] does short of storing the run and sending the take: every check on the
-/// order, the seller and the bond, then the run, its first message and its link. Nothing is
-/// committed.
+/// order, the seller and the bond, then the run, its first message and its link, and at last
+/// whether the order is still open. Nothing is committed.
 pub async fn prepare_take(
     session: &Session<'_>,
     params: TakeParams,
@@ -403,6 +403,10 @@ pub async fn prepare_take(
         now.saturating_sub(NEW_RUN_LOOKBACK_SECS),
     )
     .await?;
+    // The questions to the relays and to our node can take more than a minute.
+    if !order.is_open(unix_now()) {
+        return Err("the order expired while its take was prepared".into());
+    }
     Ok((run, first, link))
 }
 
@@ -641,8 +645,156 @@ pub async fn resume(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use mostro_core::lease_order::{LeaseOrder, LeaseOrderStatus};
+    use mostro_core::node_binding::{KIND_NODE_BINDING, Network};
+    use mostro_core::ring_message::RingOffer;
+    use mostro_core::ring_order::{RingOrder, RingOrderStatus};
+    use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+    use nostr_sdk::prelude::{Filter, FinalizeEvent, Keys, Kind};
+    use serde_json::json;
+
     use super::*;
     use crate::lease::run::{BuyerState, SellerState};
+    use crate::lease::tests::{Node, secret};
+    use crate::ring::cmd::{JoinParams, prepare_join};
+
+    /// Makes a relay keep every question about a node's binding waiting until then (unix seconds).
+    #[derive(Debug)]
+    struct HeldUntil(u64);
+
+    impl QueryPolicy for HeldUntil {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+            let binding = Kind::Custom(KIND_NODE_BINDING);
+            let held = (query.kinds.as_ref()).is_some_and(|kinds| kinds.contains(&binding));
+            Box::pin(async move {
+                while held && unix_now() < self.0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+
+    /// The questions before a take can last longer than the order: one that ran out meanwhile gets
+    /// no take, of a lease or of a place in a ring.
+    #[tokio::test]
+    async fn an_order_that_ran_out_while_its_take_was_prepared_is_not_taken() {
+        let now = unix_now();
+        let ends = now + 4;
+        let relay = LocalRelay::builder().query_policy(HeldUntil(ends)).build();
+        relay.run().await.expect("relay");
+        let relays = [relay.url().await.to_string()];
+        let node = |n| Node {
+            world: Arc::default(),
+            secret: secret(n),
+            network: "regtest",
+        };
+        // The seller's node, and the instance's, which the ring's bond is paid to.
+        let (selling, instances) = (node(1), node(2));
+        let (seller, instance) = (Keys::generate(), Keys::generate());
+        for (node, keys) in [(&selling, &seller), (&instances, &instance)] {
+            let binding = make_binding_event(node, keys, Action::Bind, Network::Regtest, now)
+                .await
+                .expect("binding");
+            relay::publish(&binding, &relays).await.expect("publish");
+        }
+        let dir = std::env::temp_dir().join(format!("bipnip-cmd-{}-late", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config::parse(&format!(
+            "network = \"regtest\"\ndata_dir = \"{}\"\nrelays = [\"{}\"]\n\n\
+             [instance]\npubkey = \"{}\"\npow = 0\n",
+            dir.display(),
+            relays[0],
+            instance.public_key().to_hex()
+        ))
+        .expect("config");
+        store(&config).expect("store");
+        let (wallet, ours) = (Wallet::generate().expect("wallet"), node(3));
+        let session = Session {
+            config: &config,
+            wallet: &wallet,
+            backend: &ours,
+            instance: None,
+            hub: None,
+            caller_checks_limits: true,
+        };
+        // Why neither order was taken, if so.
+        let prepared = async |lease: LeaseOrderStatus, ring: RingOrderStatus, expires_at: u64| {
+            let offer: LeaseOffer = serde_json::from_value(json!({
+                "network": "regtest", "seller_node": selling.id(), "binding": "{}",
+                "min_capacity_sat": 100_000, "max_capacity_sat": 1_000_000,
+                "duration_blocks": 1_000, "fee_base_sat": 0, "fee_ppm": 1_000,
+                "upfront_percent": 100, "min_confirmations": 3, "announce": true,
+                "expires_at": expires_at, "bond_sat": 0,
+            }))
+            .expect("offer");
+            let lease = LeaseOrder::from_offer(Uuid::new_v4(), lease, &offer).expect("order");
+            let offer: RingOffer = serde_json::from_value(json!({
+                "network": "regtest", "capacity_sat": 500_000, "slots": 3, "announce": true,
+                "open_window_secs": 3_600, "bond_sat": 1_000, "expires_at": expires_at,
+                "seat": {"node": selling.id(), "binding": "{}", "node_address": null},
+            }))
+            .expect("offer");
+            let ring = RingOrder::from_offer(Uuid::new_v4(), ring, 1, &offer).expect("order");
+            for order in [lease.to_event_builder(), ring.to_event_builder()] {
+                let order = order.finalize(&instance).expect("sign");
+                relay::publish(&order, &relays).await.expect("publish");
+            }
+            let take = TakeParams {
+                order_id: lease.id,
+                capacity_sat: 100_000,
+                node_address: None,
+            };
+            let buyer = BuyerConfig {
+                max_fee_msat: 1_000,
+                max_cltv_delta: 1_000,
+            };
+            let join = JoinParams {
+                order_id: ring.id,
+                node_address: None,
+                feerate_sat_vb: 2,
+            };
+            let (taken, joined) = tokio::join!(
+                prepare_take(&session, take, buyer),
+                prepare_join(&session, join)
+            );
+            (taken.err(), joined.err())
+        };
+        let (open, taken) = (LeaseOrderStatus::Pending, LeaseOrderStatus::InProgress);
+        let (filling, full) = (RingOrderStatus::Pending, RingOrderStatus::InProgress);
+        let (ran_out, lasting, gone) = tokio::join!(
+            prepared(open, filling, ends),
+            prepared(open, filling, ends + 3_600),
+            prepared(taken, full, ends + 3_600),
+        );
+        let why = |lease: &str, ring: &str| (Some(lease.to_string()), Some(ring.to_string()));
+        assert_eq!(
+            ran_out,
+            why(
+                "the order expired while its take was prepared",
+                "the ring's order expired while its take was prepared"
+            )
+        );
+        // Another one of the same seller, asked about for as long.
+        assert_eq!(lasting, (None, None));
+        // One that somebody else took is refused before anything else is asked.
+        assert_eq!(
+            gone,
+            why(
+                "the order is not open (status in-progress)",
+                "the ring has no open slot (status in-progress, 1 of 3 taken)"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A run that could not be saved ends the resume, but only once every other run of the
     /// round has said what it had to: those steps were taken, and what they did is on disk

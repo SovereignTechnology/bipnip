@@ -229,6 +229,10 @@ pub async fn prepare_join(
         now.saturating_sub(NEW_RUN_LOOKBACK_SECS),
     )
     .await?;
+    // As before a lease is taken: the questions above can take more than a minute.
+    if !order.is_open(unix_now()) {
+        return Err("the ring's order expired while its take was prepared".into());
+    }
     Ok((ring, first, link))
 }
 

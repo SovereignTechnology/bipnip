@@ -53,7 +53,7 @@ response names runs, orders, states, amounts, public node keys and outpoints.
 | `ring.list` | none | every stored ring run |
 | `binding.publish` | none | the binding event's id and the relays that took it |
 | `approvals` | none | the parked requests: `approval`, what was asked, which limit it is over and by how much |
-| `record` | `node` (66 hex) | `record`: the node's record from signed outcomes on the relays (`kept`, `opened`, `missing`, `closed_early`, `disputed`, `unpaid`, `counterparties`, `subjects`), `outcomes_read`, and `complete`: whether everything that names the node was read (see below) |
+| `record` | `node` (66 hex) | `record`: the node's record from signed outcomes on the relays (`kept`, `opened`, `missing`, `closed_early`, `disputed`, `unpaid`, `counterparties`, `subjects`), `outcomes_read`, and `complete`: false when the agent cannot tell that a relay gave all it holds (see below) |
 | `approve` | `approval` | the run it started |
 | `deny` | `approval` | none |
 | `watch` | `run`? | no result until the client disconnects; a status line for every change of state of the run, or of every run |
@@ -75,9 +75,9 @@ capacity is at most it. Each lease also gives `priced_capacity_sat`, `fee_sat` a
 many open leases its seller's node has on the book). The answer names `instances_silent` (no order event
 from them at all) and `relays_down` (relays the agent is not connected to) instead of failing. With
 `records: true` each lease also carries `seller_record`, its seller's record counted as `record` counts it,
-from one more read of the relays for all the book's sellers at once, and the answer says in
-`records_complete` whether that brought all there is; if that read fails, the book is still answered, with
-`records_failed` saying why.
+from one more read of the relays for all the book's sellers at once. The answer's `records_complete` is false
+when the agent cannot tell that a relay gave all it holds (see below); if that read fails, the book is still
+answered, with `records_failed` saying why.
 
 Anyone may publish an outcome event that names a node, so whoever has a bad record could bury it under
 events of their own. The agent reads back to the oldest, and asks by itself for what the configured
