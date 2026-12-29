@@ -34,7 +34,7 @@
 //! ([`crate::ring::link`]).
 
 use crate::stall::{Dial, Stall};
-use bipnip_ln::{ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
+use bipnip_ln::{BackendError, ChannelView, InvoiceStatus, LightningBackend, OpenRequest};
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeError, OutcomeResult};
@@ -50,8 +50,8 @@ pub use super::bond::{BondClaim, BondPayment};
 use super::bond::{MAX_SET_ASIDE_CLAIMS, check_bond_invoice, paid_after_refusal, payment_hash_of};
 use crate::config::Repeats;
 use crate::held::{HeldChannels, Opening};
-use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS};
-use crate::lease::store::StoreError;
+use crate::lease::run::{OPEN_RETRY_FIRST_SECS, OPEN_RETRY_MAX_SECS, may_still_open};
+use crate::lease::store::{Keep, StoreError};
 use crate::ring_wire::{self, RingIncoming, RingWireError};
 
 /// How long our invoice for a bond we are owed stays payable.
@@ -116,6 +116,8 @@ pub enum RingRunError {
     Refused(Option<CantDoReason>),
     /// The bond invoice failed our checks; it is not paid.
     Bond(String),
+    /// The run could not be put on disk before what the step was to do next, so it was not done.
+    Store(StoreError),
 }
 
 impl std::fmt::Display for RingRunError {
@@ -130,6 +132,7 @@ impl std::fmt::Display for RingRunError {
             RingRunError::Refused(Some(reason)) => write!(f, "the instance refused: {reason:?}"),
             RingRunError::Refused(None) => write!(f, "the instance refused"),
             RingRunError::Bond(why) => write!(f, "bond: {why}"),
+            RingRunError::Store(e) => write!(f, "the run could not be saved: {e}"),
         }
     }
 }
@@ -298,6 +301,10 @@ pub struct RingRun {
     /// Until when an open that came back as an error is not tried again, and how many did so far
     /// (#140). Not stored.
     open_wait: Option<(u64, u32)>,
+    /// When our node was asked for the channel, unix seconds, for as long as it is not known what
+    /// came of that. On disk before the node is asked, so that a run taken up again after a stop
+    /// does not ask for a second one either (#154).
+    open_asked_at: Option<u64>,
 }
 
 /// A run as stored. Nothing in it is secret.
@@ -356,6 +363,8 @@ struct RingRecord {
     sent_at: Vec<SentAt>,
     #[serde(default)]
     outcome_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_asked_at: Option<u64>,
 }
 
 const RECORD_VERSION: u8 = 1;
@@ -428,6 +437,7 @@ impl RingRun {
             held: HeldChannels::default(),
             open_under_way: None,
             open_wait: None,
+            open_asked_at: None,
         }
     }
 
@@ -989,6 +999,8 @@ impl RingRun {
                 .map_err(|_| corrupt("a message that is owed"))?,
             sent_at: self.sent_at.clone(),
             outcome_sent: self.outcome_sent,
+            // Only an open ring asks again: once it is over, an older agent may have the file.
+            open_asked_at: self.open_asked_at.filter(|_| self.state == RingState::Open),
         };
         serde_json::to_string(&record).map_err(|e| StoreError::Corrupt(e.to_string()))
     }
@@ -1081,6 +1093,7 @@ impl RingRun {
             held: HeldChannels::default(),
             open_under_way: None,
             open_wait: None,
+            open_asked_at: record.open_asked_at,
         })
     }
 
@@ -1460,15 +1473,30 @@ impl RingRun {
         )])
     }
 
+    /// [`Self::step`] for a test that keeps nothing.
+    #[cfg(test)]
+    pub(crate) async fn tick(
+        &mut self,
+        backend: &dyn LightningBackend,
+        now: u64,
+    ) -> Result<Vec<Message>, RingRunError> {
+        self.step(backend, now, &|_| Ok(())).await
+    }
+
     /// Looks at our node, at `now`. After our commit, in a ring with a bond: pays the bond
     /// invoice that passed our checks. While the ring is open and its window has not ended:
     /// opens our channel to the next member once and reports it; and confirms the channel
     /// reported to us once our node shows it as the ring describes. After a ring that ended
     /// with a bond owed to us: claims it.
-    pub async fn tick(
+    ///
+    /// `keep` puts the run on disk. The caller does that too with what a step gives back; a step
+    /// calls it where the run must be there before the node is asked, or after an answer that
+    /// ends the step as an error.
+    pub async fn step(
         &mut self,
         backend: &dyn LightningBackend,
         now: u64,
+        keep: &Keep<'_, RingRun>,
     ) -> Result<Vec<Message>, RingRunError> {
         let started = std::time::Instant::now();
         if let Some(last) = self.last_look.replace(now) {
@@ -1502,6 +1530,7 @@ impl RingRun {
             // The wait (below) counts from the first look, even one whose node did not answer.
             let seen_open = *self.open_seen_at.get_or_insert(now);
             let next_node = next.to_string();
+            let may_open = may_still_open(self.open_asked_at, backend, &next_node, now).await;
             let (channels, already, other_opening) =
                 self.own_channel(backend, &next_node, capacity).await?;
             // In a ring of two, the next member is also the previous one, and both opening at once
@@ -1538,11 +1567,19 @@ impl RingRun {
                 // Nor again right after a refusal (#140). The look above comes first all the
                 // same: an open that came back as an error may have funded the channel.
                 None if self.open_wait.is_some_and(|(until, _)| now < until) => None,
+                // Nor while our node may still open the one it was asked for (#154).
+                None if may_open => None,
                 None => {
                     let address = ring
                         .position(&next)
                         .and_then(|position| roster.seats.get(position))
                         .and_then(|seat| seat.node_address.clone());
+                    self.open_asked_at = Some(now);
+                    if let Err(e) = keep(self) {
+                        // Nothing was asked.
+                        self.open_asked_at = None;
+                        return Err(RingRunError::Store(e));
+                    }
                     // Kept until the next look if the open comes back as an error: it may have
                     // funded the channel all the same (an answer lost) (#124).
                     self.open_under_way = Some(self.held.opening(&next_node));
@@ -1564,6 +1601,16 @@ impl RingRun {
                             let failed = self.open_wait.map_or(0, |(_, n)| n).saturating_add(1);
                             let wait = open_retry_secs(failed, ring.terms.open_window_secs);
                             self.open_wait = Some((failed_at.saturating_add(wait), failed));
+                            if matches!(e, BackendError::MayOpen(_)) {
+                                self.open_asked_at = Some(failed_at);
+                                // Not saved, the time from before the open is on disk still. The
+                                // step ends with what the node said: `link` saves the run again,
+                                // and tells of both if it cannot.
+                                let _ = keep(self);
+                            } else {
+                                self.open_asked_at = None;
+                                keep(self).map_err(RingRunError::Store)?;
+                            }
                             return Err(e.into());
                         }
                     };
@@ -1575,6 +1622,7 @@ impl RingRun {
             };
             match outpoint {
                 Some(outpoint) => {
+                    self.open_asked_at = None;
                     self.out_outpoint = Some(outpoint.clone());
                     out.push(ring_wire::edge_opened(order_id, &ring, &outpoint)?);
                 }
@@ -1583,8 +1631,12 @@ impl RingRun {
             }
         } else {
             // The window is over, or the channel opened: no look for it comes any more, and an
-            // open of ours not settled yet holds nothing back (#124).
+            // open of ours not settled yet holds nothing back (#124), and is not asked for again.
             self.open_under_way = None;
+            if self.open_asked_at.take().is_some() {
+                // On disk now: a look further down that fails ends the step unsaved.
+                keep(self).map_err(RingRunError::Store)?;
+            }
             if self.waiting_on.as_deref() == Some(OTHER_OPENS_FIRST) {
                 // Nor does the wait.
                 self.waiting_on = None;

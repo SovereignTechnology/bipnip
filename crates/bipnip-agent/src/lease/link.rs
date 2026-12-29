@@ -613,7 +613,8 @@ pub async fn step_seller(
     if link.read_complete() && run.expire_unanswered(now) {
         store.save_seller(run)?;
     }
-    match run.tick(backend, now).await {
+    match run.step(backend, now, &|run| store.save_seller(run)).await {
+        Err(RunError::Store(e)) => return Err(e),
         Ok(outgoing) => {
             store.save_seller(run)?;
             if !send_all(link, &outgoing, &mut report).await {

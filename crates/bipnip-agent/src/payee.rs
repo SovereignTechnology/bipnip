@@ -574,6 +574,16 @@ impl LightningBackend for PayeeCheck<'_> {
         self.inner.open_channel(req).await
     }
 
+    // Forwarded, not left to the trait's default: a run would never open again on a node that
+    // gives an unanswered open up (#154).
+    async fn may_still_open(
+        &self,
+        remote_pubkey: &str,
+        ago: std::time::Duration,
+    ) -> Result<bool, BackendError> {
+        self.inner.may_still_open(remote_pubkey, ago).await
+    }
+
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
         self.inner.channels_with(remote_pubkey).await
     }
@@ -1077,6 +1087,13 @@ mod tests {
         let state = check(NOW).pay_invoice(&invoices[0], 10, 5).await;
         assert!(matches!(state, Ok(PaymentState::Succeeded { .. })));
         assert_eq!(payments(&ours), 1);
+        // What the node says of an open it did not answer passes through (#154).
+        let ends_after = Some(std::time::Duration::from_secs(7));
+        ours.world.lock().expect("world").open_ends_after = ends_after;
+        for (ago, may) in [(6, true), (7, false)] {
+            let ago = std::time::Duration::from_secs(ago);
+            assert_eq!(check(NOW).may_still_open(&theirs.id(), ago).await, Ok(may));
+        }
 
         // The owner lost the key as well, and publishes the revocation under another.
         publish(Action::Revoke, &key, &stranger, NOW - 30).await;

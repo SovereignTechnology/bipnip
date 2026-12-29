@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::config::Repeats;
 use crate::held::HeldChannels;
+use crate::lease::store::StoreError;
 use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
 use crate::lease_wire;
 use crate::ring::run::{
@@ -1386,7 +1387,6 @@ async fn ring_messages_travel_sealed_and_only_the_instance_is_heard() {
 async fn ring_runs_are_stored_owner_only_and_refused_when_opened_up() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    use crate::lease::store::StoreError;
     use crate::ring::store::RingStore;
     use crate::secretfile::SecretFileError;
 
@@ -3833,6 +3833,232 @@ async fn a_member_goes_on_asking_a_node_that_refuses_until_close_to_the_end_of_t
     assert_eq!(longest(3_600), 120);
     assert_eq!(longest(6 * 3_600), 600);
     assert_eq!(longest(14 * 86_400), 600);
+}
+
+/// A run's file as it was put on disk last, and how often the node had been asked for a channel
+/// each time.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<(u32, String)>>);
+
+impl Kept {
+    fn note(&self, asked: u32, run: &RingRun) -> Result<(), StoreError> {
+        let mut kept = self.0.lock().expect("kept");
+        kept.push((asked, run.to_json()?));
+        Ok(())
+    }
+
+    fn all(&self) -> Vec<(u32, String)> {
+        self.0.lock().expect("kept").clone()
+    }
+}
+
+#[tokio::test]
+async fn a_member_asks_for_no_second_channel_while_its_node_may_still_open_the_first() {
+    // #154: the next member's node takes the connection and says nothing. Our node goes on with
+    // the open for a while after we stopped waiting. Asked again meanwhile, it would open a second
+    // channel, and a third, all of which the other node can then take.
+    for ends_after in [Some(1_800), None] {
+        let table = Table::new(3);
+        let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+        let node = &table.members[1].node;
+        {
+            let mut world = table.world.lock().expect("world");
+            world.unanswered_opens = u32::MAX;
+            world.open_ends_after = ends_after.map(std::time::Duration::from_secs);
+        }
+        let asked = || table.world.lock().expect("world").opens_asked;
+        let start = NOW + 10;
+        let kept = Kept::default();
+        let keep = |run: &RingRun| kept.note(asked(), run);
+        assert!(runs[1].step(node, start, &keep).await.is_err(), "no answer");
+        assert_eq!(asked(), 1);
+        // On disk before the node was asked. Taken up again from there, as after a stop while it
+        // was, the run does not know what came of it either.
+        let kept = kept.all();
+        let (0, before) = &kept[0] else {
+            panic!("asked before it was kept");
+        };
+        assert_eq!((kept.len(), kept[1].0), (2, 1), "and once more after");
+        let mut stopped = RingRun::from_json(before).expect("run");
+        assert!(
+            stopped
+                .tick(node, start + 600)
+                .await
+                .expect("tick")
+                .is_empty()
+        );
+        let mut resumed = RingRun::from_json(&runs[1].to_json().expect("json")).expect("run");
+        let end = ends_after.map_or(ring.window_ends_at(), |after| start + after);
+        for now in (start + 1..end).step_by(97).chain([end - 1]) {
+            assert!(runs[1].tick(node, now).await.expect("tick").is_empty());
+            assert!(resumed.tick(node, now).await.expect("tick").is_empty());
+        }
+        assert_eq!(asked(), 1, "{ends_after:?}");
+        if ends_after.is_some() {
+            // The node has given it up by now.
+            table.world.lock().expect("world").unanswered_opens = 0;
+            assert_eq!(resumed.tick(node, end + 1).await.expect("tick").len(), 1);
+            assert_eq!((asked(), table.channels().len()), (2, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_member_stopped_while_its_node_is_asked_is_stored_as_such() {
+    // #154: the step never ends, and the file must know of the open all the same.
+    use nostr_sdk::local_relay::MockRelay;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-154-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let member = &table.members[1];
+    let relay = MockRelay::run().await.expect("relay");
+    let relays = vec![relay.url().await.to_string()];
+    let (identity, trade) = (member.identity.clone(), member.trade.clone());
+    let mut link = Link::connect(&relays, identity, trade, table.instance.public_key(), 0, 0)
+        .await
+        .expect("link");
+    table.world.lock().expect("world").silent_opens = true;
+    let asked = || table.world.lock().expect("world").opens_asked;
+    tokio::select! {
+        ended = step(&mut runs[1], &mut link, &member.node, &store, NOW + 10) => {
+            panic!("the step ended: {:?}", ended.map(|report| report.problems))
+        }
+        () = async {
+            while asked() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    // The agent stops there: what goes on is what the file says.
+    drop(runs);
+    table.world.lock().expect("world").silent_opens = false;
+    let mut stored = store.load().expect("load").runs.remove(0);
+    let report = step(&mut stored, &mut link, &member.node, &store, NOW + 700)
+        .await
+        .expect("step");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(asked(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_member_finds_the_channel_that_opens_after_all() {
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let node = &table.members[1].node;
+    table.world.lock().expect("world").lose_open_answers = 1;
+    assert!(runs[1].tick(node, NOW + 10).await.is_err(), "lost");
+    table.world.lock().expect("world").hide_channel_lists = 1;
+    assert!(
+        runs[1]
+            .tick(node, NOW + 2_000)
+            .await
+            .expect("tick")
+            .is_empty()
+    );
+    assert_eq!(
+        runs[1].tick(node, NOW + 2_001).await.expect("tick").len(),
+        1
+    );
+    assert_eq!(table.channels().len(), 1, "opened once");
+    let json = runs[1].to_json().expect("json");
+    assert!(!json.contains("open_asked_at"), "settled: {json}");
+}
+
+/// An older agent refuses a file that says that an open may still go through (#154). Once the ring's
+/// window is over, or the ring itself, none is asked for again: that agent can have it back.
+#[tokio::test]
+async fn a_ring_that_asks_for_no_channel_any_more_leaves_no_mark_of_an_open() {
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let marked = |run: &RingRun| run.to_json().expect("json").contains("open_asked_at");
+    for i in [0, 1] {
+        table.world.lock().expect("world").unanswered_opens = 1;
+        let asked = runs[i].tick(&table.members[i].node, NOW + 10).await;
+        assert!(asked.is_err() && marked(&runs[i]), "no answer");
+    }
+    let closed = RingIncoming::Closed {
+        order_id: table.order_id,
+        closed: RingClosed {
+            ring_id: ring.id(),
+            verified: vec![],
+            slashed: vec![],
+        },
+    };
+    table
+        .deliver(&mut runs[0], 0, closed)
+        .await
+        .expect("closed");
+    assert!(runs[0].ended() && !marked(&runs[0]));
+
+    let node = &table.members[1].node;
+    let last = ring.window_ends_at() - 1;
+    assert!(runs[1].tick(node, last).await.expect("tick").is_empty());
+    assert!(marked(&runs[1]));
+    // On disk too, although the step then ends in an error: the node does not show the channel that
+    // the member before it reported.
+    let outpoint = table.channel(0, 1, ring.terms.capacity_sat).await;
+    let report = table.edge_report(&ring, &outpoint);
+    table
+        .deliver(&mut runs[1], 1, report)
+        .await
+        .expect("report");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    let kept = Kept::default();
+    let keep = |run: &RingRun| kept.note(0, run);
+    let looked = runs[1].step(node, last + 1, &keep).await;
+    assert!(matches!(looked, Err(RingRunError::Node(_))), "{looked:?}");
+    let kept = kept.all();
+    let (_, stored) = kept.last().expect("kept");
+    assert!(!stored.contains("open_asked_at"), "{stored}");
+    assert!(!runs[1].ended() && !marked(&runs[1]));
+}
+
+#[tokio::test]
+async fn an_open_that_was_refused_or_cannot_be_kept_leaves_nothing_to_wait_for() {
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    let node = &table.members[1].node;
+    let asked = || table.world.lock().expect("world").opens_asked;
+    // Not on disk, not asked.
+    let full = |_: &RingRun| Err(StoreError::Corrupt("the disk is full".into()));
+    let failed = runs[1].step(node, NOW + 10, &full).await;
+    assert!(matches!(failed, Err(RingRunError::Store(_))), "{failed:?}");
+    assert_eq!(asked(), 0);
+    // Refused: the disk says so too, and a run taken up again from it asks at once.
+    table.world.lock().expect("world").refuse_opens = 1;
+    let kept = Kept::default();
+    let keep = |run: &RingRun| kept.note(asked(), run);
+    let refused = runs[1].step(node, NOW + 11, &keep).await;
+    assert!(matches!(refused, Err(RingRunError::Node(_))), "{refused:?}");
+    let kept = kept.all();
+    let (1, last) = kept.last().expect("kept") else {
+        panic!("the refusal is not kept");
+    };
+    let mut resumed = RingRun::from_json(last).expect("run");
+    assert_eq!(resumed.tick(node, NOW + 12).await.expect("tick").len(), 1);
+    assert_eq!(table.channels().len(), 1);
+}
+
+#[tokio::test]
+async fn a_disk_that_fails_after_an_unanswered_open_does_not_end_the_members_run() {
+    let table = Table::new(3);
+    let (mut runs, _ring) = table.opened(&[0, 1, 2]).await;
+    table.world.lock().expect("world").unanswered_opens = 1;
+    let asked = || table.world.lock().expect("world").opens_asked;
+    let keep = |_: &RingRun| match asked() {
+        0 => Ok(()),
+        _ => Err(StoreError::Corrupt("the disk is full".into())),
+    };
+    let answer = runs[1].step(&table.members[1].node, NOW + 10, &keep).await;
+    assert!(matches!(answer, Err(RingRunError::Node(_))), "{answer:?}");
 }
 
 #[tokio::test]

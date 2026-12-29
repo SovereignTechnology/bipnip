@@ -39,6 +39,11 @@ pub enum BackendError {
     Undecided(String),
     /// This backend cannot do this at all (for example, hold invoices on CLN without the plugin).
     Unsupported(&'static str),
+    /// Only from [`LightningBackend::open_channel`]: the node was asked for the channel, and what
+    /// came of it is not known. It may have opened it, or still do so, until
+    /// [`LightningBackend::may_still_open`] says no. Asked again before that, it may open two
+    /// (#154).
+    MayOpen(String),
 }
 
 impl std::fmt::Display for BackendError {
@@ -48,6 +53,12 @@ impl std::fmt::Display for BackendError {
             BackendError::Rejected(e) => write!(f, "lightning node rejected the request: {e}"),
             BackendError::Undecided(e) => write!(f, "lightning node cannot tell yet: {e}"),
             BackendError::Unsupported(what) => write!(f, "not supported by this backend: {what}"),
+            BackendError::MayOpen(e) => {
+                write!(
+                    f,
+                    "the lightning node may have opened the channel, or still open it: {e}"
+                )
+            }
         }
     }
 }
@@ -64,6 +75,15 @@ impl BackendError {
         match self {
             BackendError::Unavailable(m) => BackendError::Unavailable(after(m)),
             BackendError::Rejected(m) => BackendError::Rejected(after(m)),
+            other => other,
+        }
+    }
+
+    /// The same error from a node that had been asked to open a channel: without an answer, that
+    /// may still happen.
+    pub fn after_open(self) -> Self {
+        match self {
+            BackendError::Unavailable(m) => BackendError::MayOpen(m),
             other => other,
         }
     }
@@ -364,7 +384,24 @@ pub trait LightningBackend: Send + Sync {
     }
 
     /// Opens a channel from the node's own wallet; returns the funding outpoint once broadcast.
+    /// [`BackendError::MayOpen`] when the node was asked and did not say what came of it; after any
+    /// other error it opens nothing more, and lists what it may have opened by then.
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError>;
+
+    /// Whether the node may still go through with an open to `remote_pubkey` that it was asked for
+    /// `ago` ago, if nobody heard what came of it ([`BackendError::MayOpen`], or a caller that
+    /// stopped). While it may, a caller asks for no other channel in its place. To be asked before
+    /// a look at [`LightningBackend::channels_with`]: an open that is over by now and funded the
+    /// channel is on that list. A backend that wraps another passes this on; one that cannot tell
+    /// keeps this answer.
+    async fn may_still_open(
+        &self,
+        remote_pubkey: &str,
+        ago: Duration,
+    ) -> Result<bool, BackendError> {
+        let _ = (remote_pubkey, ago);
+        Ok(true)
+    }
 
     /// Pending and open channels with `remote_pubkey`. A channel that is closing is not here,
     /// once the node knows it is ([`LightningBackend::close_lag_blocks`]).

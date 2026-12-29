@@ -23,6 +23,7 @@ use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
     SellerConfig, SellerRun, SellerState, TakeRequest,
 };
+use crate::lease::store::StoreError;
 use crate::lease::watch::Ending;
 use crate::lease::{
     DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
@@ -1071,6 +1072,304 @@ async fn a_refused_open_is_tried_again_after_a_growing_wait() {
     // The next try goes through.
     let report = seller.tick(node, NOW + 210).await.expect("tick");
     assert_eq!((seller.state(), report.len()), (SellerState::Opened, 1));
+}
+
+#[tokio::test]
+async fn a_seller_asks_for_no_second_channel_while_its_node_may_still_open_the_first() {
+    // #154, as for a ring's member: the buyer's node takes the connection and says nothing.
+    for ends_after in [Some(1_800), None] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = stage.world.lock().expect("world");
+            world.unanswered_opens = u32::MAX;
+            world.open_ends_after = ends_after.map(std::time::Duration::from_secs);
+        }
+        let asked = || stage.world.lock().expect("world").opens_asked;
+        // On disk before the node is asked: once it is not, nothing is asked.
+        let full = |_: &SellerRun| Err(StoreError::Corrupt("the disk is full".into()));
+        let failed = seller.step(node, NOW, &full).await;
+        assert!(matches!(failed, Err(RunError::Store(_))), "{failed:?}");
+        assert_eq!(asked(), 0);
+        let kept = std::sync::Mutex::new(Vec::new());
+        let keep = |run: &SellerRun| {
+            kept.lock().expect("kept").push((asked(), run.to_json()?));
+            Ok(())
+        };
+        assert!(seller.step(node, NOW, &keep).await.is_err(), "no answer");
+        assert_eq!(asked(), 1);
+        let kept = kept.lock().expect("kept").clone();
+        assert_eq!(kept[0].0, 0, "kept before the node was asked");
+        assert_eq!((kept.len(), kept[1].0), (2, 1), "and once more after");
+        let mut stopped = SellerRun::from_json(&kept[0].1).expect("run");
+        let end = NOW + ends_after.unwrap_or(7 * 86_400);
+        for now in (NOW + 1..end).step_by(601).chain([end - 1]) {
+            assert!(seller.tick(node, now).await.expect("tick").is_empty());
+            assert!(stopped.tick(node, now).await.expect("tick").is_empty());
+        }
+        assert_eq!((asked(), seller.state()), (1, SellerState::Opening));
+        if ends_after.is_some() {
+            stage.world.lock().expect("world").unanswered_opens = 0;
+            assert_eq!(stopped.tick(node, end + 1).await.expect("tick").len(), 1);
+            assert_eq!((asked(), stage.channels()), (2, 1));
+        }
+    }
+}
+
+/// An instance that ends the lease while our node may still open the channel (#154): the buyer does
+/// not get its payment back beside a channel.
+#[tokio::test]
+async fn a_cancel_waits_while_the_node_may_still_open_the_channel() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        NoneComes,
+        ItOpens,
+        TheLockRunsOut,
+        ThePaymentIsBack,
+    }
+    for then in [
+        Then::NoneComes,
+        Then::ItOpens,
+        Then::TheLockRunsOut,
+        Then::ThePaymentIsBack,
+    ] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = stage.world.lock().expect("world");
+            world.open_ends_after = Some(std::time::Duration::from_secs(1_800));
+            if then == Then::ItOpens {
+                world.lose_open_answers = 1;
+            } else {
+                world.unanswered_opens = 1;
+            }
+        }
+        assert!(seller.tick(node, NOW).await.is_err(), "no answer");
+        // The channel, if there is one, is not on the node's list yet.
+        stage.world.lock().expect("world").hide_channel_lists = 1;
+        let out = stage.to_seller(&mut seller, &stage.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Opening, "{then:?}");
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+
+        // Stopped and taken up again, it still knows.
+        let marked = |seller: &SellerRun| {
+            let json = seller.to_json().expect("json");
+            json.contains("open_asked_at")
+        };
+        assert!(marked(&seller), "{then:?}");
+        let mut seller = SellerRun::from_json(&seller.to_json().expect("json")).expect("run");
+        if then == Then::TheLockRunsOut {
+            stage.lock_expires_at(&buyer, 1_000);
+            stage.at_height(1_000);
+        }
+        if then == Then::ThePaymentIsBack {
+            let hash = &buyer.contract().payment_hash;
+            node.cancel_hold_invoice(hash).await.expect("given back");
+        }
+        assert!(
+            seller
+                .tick(node, NOW + 1_799)
+                .await
+                .expect("tick")
+                .is_empty()
+        );
+        let (state, hold) = match then {
+            Then::NoneComes | Then::ItOpens => (SellerState::Opening, HoldState::Accepted),
+            Then::TheLockRunsOut | Then::ThePaymentIsBack => {
+                (SellerState::Canceled, HoldState::Canceled)
+            }
+        };
+        assert_eq!(seller.state(), state);
+        assert_eq!(stage.hold_state(&buyer).await, hold, "{then:?}");
+        assert!(
+            seller
+                .tick(node, NOW + 1_800)
+                .await
+                .expect("tick")
+                .is_empty()
+        );
+        let (state, hold) = match then {
+            Then::ItOpens => (SellerState::Opened, HoldState::Accepted),
+            _ => (SellerState::Canceled, HoldState::Canceled),
+        };
+        assert_eq!(seller.state(), state);
+        assert_eq!(stage.hold_state(&buyer).await, hold, "{then:?}");
+        // An older agent, which knows no such mark, can have it back.
+        assert!(!marked(&seller), "{then:?}");
+        assert_eq!(stage.world.lock().expect("world").opens_asked, 1);
+        assert_eq!(stage.channels(), usize::from(then == Then::ItOpens));
+    }
+}
+
+/// The instance cancels while our node cannot tell whether it has the channel: another run's open
+/// to the buyer is under way, or it lists none. No channel is opened for that lease any more, and
+/// the buyer has its payment back once our node can tell (#154).
+#[tokio::test]
+async fn a_cancel_is_kept_although_the_node_cannot_tell_what_was_opened() {
+    for other_opens in [true, false] {
+        let stage = Stage::new();
+        let held = HeldChannels::default();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        seller.set_held(held.clone());
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Opening);
+
+        let other = other_opens.then(|| held.opening(&stage.buyer_node.id()));
+        stage.world.lock().expect("world").fail_channel_lists = u32::from(!other_opens);
+        let _ = stage.to_seller(&mut seller, &stage.canceled()).await;
+        let _ = seller.tick(node, NOW).await;
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+        drop(other);
+        assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
+        assert_eq!(stage.world.lock().expect("world").opens_asked, 0);
+        assert_eq!(seller.state(), SellerState::Canceled);
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Canceled);
+    }
+}
+
+/// Two leases of one capacity to one buyer, and neither open is answered (#154). One is canceled,
+/// then a channel shows up: it goes to the one that is paid for it, whoever looks first.
+#[tokio::test]
+async fn a_canceled_lease_leaves_the_channel_to_the_one_that_is_paid_for_it() {
+    for looked in [true, false] {
+        let first = Stage::new();
+        let second = first.beside();
+        let held = HeldChannels::default();
+        let (mut one, mut one_buyer, one_invoice) = first.taken().await;
+        let (mut two, mut two_buyer, two_invoice) = second.taken().await;
+        one.set_held(held.clone());
+        two.set_held(held.clone());
+        let invoiced = first.to_buyer(&mut one_buyer, &one_invoice).await;
+        invoiced.expect("invoice");
+        let invoiced = second.to_buyer(&mut two_buyer, &two_invoice).await;
+        invoiced.expect("invoice");
+        let node = &first.seller_node;
+        assert!(one.tick(node, NOW).await.expect("tick").is_empty());
+        assert!(two.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = first.world.lock().expect("world");
+            world.open_ends_after = Some(std::time::Duration::from_secs(1_800));
+            world.unanswered_opens = 1;
+        }
+        assert!(one.tick(node, NOW).await.is_err(), "no answer");
+        if looked {
+            assert!(one.tick(node, NOW).await.expect("tick").is_empty());
+        }
+        let out = first.to_seller(&mut one, &first.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        // Stopped and taken up again, it keeps nobody off the buyer's node.
+        let stored = one.to_json().expect("json");
+        drop(one);
+        let mut one = SellerRun::from_json(&stored).expect("run");
+        one.take_up_held(held.clone());
+        assert!(!held.opening_to(&first.buyer_node.id()));
+
+        {
+            let mut world = first.world.lock().expect("world");
+            world.lose_open_answers = 1;
+            world.hide_channel_lists = 0;
+        }
+        assert!(two.tick(node, NOW + 1).await.is_err(), "lost");
+        first.world.lock().expect("world").hide_channel_lists = 1;
+        assert!(two.tick(node, NOW + 1).await.expect("tick").is_empty());
+
+        // The channel shows up. The canceled one looks first, and is canceled a second time.
+        assert!(one.tick(node, NOW + 2).await.expect("tick").is_empty());
+        let out = first.to_seller(&mut one, &first.canceled()).await;
+        assert!(out.expect("canceled").is_empty());
+        assert_eq!(one.state(), SellerState::Opening);
+        to_instance(two.tick(node, NOW + 2).await.expect("tick"));
+        assert_eq!(two.state(), SellerState::Opened);
+
+        assert!(one.tick(node, NOW + 1_800).await.expect("tick").is_empty());
+        assert_eq!(one.state(), SellerState::Canceled);
+        assert_eq!(first.hold_state(&one_buyer).await, HoldState::Canceled);
+        assert_eq!(second.hold_state(&two_buyer).await, HoldState::Accepted);
+        assert_eq!(first.channels(), 1);
+    }
+}
+
+/// A node that does not list its channels, whether or not the instance has canceled the lease: the
+/// buyer's payment still goes back before its lock runs out.
+#[tokio::test]
+async fn a_payment_goes_back_in_time_although_the_node_lists_no_channels() {
+    for canceled in [false, true] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        stage.world.lock().expect("world").unanswered_opens = 1;
+        assert!(seller.tick(node, NOW).await.is_err(), "no answer");
+        if canceled {
+            let out = stage.to_seller(&mut seller, &stage.canceled()).await;
+            assert!(out.expect("canceled").is_empty());
+        }
+        stage.world.lock().expect("world").fail_channel_lists = u32::MAX;
+        let expiry = 400;
+        stage.lock_expires_at(&buyer, expiry);
+        stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+        let _ = seller.tick(node, NOW + 1).await;
+        assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
+
+        stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+        assert!(seller.tick(node, NOW + 2).await.is_err(), "still said");
+        let hold = stage.hold_state(&buyer).await;
+        assert_eq!(hold, HoldState::Canceled, "canceled: {canceled}");
+        assert_eq!(seller.state(), SellerState::Opening);
+
+        // The look that can tell ends the run.
+        stage.world.lock().expect("world").fail_channel_lists = 0;
+        assert!(seller.tick(node, NOW + 3).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Canceled);
+    }
+}
+
+#[tokio::test]
+async fn a_disk_that_fails_after_an_unanswered_open_does_not_end_the_run() {
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.world.lock().expect("world").unanswered_opens = 1;
+    let asked = || stage.world.lock().expect("world").opens_asked;
+    let keep = |_: &SellerRun| match asked() {
+        0 => Ok(()),
+        _ => Err(StoreError::Corrupt("the disk is full".into())),
+    };
+    let answer = seller.step(node, NOW, &keep).await;
+    assert!(matches!(answer, Err(RunError::Step(_))), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_seller_whose_open_was_refused_keeps_that_too() {
+    let stage = Stage::new();
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let node = &stage.seller_node;
+    assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+    stage.world.lock().expect("world").refuse_opens = 1;
+    let kept = std::sync::Mutex::new(String::new());
+    let keep = |run: &SellerRun| {
+        *kept.lock().expect("kept") = run.to_json()?;
+        Ok(())
+    };
+    assert!(seller.step(node, NOW, &keep).await.is_err(), "refused");
+    let last = kept.lock().expect("kept").clone();
+    let mut resumed = SellerRun::from_json(&last).expect("run");
+    assert_eq!(resumed.tick(node, NOW + 1).await.expect("tick").len(), 1);
+    assert_eq!(stage.channels(), 1);
 }
 
 /// The first moment at or after `from` when the run sends again, looked for up to two days on.

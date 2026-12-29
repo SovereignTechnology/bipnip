@@ -13,6 +13,10 @@
 //! Everything else is required, and a backend that does offer hold invoices must pass every hold
 //! step.
 //!
+//! With `FREEZE_B` set (the pid of B's node, which must answer pings while that process is stopped,
+//! as Core Lightning does), the run is another one: only what A says of an open in the middle of
+//! which B stops, and goes on later.
+//!
 //! With `CLOSE` set (a command that closes, from A's side, the channel whose funding outpoint is
 //! its first argument; the second is B's node key), the run also opens a second, small channel,
 //! closes it, and checks that both ends know it closed and by whom.
@@ -388,10 +392,56 @@ async fn close_steps(
     }
 }
 
+/// B stops in the middle of A's open, and goes on later (#154): A's node may open the channel for as
+/// long as `may_still_open` says so, and then does.
+async fn frozen(a: &dyn LightningBackend, b: &dyn LightningBackend, pid: &str) {
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, pid]).status();
+        assert!(sent.is_ok_and(|status| status.success()), "kill {name}");
+    };
+    let long_ago = Duration::from_secs(86_400);
+    let b_key = b.node_info().await.expect("info b").node_pubkey;
+    a.connect(&b_key, &env("B_P2P")).await.expect("connect");
+    assert_eq!(a.may_still_open(&b_key, long_ago).await, Ok(false));
+
+    step("open_channel to a node that has stopped: no answer");
+    signal("-STOP");
+    let asked = Instant::now();
+    let answer = a
+        .open_channel(&OpenRequest {
+            remote_pubkey: b_key.clone(),
+            remote_addr: None,
+            capacity_sat: 200_000,
+            announce: true,
+            feerate_sat_vb: 2,
+        })
+        .await;
+    println!("  answered after {:?}: {answer:?}", asked.elapsed());
+    let may = a.may_still_open(&b_key, long_ago).await;
+    let listed = a.channels_with(&b_key).await;
+    signal("-CONT");
+    assert!(
+        matches!(answer, Err(BackendError::MayOpen(_))),
+        "{answer:?}"
+    );
+    assert_eq!((may, listed), (Ok(true), Ok(Vec::new())));
+
+    step("the other node goes on, and the channel nobody waits for any more is opened");
+    until("the channel on A", 60, || async {
+        a.channels_with(&b_key).await.is_ok_and(|c| c.len() == 1)
+    })
+    .await;
+    assert_eq!(a.may_still_open(&b_key, long_ago).await, Ok(false));
+    println!("CONFORMANCE PASS: an open that went on without us");
+}
+
 #[tokio::main]
 async fn main() {
     let (a, b) = (node("A").await, node("B").await);
     let (a, b) = (a.as_ref(), b.as_ref());
+    if let Ok(pid) = std::env::var("FREEZE_B") {
+        return frozen(a, b, &pid).await;
+    }
     let hashes: Vec<(String, String)> = env("HASHES")
         .split(',')
         .map(|p| {
