@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bipnip_ln::LightningBackend;
 use mostro_core::lease_message::LeaseOffer;
-use mostro_core::node_binding::{Action, latest_for_node};
+use mostro_core::node_binding::Action;
 use mostro_core::rules::Rules;
 use nostr_sdk::prelude::PublicKey;
 use serde::Serialize;
@@ -358,12 +358,12 @@ pub async fn prepare_take(
         ));
     }
     let seller_node = order.seller_node.to_string();
-    let statements = relay::fetch_statements(&seller_node, &config.relays)
+    let decides = relay::fetch_statement(&seller_node, &config.relays)
         .await
         .map_err(|e| format!("cannot tell who runs the seller's node: {e}"))?;
-    let seller_key = match latest_for_node(&order.seller_node, statements.iter(), now) {
-        Some(s) if s.statement.action == Action::Bind && s.statement.network == config.network => {
-            PublicKey::from_hex(&s.statement.nostr_pubkey).map_err(|e| e.to_string())?
+    let seller_key = match decides.map(|signed| signed.statement) {
+        Some(s) if s.action == Action::Bind && s.network == config.network => {
+            PublicKey::from_hex(&s.nostr_pubkey).map_err(|e| e.to_string())?
         }
         _ => return Err("the seller's node has no current binding on the relays".into()),
     };
