@@ -190,6 +190,24 @@ impl Watch {
         }
     }
 
+    /// As [`Watch::look`], for a lease that is not active yet: notes the channel when our node shows
+    /// it open, and nothing otherwise. True unless the look failed or did not find it open.
+    pub async fn note(
+        &mut self,
+        backend: &dyn LightningBackend,
+        peer: &str,
+        outpoint: &str,
+        terms: &LeaseTerms,
+    ) -> bool {
+        let mut seen = self.clone();
+        let looked = seen.look(backend, peer, outpoint, terms).await;
+        let open = looked.is_ok() && seen.gone.is_none() && seen.missing_looks == 0;
+        if open {
+            *self = seen;
+        }
+        open
+    }
+
     /// Looks at our node: notes the channel with `peer` that a lease of these `terms` got at
     /// `outpoint` as open, or as missing with what the node says of its close. A node that keeps no
     /// record of closed channels counts as saying nothing; any other failure is passed on and

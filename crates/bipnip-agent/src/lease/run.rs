@@ -762,11 +762,18 @@ impl SellerRun {
         }))
     }
 
+    /// Where this run's channel is: at the outpoint our node opened it with, or where a splice has
+    /// moved it since.
+    fn outpoint_now(&self) -> Option<&str> {
+        let spliced_to = self.watch.spliced_to.as_deref();
+        spliced_to.or(self.outpoint.as_deref())
+    }
+
     /// True when our node knows this run's channel as closing or closed (#85). A node that cannot
     /// say counts as not knowing: the look at the payment's lock before it must never be held up
     /// by this one.
     async fn channel_closed(&self, lease: &SellerLease, backend: &dyn LightningBackend) -> bool {
-        let Some(outpoint) = self.outpoint.as_deref() else {
+        let Some(outpoint) = self.outpoint_now() else {
             return false;
         };
         matches!(
@@ -1532,10 +1539,19 @@ impl SellerRun {
                 if self.bond_owed {
                     return self.claim_bond(&lease, order_id, backend, now).await;
                 }
+                let buyer = lease.contract().buyer_node.to_string();
+                // A confirmed channel can be spliced, and the buyer decides when we get the
+                // preimage. From here on the channel is known by the id that it keeps, and the
+                // lease by the block that its length counts from.
+                if let Some(outpoint) = &self.outpoint {
+                    let terms = &lease.contract().terms;
+                    if self.watch.note(backend, &buyer, outpoint, terms).await {
+                        self.hold_in(&self.held);
+                    }
+                }
                 // The buyer's node may drop the connection to set a stalled channel up again, and
                 // only we know where to dial (#92).
-                if let Some(outpoint) = self.outpoint.clone() {
-                    let buyer = lease.contract().buyer_node.to_string();
+                if let Some(outpoint) = self.outpoint_now().map(str::to_string) {
                     self.dial
                         .keep(backend, &buyer, self.buyer_addr.as_deref(), &outpoint, now)
                         .await;
