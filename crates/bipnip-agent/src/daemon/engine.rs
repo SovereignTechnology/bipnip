@@ -1761,32 +1761,46 @@ impl Engine {
         }
         let request_id = unix_now();
         let mut sent = true;
+        // A cancel that cannot be saved has not happened: the run on disk still goes on, so the one
+        // here must too, and it can be canceled again.
         match &mut entry.run {
             Run::Seller(run) => {
+                let before = run.state();
                 let out = run
                     .cancel(self.backend.as_ref(), request_id)
                     .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                self.leases.save_seller(run).map_err(internal)?;
+                if let Err(e) = self.leases.save_seller(run) {
+                    run.cancel_not_saved(before);
+                    return Err(internal(e));
+                }
                 for message in &out {
                     sent &= entry.link.send(message).await.is_ok();
                 }
             }
             Run::Buyer(run) => {
+                let before = run.state();
                 let out = run
                     .cancel(self.backend.as_ref(), request_id)
                     .await
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                self.leases.save_buyer(run).map_err(internal)?;
+                if let Err(e) = self.leases.save_buyer(run) {
+                    run.cancel_not_saved(before);
+                    return Err(internal(e));
+                }
                 for message in &out {
                     sent &= entry.link.send(message).await.is_ok();
                 }
             }
             Run::Ring(run) => {
+                let before = run.state();
                 let out = run
                     .cancel(request_id)
                     .map_err(|e| ApiError::refused(e.to_string()))?;
-                self.rings.save(run).map_err(internal)?;
+                if let Err(e) = self.rings.save(run) {
+                    run.cancel_not_saved(before);
+                    return Err(internal(e));
+                }
                 for message in &out {
                     sent &= entry.link.send_to_instance(message).await.is_ok();
                 }

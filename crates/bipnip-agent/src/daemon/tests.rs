@@ -518,6 +518,19 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         assert_eq!(bad["code"], json!("bad-request"));
         let missing = error(&buyer.socket(), "lease.cancel", json!({"run": "buyer-00"})).await;
         assert_eq!(missing["code"], json!("not-found"));
+        // A cancel that cannot be saved has not happened: it can be asked for again, and the lease
+        // goes on after the restart. A directory in the file's place makes the save fail.
+        let run = taken["result"]["run"].as_str().expect("a run").to_string();
+        let file = (buyer.config.leases_dir()).join(format!("{run}.json"));
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).expect("aside");
+        std::fs::create_dir(&file).expect("in its place");
+        for _ in 0..2 {
+            let unsaved = error(&buyer.socket(), "lease.cancel", json!({"run": run})).await;
+            assert_eq!(unsaved["code"], json!("internal"), "{unsaved}");
+        }
+        std::fs::remove_dir(&file).expect("away");
+        std::fs::rename(&aside, &file).expect("back");
     };
     tokio::select! {
         end = seller.run(&world, "seller") => panic!("the seller's daemon ended: {end:?}"),

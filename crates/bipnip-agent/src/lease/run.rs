@@ -1624,6 +1624,12 @@ impl SellerRun {
             order_id, request_id,
         ))])
     }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: SellerState) {
+        self.state = before;
+    }
 }
 
 /// Where the buyer's side stands.
@@ -2159,7 +2165,7 @@ impl BuyerRun {
             // A refusal ends a take the instance never accepted. Once it sent us a bond invoice
             // it did accept it, and a refusal (of a take sent twice, say) changes nothing.
             if self.state == BuyerState::Taking && self.bond.is_none() {
-                self.state = BuyerState::Canceled;
+                self.end_unless_out(backend).await?;
             }
             return Err(RunError::Refused(reason.clone()));
         }
@@ -2308,29 +2314,36 @@ impl BuyerRun {
                 self.state = BuyerState::Active;
                 Ok(Vec::new())
             }
-            (Incoming::Canceled { .. }, BuyerState::Taking) => {
-                self.state = BuyerState::Canceled;
-                Ok(Vec::new())
-            }
-            (Incoming::Canceled { .. }, BuyerState::Paid | BuyerState::Verifying) => {
-                // The lease goes on with the payment that is out, or not at all: when that one
-                // comes back, the lease is over, and nothing is paid again for one canceled. So
-                // also when our node gives an error now.
-                self.upfront_invoice = None;
-                // Our node decides, not the instance: while the payment is still locked at the
-                // seller the lease goes on, and a channel that passes the check is paid for.
-                let standing = if self.state == BuyerState::Paid {
-                    self.unreleased_payment(backend).await?
-                } else {
-                    self.lease.payment_state(backend).await?
-                };
-                if standing != PaymentState::InFlight {
-                    self.state = BuyerState::Canceled;
-                }
+            (
+                Incoming::Canceled { .. },
+                BuyerState::Taking | BuyerState::Paid | BuyerState::Verifying,
+            ) => {
+                self.end_unless_out(backend).await?;
                 Ok(Vec::new())
             }
             _ => Err(RunError::OutOfOrder("the message does not fit this lease")),
         }
+    }
+
+    /// The instance said that the lease is over. Our node decides, not the instance: while the
+    /// payment is still locked at the seller the lease goes on, and a channel that passes the check
+    /// is paid for. When that payment comes back the lease is over, and nothing is paid again for
+    /// one canceled, also when our node gives an error now.
+    async fn end_unless_out(
+        &mut self,
+        backend: &dyn LightningBackend,
+    ) -> Result<(), LeaseStepError> {
+        self.upfront_invoice = None;
+        // A try that ended in an error leaves the lease in `Taking`, and may have gone out. From
+        // `Paid` the payment is only followed, whatever the seller's invoice still says.
+        if self.state == BuyerState::Taking {
+            self.state = BuyerState::Paid;
+        }
+        if self.unreleased_payment(backend).await? != PaymentState::InFlight {
+            self.state = BuyerState::Canceled;
+        }
+        self.waiting_on = None;
+        Ok(())
     }
 
     /// Our node showed a payment of the seller's upfront invoice out: the lease follows it from now
@@ -2352,9 +2365,9 @@ impl BuyerRun {
         Some(expires_at.as_secs().min(latest))
     }
 
-    /// Where the upfront payment stands in `Paid` as the lease is canceled. The preimage has never
-    /// left us by then, and the seller takes no payment for a lease that was canceled: one that our
-    /// node has no record of counts as failed.
+    /// Where the upfront payment stands as the lease is canceled, up to `Verifying`. The preimage
+    /// has never left us by then, and the seller takes no payment for a lease that was canceled: one
+    /// that our node has no record of counts as failed.
     async fn unreleased_payment(
         &self,
         backend: &dyn LightningBackend,
@@ -2478,14 +2491,33 @@ impl BuyerRun {
         }
         // Our node first: the payment can come back while we still wait for the seller's trade
         // key, and then there is nobody left to wait for.
-        match self.lease.payment_state(backend).await? {
-            PaymentState::InFlight => {}
+        let hash = &self.lease.contract().payment_hash;
+        match backend
+            .payment_lookup(hash)
+            .await
+            .map_err(LeaseStepError::from)?
+        {
+            Some(PaymentState::InFlight) => {}
             // The seller gave the payment back, or it timed out: there is nothing to release for.
-            PaymentState::Failed { .. } => {
+            Some(PaymentState::Failed { .. }) => {
                 self.state = BuyerState::Canceled;
                 return Ok(Vec::new());
             }
-            PaymentState::Succeeded { .. } => {
+            // The seller reported a channel for a payment it cannot hold yet. As in `Paid`, one may
+            // still go out until the invoice has expired: after a restart of ours the node may
+            // still be looking for a route for it.
+            None => {
+                let kept = self.upfront_invoice.as_deref();
+                let until = kept.and_then(|bolt11| self.upfront_good_until(bolt11));
+                if until.is_some_and(|at| now < at) {
+                    self.waiting_on = Some("our node has no record of the upfront payment".into());
+                } else {
+                    self.state = BuyerState::Canceled;
+                    self.waiting_on = None;
+                }
+                return Ok(Vec::new());
+            }
+            Some(PaymentState::Succeeded { .. }) => {
                 return Err(RunError::OutOfOrder(
                     "the payment settled before the preimage was released",
                 ));
@@ -2857,8 +2889,9 @@ impl BuyerRun {
     }
 
     /// Backs out before paying, or once our node says that the upfront payment failed: without a
-    /// bond that one is made again until this. After the payment is locked there is nothing for the
-    /// buyer to cancel: the seller gives the payment back, or it times out.
+    /// bond that one is made again until this. Our node is asked each time, also in `Taking`: a try
+    /// that ended in an error may have gone out. After the payment is locked there is nothing for
+    /// the buyer to cancel: the seller gives the payment back, or it times out.
     pub async fn cancel(
         &mut self,
         backend: &dyn LightningBackend,
@@ -2866,12 +2899,12 @@ impl BuyerRun {
     ) -> Result<Vec<Outgoing>, RunError> {
         let nothing_out = match self.state {
             BuyerState::Taking => true,
-            BuyerState::Paid if self.bond_terms.is_none() => matches!(
-                self.unreleased_payment(backend).await?,
-                PaymentState::Failed { .. }
-            ),
+            BuyerState::Paid | BuyerState::Verifying => self.bond_terms.is_none(),
             _ => false,
-        };
+        } && matches!(
+            self.unreleased_payment(backend).await?,
+            PaymentState::Failed { .. }
+        );
         if !nothing_out {
             return Err(RunError::OutOfOrder("nothing to cancel at this point"));
         }
@@ -2881,5 +2914,11 @@ impl BuyerRun {
             self.order_id,
             request_id,
         ))])
+    }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: BuyerState) {
+        self.state = before;
     }
 }

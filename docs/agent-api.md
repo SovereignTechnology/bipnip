@@ -109,8 +109,9 @@ longer listed.
 
 `lease.cancel` ends a buyer's lease until the node has taken on its upfront payment, also when that payment
 failed at once. In a lease without a bond it also works later, while the agent makes a failed payment again:
-once the node says that none is out. It is refused while a payment is out or the node cannot tell yet whether
-it goes out, and in a lease with a bond from the moment the node has the payment.
+once the node says that none is out. The node is asked each time: a cancel is refused while a payment is out,
+while the node cannot tell yet whether it goes out, and while the node does not answer. In a lease with a bond
+it is refused from the moment the node has the payment.
 
 Updating an agent from before a grant noted which payments were seen out, on Core Lightning: stop it only while
 no payment of a lease is being made. It took a payment for out while the node still looked for a route. If none
