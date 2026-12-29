@@ -30,7 +30,9 @@ use super::api::{
     self, ApiError, Call, Code, LeaseOfferParams, LeaseTakeParams, PairApprove, Request,
     RingCreateParams, RingJoinParams,
 };
-use super::policy::{Ask, Grant, Guard, Parked, PolicyStore, Usage, over, seller_reasons};
+use super::policy::{
+    Ask, AskedLease, AskedRing, Grant, Guard, Parked, PolicyStore, Usage, over, seller_reasons,
+};
 use super::reads::Reader;
 use super::session::{self, SessionStore, Signed};
 use crate::binding::make_binding_event;
@@ -274,21 +276,39 @@ impl Run {
             }
             // A buyer pays the lease's whole fee and, where the order asks, locks a bond. A fee
             // that cannot be computed is taken as the largest there is, so it passes no limit.
-            Run::Buyer(run) => Ask {
-                fee_sat: run.contract().terms.total_fee_sat().unwrap_or(u64::MAX),
-                capacity_sat: 0,
-                bond_sat: run.bond_sat(),
-                peer: Some(run.contract().seller_node.to_string()),
-                ..Ask::default()
-            },
+            Run::Buyer(run) => {
+                let terms = &run.contract().terms;
+                Ask {
+                    fee_sat: terms.total_fee_sat().unwrap_or(u64::MAX),
+                    capacity_sat: 0,
+                    bond_sat: run.bond_sat(),
+                    peer: Some(run.contract().seller_node.to_string()),
+                    lease: Some(AskedLease {
+                        duration_blocks: terms.duration_blocks,
+                        min_confirmations: terms.min_confirmations,
+                        upfront_percent: terms.upfront_percent,
+                        announce: terms.announce,
+                    }),
+                    ..Ask::default()
+                }
+            }
             // A ring member opens one channel, paying its funding fee, and, where the ring asks,
             // locks a bond.
-            Run::Ring(run) => Ask {
-                capacity_sat: run.terms().capacity_sat,
-                bond_sat: run.terms().bond_sat,
-                feerate_sat_vb: run.feerate_sat_vb(),
-                ..Ask::default()
-            },
+            Run::Ring(run) => {
+                let terms = run.terms();
+                Ask {
+                    capacity_sat: terms.capacity_sat,
+                    bond_sat: terms.bond_sat,
+                    feerate_sat_vb: run.feerate_sat_vb(),
+                    ring: Some(AskedRing {
+                        slots: run.slots(),
+                        open_window_secs: terms.open_window_secs,
+                        announce: terms.announce,
+                        rules: terms.rules,
+                    }),
+                    ..Ask::default()
+                }
+            }
         }
     }
 }
@@ -497,7 +517,8 @@ struct PageMemory {
     last_start: u64,
 }
 
-/// The most keys the engine remembers at once; a new one beyond that is told to wait.
+/// The most keys the engine remembers at once; a new one beyond that is told to wait, unless it is
+/// a paired page's.
 const MAX_PAGE_MEMORIES: usize = 4096;
 
 /// The daemon's state. See the module's text.
@@ -1046,7 +1067,16 @@ impl Engine {
             memory.asked.retain(|at| *at >= rate_since);
             !memory.seen.is_empty() || !memory.asked.is_empty() || memory.last_start > rate_since
         });
-        if !self.pages.contains_key(&key) && self.pages.len() >= MAX_PAGE_MEMORIES {
+        // Keys cost nothing to make, so strangers can fill the memory at will. A paired page is
+        // remembered beyond it: there are only as many as the operator paired.
+        if !self.pages.contains_key(&key)
+            && self.pages.len() >= MAX_PAGE_MEMORIES
+            && !self
+                .sessions
+                .get(&key)
+                .map_err(internal)?
+                .is_some_and(|session| session.live(now))
+        {
             return Err(ApiError::new(
                 Code::Busy,
                 "too many pages are asking at once; try again in a minute",
@@ -1696,12 +1726,12 @@ impl Engine {
                     return Err(self.park(request, ask, reasons, now, session));
                 }
             }
-            // An approval is for the request as it was shown. If the order now asks for more,
-            // it is a different request.
+            // An approval is for the request as it was shown. If the order now asks for more, or
+            // gives less for it, it is a different request.
             Some(parked) if !ask.within(&parked.ask) => {
                 return Err(ApiError::refused(
                     "what this request would do has changed since it was parked (the order \
-                     asks for more, or names another node); deny it and ask again",
+                     asks for more, has other terms, or names another node); deny it and ask again",
                 ));
             }
             Some(_) => {}
@@ -2075,9 +2105,15 @@ async fn prepare_join(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Mutex};
+
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::Keys;
 
     use super::*;
-    use crate::secretfile::SecretFileError;
+    use crate::daemon::session::{Scope, Session as PageSession};
+    use crate::lease::tests::{Node, World, secret};
+    use crate::secretfile::{self, SecretFileError};
 
     #[test]
     fn a_cancel_that_cannot_be_saved_leaves_memory_and_disk_as_they_were() {
@@ -2118,6 +2154,70 @@ mod tests {
                 stopped,
                 "{fails:?}: {why}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paired_page_is_heard_when_strangers_fill_the_memory() {
+        let relay = MockRelay::run().await.expect("relay");
+        let dir = std::env::temp_dir().join(format!("bipnip-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        secretfile::create_private_dir(&dir).expect("dir");
+        let config = Config::parse(&format!(
+            "network = \"regtest\"\ndata_dir = \"{}\"\nrelays = [\"{}\"]\n",
+            dir.display(),
+            relay.url().await
+        ))
+        .expect("config");
+        let node = Node {
+            world: Arc::new(Mutex::new(World::default())),
+            secret: secret(1),
+            network: "regtest",
+        };
+        let wallet = Wallet::generate().expect("wallet");
+        let mut engine = Engine::start(config, wallet, Box::new(node), Box::new(|_| {}))
+            .await
+            .expect("engine");
+        // The earliest a page is heard after the start.
+        let now = engine.started + session::MAX_AHEAD_SECS;
+        for key in 0..MAX_PAGE_MEMORIES {
+            let memory = PageMemory {
+                asked: vec![now],
+                ..PageMemory::default()
+            };
+            engine.pages.insert(format!("{key:064x}"), memory);
+        }
+        let (paired, ended, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+        for (page, ended_at) in [(&paired, None), (&ended, Some(now))] {
+            engine
+                .sessions
+                .save(&PageSession {
+                    key: page.public_key().to_hex(),
+                    label: "desk".into(),
+                    scope: Scope::Read,
+                    created_at: now,
+                    expires_at: now + 3_600,
+                    ended_at,
+                })
+                .expect("save");
+        }
+        let request = api::parse(r#"{"v":1,"method":"status"}"#).expect("request");
+        let mut heard = |page: &Keys, id: u8| {
+            let signed = Signed {
+                key: page.public_key(),
+                id: EventId::from_byte_array([id; 32]),
+                created_at: now,
+                to: vec![engine.identity],
+            };
+            engine
+                .admit(&signed, &request, now)
+                .map_err(|error| error.code)
+        };
+        assert_eq!(heard(&paired, 1), Ok(()));
+        // It is remembered then as any page is: the same request does not count twice.
+        assert_eq!(heard(&paired, 1), Err(Code::Refused));
+        for page in [&stranger, &ended] {
+            assert_eq!(heard(page, 2), Err(Code::Busy));
         }
     }
 }
