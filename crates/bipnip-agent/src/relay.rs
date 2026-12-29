@@ -1002,16 +1002,15 @@ pub async fn fetch_outcomes(
         .kind(Kind::Custom(KIND_LIQUIDITY_OUTCOME))
         .custom_tags(SingleLetterTag::LOWERCASE_N, nodes.iter().cloned());
     let read = |filter| fetch_paged_within(RELAY_TIMEOUT, client, filter, PAGE_EVENTS, MAX_PAGES);
-    let by_trusted = async {
-        if trusted.is_empty() {
-            return Ok(Paged::default());
-        }
-        read(about.clone().authors(trusted.iter().copied())).await
-    };
-    let (anyones, by_trusted) = tokio::join!(read(about.clone()), by_trusted);
+    if trusted.is_empty() {
+        return read(about).await;
+    }
+    let trusted_filter = about.clone().authors(trusted.iter().copied());
+    let (anyones, by_trusted) = tokio::join!(read(about), read(trusted_filter));
     let mut all = anyones?;
-    // Without it nothing is missing that the first read has not said is missing.
     if let Ok(more) = by_trusted {
+        // A relay can stop part-way through one query even if it finished the other.
+        all.complete &= more.complete;
         let known: HashSet<EventId> = all.events.iter().map(|event| event.id).collect();
         let new = |event: &Event| !known.contains(&event.id);
         all.events.extend(more.events.into_iter().filter(new));
@@ -1480,6 +1479,35 @@ mod tests {
         let unproven = fetch_paged(&client, filter, 10, 3).await.expect("read");
         assert_eq!(unproven.events.len(), 25);
         assert!(!unproven.complete, "a short page is not the end");
+        client.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outcome_completeness_accounts_for_the_trusted_read() {
+        use mostro_core::outcome::KIND_LIQUIDITY_OUTCOME;
+
+        let author = Keys::generate();
+        let nodes = [node_key(1).1.to_string()];
+        let event = EventBuilder::new(Kind::Custom(KIND_LIQUIDITY_OUTCOME), "")
+            .tag(Tag::custom("n", vec![nodes[0].clone()]))
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&author)
+            .expect("sign");
+        let relay = Fake {
+            author_way: Some(Way::BreaksOff),
+            ..Fake::holding(vec![(1_000, event.as_json())])
+        };
+        let client = connected(&[relay.run().await]).await.expect("connect");
+
+        let broad = fetch_outcomes(&client, &nodes, &[]).await.expect("read");
+        assert!(broad.complete);
+        assert_eq!(broad.events, vec![event]);
+
+        let merged = fetch_outcomes(&client, &nodes, &[author.public_key()])
+            .await
+            .expect("read");
+        assert!(!merged.complete);
+        assert_eq!(merged.events, broad.events);
         client.shutdown().await;
     }
 
