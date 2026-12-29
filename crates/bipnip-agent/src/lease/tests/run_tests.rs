@@ -1955,6 +1955,45 @@ async fn a_spliced_channel_runs_its_lease_to_the_end_and_is_billed() {
 }
 
 #[tokio::test]
+async fn a_channel_that_the_buyer_splices_before_it_pays_is_still_the_leased_one() {
+    // The buyer decides when the preimage goes out, and has all that time to splice the channel.
+    for restart in [false, true] {
+        let stage = Stage::new(); // half the fee upfront, 4 320 blocks
+        let (mut seller, mut buyer) = stage.opened().await;
+        let node = &stage.seller_node;
+        // A node that does not show the channel for some looks has said nothing about it.
+        stage.world.lock().expect("world").hide_channel_lists = 100;
+        for _ in 0..3 {
+            assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        }
+        stage.world.lock().expect("world").hide_channel_lists = 0;
+        stage.confirm(&seller); // the third confirmation in block 200
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        let preimage = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+        if restart {
+            seller = SellerRun::from_json(&seller.to_json().expect("json")).expect("stored");
+        }
+
+        stage.splice(2_000_000);
+        stage.at_height(210);
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        assert_eq!(seller.state(), SellerState::Opened);
+        let active = stage.peer_to_seller(&mut seller, &preimage[0]).await;
+        let active = to_instance(active.expect("the preimage"));
+        stage.to_buyer(&mut buyer, &active).await.expect("active");
+
+        // Funded in block 198, so the lease's last block is 4 517.
+        for at in [(211, 7), (212, 8), (213, 9), (4_516, 4_312)] {
+            let out = stage.look(&mut seller, &mut buyer, at).await;
+            assert!(out.is_empty(), "nothing is billed at {at:?}: {out:?}");
+            assert_eq!(seller.state(), SellerState::Active, "at {at:?}");
+        }
+        to_instance(stage.look(&mut seller, &mut buyer, (4_517, 4_313)).await);
+        assert_eq!(seller.state(), SellerState::Completing);
+    }
+}
+
+#[tokio::test]
 async fn a_splice_below_the_leased_capacity_ends_the_lease_there() {
     use mostro_core::outcome::{ClosedBy as Closer, OutcomeResult};
     let stage = Stage::new();
@@ -3664,8 +3703,8 @@ async fn a_seller_never_takes_another_runs_channel_to_the_same_buyer_for_its_own
 #[tokio::test]
 async fn a_seller_never_takes_another_runs_channel_for_its_own_after_a_splice() {
     // As above, with the first one's channel at another outpoint by the time the second looks.
-    // Also when the agent was restarted in between.
-    for restart in [false, true] {
+    // Also when the agent was restarted in between, and before the first lease is active.
+    for (active, restart) in [(true, false), (true, true), (false, false), (false, true)] {
         let first = Stage::new();
         let second = first.beside();
         let held = HeldChannels::default();
@@ -3681,15 +3720,17 @@ async fn a_seller_never_takes_another_runs_channel_for_its_own_after_a_splice() 
         assert!(two.tick(node, NOW).await.expect("tick").is_empty());
         assert_eq!(two.state(), SellerState::Opening);
 
-        // The first lease runs, and its seller has looked at the channel once.
+        // The first lease's seller has looked at the channel once.
         let report = first.open(&mut one).await;
         let read = first.to_buyer(&mut one_buyer, &report).await;
         read.expect("report");
         first.confirm(&one);
-        let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
-        let active = first.peer_to_seller(&mut one, &out[0]).await;
-        active.expect("the preimage");
-        assert_eq!(one.state(), SellerState::Active);
+        if active {
+            let out = one_buyer.tick(&first.buyer_node, NOW).await.expect("tick");
+            let active = first.peer_to_seller(&mut one, &out[0]).await;
+            active.expect("the preimage");
+            assert_eq!(one.state(), SellerState::Active);
+        }
         assert!(one.tick(node, NOW).await.expect("tick").is_empty());
         if restart {
             let held = HeldChannels::default();
