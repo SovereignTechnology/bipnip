@@ -610,19 +610,27 @@ pub async fn fetch_statements(
 async fn node_statements(client: &Client, node: &str) -> Result<Vec<SignedStatement>, String> {
     let key = node.parse().map_err(|_| "it is not a node key")?;
     let now = || Timestamp::now().as_secs();
+    let bound_to = |said: &[SignedStatement]| {
+        latest_for_node(&key, said, now())
+            .map(|signed| &signed.statement)
+            .filter(|statement| statement.action == BindingAction::Bind)
+            .and_then(|statement| PublicKey::from_hex(&statement.nostr_pubkey).ok())
+    };
     let (look, walk) = Look::at(client, node).await?;
-    let said = walk.statements(now());
-    let bound = latest_for_node(&key, &said, now())
-        .map(|signed| &signed.statement)
-        .filter(|statement| statement.action == BindingAction::Bind)
-        .and_then(|statement| PublicKey::from_hex(&statement.nostr_pubkey).ok());
-    let found = Found::all([walk, look.by(bound.as_slice()).await]);
+    let asked = bound_to(&walk.statements(now()));
+    let found = Found::all([walk, look.by(asked.as_slice()).await]);
     if let Some(why) = found.missing {
         return Err(why);
     }
     // What a key published may be of another node as well, and what is read twice is there twice.
     let mut statements = found.statements(now());
     statements.retain(|signed| signed.statement.node_pubkey == key);
+    // The binding can run out while what its key published is read. Then an older one decides, and
+    // nobody asked for what that one's key published: it may be revoked.
+    let bound = bound_to(&statements);
+    if bound.is_some() && bound != asked {
+        return Err("its newest binding ran out meanwhile".into());
+    }
     let order =
         |signed: &SignedStatement| (signed.statement.created_at, signed.node_signature.clone());
     statements.sort_by_cached_key(order);
@@ -1162,6 +1170,14 @@ mod tests {
 
     /// What `node` says of `keys` at `at`, in an event of `publisher`.
     fn published(publisher: &Keys, keys: &Keys, node: u8, action: Action, at: u64) -> Event {
+        statement_of(keys, node, action, at)
+            .to_event_builder()
+            .finalize(publisher)
+            .expect("sign")
+    }
+
+    /// What `node` says of `keys` at `at`.
+    fn statement_of(keys: &Keys, node: u8, action: Action, at: u64) -> SignedStatement {
         let (sk, pk) = node_key(node);
         let statement = Statement::new(
             action,
@@ -1176,9 +1192,6 @@ mod tests {
             statement,
             node_signature,
         }
-        .to_event_builder()
-        .finalize(publisher)
-        .expect("sign")
     }
 
     async fn notes(relays: &[String], keys: &Keys, times: &[u64]) {
@@ -1859,6 +1872,40 @@ mod tests {
         let both = vec![mute, Fake::holding(vec![bound])];
         assert_eq!(latest(both).await, Ok(Some(Action::Bind)));
         assert_eq!(latest(vec![Fake::default()]).await, Ok(None));
+    }
+
+    /// A binding can run out while what its key published is read. The one before it must not count
+    /// then: only what its own key published shows that it was revoked, and nobody asked for that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_binding_does_not_count_when_the_newest_runs_out_meanwhile() {
+        let (old, new) = (Keys::generate(), Keys::generate());
+        let (_, key) = node_key(1);
+        let runs_out = Timestamp::from(Timestamp::now().as_secs() + 2);
+        let newest = statement_of(&new, 1, Action::Bind, 300)
+            .to_event_builder()
+            .tag(Tag::expiration(runs_out))
+            .finalize(&new)
+            .expect("sign");
+        let shows = Fake {
+            slow: Duration::from_secs(4),
+            ..Fake::holding(vec![
+                (300, newest.as_json()),
+                (100, binding(&old, 1, Action::Bind, 100).as_json()),
+            ])
+        };
+        let shy = Fake {
+            finds: Finds::Nothing,
+            ..Fake::holding(vec![(200, binding(&old, 1, Action::Revoke, 200).as_json())])
+        };
+        let relays = [shows.run().await, shy.run().await];
+        match fetch_statements(&key.to_string(), &relays).await {
+            Err(why) => assert!(why.contains("ran out meanwhile"), "{why}"),
+            // On a slow computer it has run out before its key is known. Then the old key is asked.
+            Ok(said) => {
+                let latest = latest_for_node(&key, &said, 1_000).expect("the revocation");
+                assert_eq!(latest.statement.action, Action::Revoke);
+            }
+        }
     }
 
     /// A relay that takes its time holds up nobody who waits for the answer.
