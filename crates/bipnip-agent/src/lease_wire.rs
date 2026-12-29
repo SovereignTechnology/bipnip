@@ -1,11 +1,15 @@
 //! Lease messages on the wire: what the agent sends to an instance and to its lease peer, and how
 //! it reads what comes back (`docs/nips/liquidity-leases.md`).
 //!
-//! Pure: no relay and no node. Three rules live here because nothing downstream may forget them:
+//! Pure: no relay and no node. Four rules live here because nothing downstream may forget them:
 //!
 //! - The preimage goes from the buyer to the seller's trade key only. [`seal_for_peer`] is the
 //!   only way this module wraps it, and [`Incoming::must_come_from`] accepts it from the peer
 //!   only, so a preimage an instance relays (it never should) is not acted on.
+//! - Which trade key is the seller's, the instance tells the buyer. One that names a key of its
+//!   own would be sent the preimage, so the seller shows its key itself: its invoice goes
+//!   straight to the buyer too, with proof of the identity its node is bound to
+//!   ([`seal_for_buyer`], [`check_seller`]). The buyer pays nothing before that.
 //! - Everything else must come from the instance the lease runs on. A message that claims to be
 //!   the seller's invoice but was sent by some other key is dropped by [`sender_ok`].
 //! - The seller checks a take itself ([`check_take`]): the instance already did, but an instance
@@ -105,7 +109,8 @@ pub fn take(
     )
 }
 
-/// Seller → instance → buyer: the upfront hold invoice.
+/// Seller → instance → buyer: the upfront hold invoice. The seller sends it straight to the
+/// buyer as well, wrapped with [`seal_for_buyer`]: that shows the buyer whose trade key it is.
 pub fn upfront_invoice(order_id: Uuid, contract: &LeaseContract, bolt11: String) -> Message {
     lease_message(
         Some(order_id),
@@ -513,16 +518,62 @@ pub fn seal_for_peer(message: &Message, trade: &Keys, peer: PublicKey) -> Result
     seal(message, trade, trade, peer, 0)
 }
 
-/// Opens an event addressed to our trade key. `Ok(None)` when it is not for us. On success, the
-/// message with its own fields checked, and the key that authored the event: pass both to
-/// [`sender_ok`] before acting on anything.
-pub fn open(event: &Event, trade: &Keys) -> Result<Option<(Incoming, PublicKey)>, WireError> {
+/// Wraps the seller's upfront invoice for the buyer's trade key, with proof of the seller's
+/// `identity` inside the ciphertext ([`check_seller`]).
+pub fn seal_for_buyer(
+    message: &Message,
+    identity: &Keys,
+    trade: &Keys,
+    buyer: PublicKey,
+) -> Result<Event, WireError> {
+    seal(message, identity, trade, buyer, 0)
+}
+
+/// What an event addressed to our trade key held. Pass the message and its sender to [`sender_ok`]
+/// before acting on anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// The message, with its own fields checked.
+    pub incoming: Incoming,
+    /// The key that authored the event.
+    pub sender: PublicKey,
+    /// The identity key the sender proved to be acting for; `sender` itself when it proved none.
+    pub identity: PublicKey,
+}
+
+/// Opens an event addressed to our trade key. `Ok(None)` when it is not for us.
+pub fn open(event: &Event, trade: &Keys) -> Result<Option<Opened>, WireError> {
     let Some(opened) =
         unwrap_message_nip44(event, trade).map_err(|e| WireError::Transport(e.to_string()))?
     else {
         return Ok(None);
     };
-    Ok(Some((read(&opened.message)?, opened.sender)))
+    Ok(Some(Opened {
+        incoming: read(&opened.message)?,
+        sender: opened.sender,
+        identity: opened.identity,
+    }))
+}
+
+/// Buyer: checks that `opened` shows its sender to be the seller's trade key in the lease of
+/// `contract`: that it is the seller's upfront invoice for this lease, with proof of `seller`,
+/// the Nostr key the seller's node is bound to. The proof covers the message and the trade key it
+/// was sent from, so an instance cannot reuse one the seller sent it for a key of its own.
+pub fn check_seller(
+    opened: &Opened,
+    contract: &LeaseContract,
+    seller: &PublicKey,
+) -> Result<(), WireError> {
+    let Incoming::UpfrontInvoice { invoice, .. } = &opened.incoming else {
+        return Err(WireError::NotOurs("not the seller's invoice"));
+    };
+    check_names(contract, &invoice.lease_id)?;
+    if opened.identity != *seller {
+        return Err(WireError::NotOurs(
+            "it does not prove the key that the seller's node is bound to",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -947,7 +998,9 @@ mod tests {
             0,
         )
         .expect("seal");
-        let (incoming, sender) = open(&relayed, &buyer.trade)
+        let Opened {
+            incoming, sender, ..
+        } = open(&relayed, &buyer.trade)
             .expect("open")
             .expect("for the buyer");
         assert!(matches!(incoming, Incoming::UpfrontInvoice { .. }));
@@ -965,10 +1018,15 @@ mod tests {
         let direct =
             seal_for_peer(&release, &buyer.trade, seller.trade.public_key()).expect("seal");
         assert_eq!(direct.pubkey, buyer.trade.public_key());
-        let (incoming, sender) = open(&direct, &seller.trade)
+        let Opened {
+            incoming,
+            sender,
+            identity,
+        } = open(&direct, &seller.trade)
             .expect("open")
             .expect("for the seller");
         assert_eq!(sender, buyer.trade.public_key());
+        assert_eq!(identity, sender, "no other key is named");
         assert!(sender_ok(
             &incoming,
             &sender,
@@ -1009,5 +1067,63 @@ mod tests {
         )
         .expect("seal");
         assert_eq!(to_instance.pubkey, buyer.trade.public_key());
+    }
+
+    #[test]
+    fn only_the_seller_can_show_that_a_trade_key_is_the_sellers() {
+        use nostr::nips::nip44;
+        use nostr_sdk::prelude::{EventBuilder, Tag};
+
+        let (seller, buyer) = (Party::new(), Party::new());
+        let instance = Keys::generate();
+        let contract = buyer.contract(&seller.offer(), &[7u8; 32]);
+        let id = Uuid::new_v4();
+        let invoice = upfront_invoice(id, &contract, bolt11());
+        let to = buyer.trade.public_key();
+        let shows = |event: &Event| {
+            let opened = open(event, &buyer.trade)?.expect("for the buyer");
+            check_seller(&opened, &contract, &seller.identity.public_key())
+        };
+
+        let own = seal_for_buyer(&invoice, &seller.identity, &seller.trade, to).expect("seal");
+        assert_eq!(own.pubkey, seller.trade.public_key());
+        assert_eq!(shows(&own), Ok(()));
+
+        // From its trade key alone, with another identity, for another lease, or another message.
+        let mut other = contract.clone();
+        other.created_at += 1;
+        let other = upfront_invoice(id, &other, bolt11());
+        for (message, identity, trade) in [
+            (&invoice, &seller.trade, &seller.trade),
+            (&invoice, &Keys::generate(), &instance),
+            (&other, &seller.identity, &seller.trade),
+            (&active(id), &seller.identity, &seller.trade),
+        ] {
+            let event = seal_for_buyer(message, identity, trade, to).expect("seal");
+            let shown = shows(&event);
+            assert!(matches!(shown, Err(WireError::NotOurs(_))), "{shown:?}");
+        }
+
+        // The instance has the seller's proof from the same invoice to itself. Sent on from a key
+        // of its own, it proves nothing: it was made for the seller's trade key.
+        let received = seal_for_instance(
+            &invoice,
+            &seller.identity,
+            &seller.trade,
+            instance.public_key(),
+            0,
+        );
+        let received = received.expect("seal");
+        let (secret, author) = (instance.secret_key(), &received.pubkey);
+        let text = nip44::decrypt(secret, author, &received.content).expect("for the instance");
+        assert!(text.contains(&seller.identity.public_key().to_hex()));
+        let version = nip44::Version::default();
+        let content = nip44::encrypt(secret, &to, text, version).expect("encrypt");
+        let passed_on = EventBuilder::new(received.kind, content)
+            .tag(Tag::public_key(to))
+            .finalize(&instance)
+            .expect("sign");
+        let shown = shows(&passed_on);
+        assert!(matches!(shown, Err(WireError::Transport(_))), "{shown:?}");
     }
 }

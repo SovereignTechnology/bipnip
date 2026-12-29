@@ -139,6 +139,7 @@ fn invoice(
         expiry_secs,
         cltv_delta,
         NOW,
+        "test",
     )
 }
 
@@ -152,11 +153,12 @@ fn invoice_at(
     expiry_secs: u32,
     cltv_delta: u32,
     at: u64,
+    description: &str,
 ) -> String {
     let hash =
         sha256::Hash::from_slice(&hexutil::decode(payment_hash).expect("hex")).expect("hash");
     InvoiceBuilder::new(currency)
-        .description("test".into())
+        .description(description.into())
         .payment_hash(hash)
         .payment_secret(PaymentSecret([7u8; 32]))
         .duration_since_epoch(Duration::from_secs(at))
@@ -306,6 +308,7 @@ impl LightningBackend for Node {
             req.expiry_secs,
             req.cltv_delta,
             w.clock.unwrap_or(NOW),
+            &req.description,
         ))
     }
     async fn hold_invoice_state(&self, hash: &str) -> Result<HoldState, BackendError> {
@@ -457,7 +460,7 @@ impl LightningBackend for Node {
         &self,
         amount_msat: u64,
         expiry_secs: u32,
-        _: &str,
+        description: &str,
     ) -> Result<String, BackendError> {
         let mut w = self.world.lock().expect("world");
         if w.fail_invoices > 0 {
@@ -475,6 +478,7 @@ impl LightningBackend for Node {
             expiry_secs,
             18,
             w.clock.unwrap_or(NOW),
+            description,
         ))
     }
     async fn connect(&self, peer: &str, address: &str) -> Result<(), BackendError> {

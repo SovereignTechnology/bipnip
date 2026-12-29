@@ -83,17 +83,14 @@ async fn a_lease_survives_a_restart_at_every_step() {
 
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
     let mut seller = restart_seller(&store, seller);
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     let mut seller = restart_seller(&store, seller);
     let mut buyer = restart_buyer(&store, buyer);
 
+    // The buyer reads again what the seller sent it, before it pays.
+    let owed = seller.pending().expect("pending");
+    let shown = stage.seller_to_buyer(&mut buyer, owed.last().expect("the invoice"));
+    shown.expect("its own key");
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     let mut buyer = restart_buyer(&store, buyer);
     assert_eq!(buyer.state(), BuyerState::Paid);

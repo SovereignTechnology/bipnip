@@ -28,7 +28,7 @@ use bipnip_ln::{
     BackendError, ChannelType, ChannelView, HoldInvoiceRequest, HoldState, LightningBackend,
     OpenRequest, PaymentState, hexutil,
 };
-use lightning_invoice::{Bolt11Invoice, Currency};
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency};
 use mostro_core::lease::{LeaseContract, LeaseError, LeaseTerms, MAX_HOLD_SECS};
 use mostro_core::node_binding::Network;
 use sha2::{Digest, Sha256};
@@ -182,9 +182,16 @@ pub fn check_upfront_invoice(
 /// How long a completion invoice stays payable: a day.
 pub const COMPLETION_INVOICE_EXPIRY_SECS: u32 = 24 * 3600;
 
+/// The description a lease's completion invoice carries. The seller's node signs it with the
+/// invoice, so nobody can pass the invoice off as another lease's.
+fn completion_description(contract: &LeaseContract) -> String {
+    format!("bipnip lease {} completion", &contract.id()[..16])
+}
+
 /// Checks the seller's completion invoice against the contract: the payee is the seller's node,
-/// the amount is exactly the completion share, and the network matches. Returns its payment hash
-/// (64 hex). Whether the lease has earned it is the caller's check, on its own node.
+/// the amount is exactly the completion share, the network matches, and its description names this
+/// lease (two leases with one seller can have the same share). Returns its payment hash (64 hex).
+/// Whether the lease has earned it is the caller's check, on its own node.
 pub fn check_completion_invoice(
     bolt11: &str,
     contract: &LeaseContract,
@@ -210,6 +217,15 @@ pub fn check_completion_invoice(
     }
     if Some(invoice.currency()) != currency_of(contract.network) {
         return refuse("it is for another network");
+    }
+    let names_this_lease = match invoice.description() {
+        Bolt11InvoiceDescriptionRef::Direct(text) => {
+            text.to_string() == completion_description(contract)
+        }
+        Bolt11InvoiceDescriptionRef::Hash(_) => false,
+    };
+    if !names_this_lease {
+        return refuse("its description does not name this lease");
     }
     Ok(invoice.payment_hash().to_string())
 }
@@ -587,7 +603,7 @@ impl SellerLease {
         if amount_msat == 0 {
             return Err(LeaseError::Fee("this lease has no completion share").into());
         }
-        let description = format!("bipnip lease {} completion", &self.contract.id()[..16]);
+        let description = completion_description(&self.contract);
         Ok(backend
             .add_invoice(amount_msat, COMPLETION_INVOICE_EXPIRY_SECS, &description)
             .await?)
