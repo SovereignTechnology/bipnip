@@ -9,4 +9,4 @@ pub mod run;
 pub mod store;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -66,7 +66,7 @@ use bipnip_ln::{
 };
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
-use mostro_core::lease::{LeaseContract, LeaseTerms};
+use mostro_core::lease::{LeaseContract, LeaseTerms, MAX_HOLD_SECS};
 use mostro_core::lease_message::{LeaseInvoice, LeaseOffer};
 use mostro_core::node_binding::Network;
 use mostro_core::outcome::{ClosedBy as Closer, Deal, Outcome, OutcomeError, OutcomeResult, Role};
@@ -104,6 +104,11 @@ pub const OFFER_ANSWER_GRACE_SECS: u64 = 3_600;
 // An open offer given up at the end of the grace loses no take: one sent before the expiry is
 // stale to us by then (#98).
 const _: () = assert!(OFFER_ANSWER_GRACE_SECS >= lease_wire::MAX_CONTRACT_AGE_SECS);
+
+/// How long a seller that ended a taken lease by itself tries to tell the instance when no relay
+/// takes its cancel: 48 hours, the longest an instance waits for the next step of a lease before
+/// it ends the lease itself.
+const CANCEL_OWED_SECS: u64 = MAX_HOLD_SECS as u64;
 
 /// How long a seller waits before it tries again an open the buyer's node refused (one with a
 /// channel already pending refuses every other, say): doubled after each refusal, up to
@@ -402,6 +407,10 @@ pub struct SellerRun {
     outcome_sent: bool,
     /// True when the answer the current state implies has not reached a relay.
     unsent: bool,
+    /// When the run ended by itself over a take, unix seconds, for as long as no relay took the
+    /// cancel that says so: the buyer's bond is locked until the instance reads it. Its request
+    /// id too.
+    cancel_owed: Option<u64>,
     /// When what the current state owes the instance last reached a relay.
     sent_at: Option<SentAt>,
     /// After a refused open: when to try again, unix seconds, and how many were refused. Not
@@ -463,6 +472,8 @@ struct SellerRecord {
     #[serde(default)]
     outcome_sent: bool,
     unsent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancel_owed: Option<u64>,
     #[serde(default)]
     sent_at: Option<SentAt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,6 +548,7 @@ impl SellerRun {
             completion_issued: 0,
             outcome_sent: false,
             unsent: false,
+            cancel_owed: None,
             sent_at: None,
             open_wait: None,
             open_asked_at: None,
@@ -588,6 +600,7 @@ impl SellerRun {
             completion_issued: self.completion_issued,
             outcome_sent: self.outcome_sent,
             unsent: self.unsent,
+            cancel_owed: self.cancel_owed,
             sent_at: self.sent_at,
             // Only a run in `Opening` asks again: once it is over, an older agent may have the file.
             open_asked_at: self
@@ -642,6 +655,8 @@ impl SellerRun {
             || (needs_outpoint && record.outpoint.is_none())
             || (state == SellerState::Invoiced && record.invoice.is_none())
             || (state == SellerState::Completing && record.completion_invoice.is_none())
+            || (record.cancel_owed.is_some()
+                && (state != SellerState::Canceled || order_id.is_none()))
         {
             return Err(corrupt("the state does not fit the rest of the record"));
         }
@@ -679,6 +694,7 @@ impl SellerRun {
             completion_issued,
             outcome_sent: record.outcome_sent,
             unsent: record.unsent,
+            cancel_owed: record.cancel_owed,
             sent_at: record.sent_at,
             open_wait: None,
             open_asked_at: record.open_asked_at,
@@ -879,6 +895,7 @@ impl SellerRun {
     /// Records that what the current state owes the instance reached a relay at `now` (unix
     /// seconds): for the first time in this state, or again. Stored with the run.
     pub fn note_sent(&mut self, now: u64) {
+        self.cancel_owed = None;
         let again = match self.sent_at {
             Some(sent) if sent.state == self.state => sent.again.saturating_add(1),
             _ => 0,
@@ -903,8 +920,12 @@ impl SellerRun {
     /// order. That holds for a run that stopped while its offer was going out, too: it cannot
     /// tell whether a relay took the offer, and a lost one only ends the run unanswered
     /// ([`OFFER_ANSWER_GRACE_SECS`]). Never while the buyer's bond is owed or claimed (a refusal
-    /// drops an unpaid claim), or once the instance canceled the lease.
+    /// drops an unpaid claim), or once the instance canceled the lease. A cancel of ours goes out
+    /// at every step until a relay took it, and then no more.
     pub fn send_again_due(&self, now: u64, repeats: Repeats) -> bool {
+        if self.cancel_owed.is_some() {
+            return true;
+        }
         let waits_on_instance = match self.state {
             SellerState::Offering => repeats == Repeats::Answered && now < self.offer.expires_at,
             SellerState::Invoiced
@@ -930,10 +951,11 @@ impl SellerRun {
         }
     }
 
-    /// True when nothing more will happen in this run: it was canceled, the lease ran its
-    /// length (and the completion share is paid or was never paid), or the channel went first.
+    /// True when nothing more will happen in this run: it was canceled (and the instance was told,
+    /// if the run ended by itself over a take), the lease ran its length (and the completion share
+    /// is paid or was never paid), or the channel went first.
     pub fn finished(&self) -> bool {
-        self.ended() && !self.outcome_owed()
+        self.ended() && !self.outcome_owed() && self.cancel_owed.is_none()
     }
 
     /// Ends the run when its offer expired at least [`OFFER_ANSWER_GRACE_SECS`] ago and the
@@ -943,9 +965,16 @@ impl SellerRun {
     /// expiry. No invoice exists before a take, so nothing is locked and nothing is lost. The
     /// caller asks only in a round whose relay fetch succeeded, after that round's messages: an
     /// answer or a take sent in time is applied first, and a take is stale to us
-    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. True when it
-    /// ended the run.
+    /// ([`crate::lease_wire::MAX_CONTRACT_AGE_SECS`]) by the time the grace is over. Also gives up
+    /// a cancel that no relay took for [`CANCEL_OWED_SECS`]. True when it ended the run.
     pub fn expire_unanswered(&mut self, now: u64) -> bool {
+        if let Some(since) = self.cancel_owed {
+            let given_up = now >= since.saturating_add(CANCEL_OWED_SECS);
+            if given_up {
+                self.cancel_owed = None;
+            }
+            return given_up;
+        }
         let given_up_at = self
             .offer
             .expires_at
@@ -1048,9 +1077,10 @@ impl SellerRun {
 
     /// The message the current state implies, made again: the offer while it is unanswered, the
     /// hold invoice once a take was accepted, the channel report once the channel is opening,
-    /// the active notice once settled, and the completion invoice once the lease has run. Empty for states that say nothing. The instance
-    /// refuses a message it already acted on, so sending one twice changes nothing: it is sent
-    /// again when no relay took it, and while [`Self::send_again_due`].
+    /// the active notice once settled, the completion invoice once the lease has run, and the
+    /// cancel of a run that ended by itself over a take. Empty for states that say nothing. The
+    /// instance refuses a message it already acted on, so sending one twice changes nothing: it is
+    /// sent again when no relay took it, and while [`Self::send_again_due`].
     pub fn pending(&self) -> Result<Vec<Outgoing>, RunError> {
         let message = match (self.state, self.order_id, self.contract()) {
             (SellerState::Offering, _, _) => {
@@ -1069,6 +1099,9 @@ impl SellerRun {
                 .completion_invoice
                 .clone()
                 .map(|bolt11| lease_wire::completion_invoice(order_id, contract, bolt11)),
+            (SellerState::Canceled, Some(order_id), _) => self
+                .cancel_owed
+                .map(|request_id| lease_wire::cancel(order_id, request_id)),
             _ => None,
         };
         Ok(message.into_iter().map(Outgoing::ToInstance).collect())
@@ -1155,12 +1188,11 @@ impl SellerRun {
                 // offer, so the lease ends here, and the buyer has its bond back.
                 if let Some(why) = backend.refuses_peer(&contract.buyer_node.to_string()) {
                     self.state = SellerState::Canceled;
+                    self.cancel_owed = Some(now);
                     self.note = Some(format!(
                         "the buyer gets no lease, and the offer ends: {why}"
                     ));
-                    return Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
-                        order_id, now,
-                    ))]);
+                    return self.pending();
                 }
                 // The offer's rules, on our own node's graph: the instance checked them on its
                 // graph, which we do not take on its word. A miss may be gossip that has not
@@ -1226,6 +1258,11 @@ impl SellerRun {
             }
             (Incoming::Canceled { .. }, SellerState::Open) => {
                 self.state = SellerState::Canceled;
+                Ok(Vec::new())
+            }
+            // The lease is over there too: nobody waits for our cancel any more.
+            (Incoming::Canceled { .. }, SellerState::Canceled) if self.cancel_owed.is_some() => {
+                self.cancel_owed = None;
                 Ok(Vec::new())
             }
             (Incoming::Canceled { .. }, SellerState::Invoiced) => {

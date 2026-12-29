@@ -2484,7 +2484,7 @@ async fn a_seller_bills_only_a_buyer_it_may_open_to() {
         (&Action::Cancel, Some(stage.order_id))
     );
     assert_eq!(seller.state(), SellerState::Canceled);
-    assert!(seller.finished());
+    assert!(!seller.finished(), "the instance was not told yet");
     assert_eq!(invoices(), before, "nothing to pay");
 
     // The step that reads the take tells the operator why, once.
@@ -2506,6 +2506,33 @@ async fn a_seller_bills_only_a_buyer_it_may_open_to() {
     assert_eq!(seller.state(), SellerState::Canceled);
     assert_eq!(seller.take_note(), None);
     let _ = std::fs::remove_dir_all(&dir);
+
+    // That link has no relay, so the instance is still owed the cancel, after a restart too.
+    let json = seller.to_json().expect("json");
+    let owing = || SellerRun::from_json(&json).expect("stored");
+    assert!(!owing().finished() && owing().send_again_due(NOW, Repeats::Once));
+    let again = to_instance(owing().pending().expect("pending"));
+    let again = again.get_inner_message_kind();
+    assert_eq!(
+        (&again.action, again.id, again.request_id),
+        (&Action::Cancel, Some(stage.order_id), Some(NOW))
+    );
+    // Until a relay took it, or the instance canceled the lease itself, or 48 hours passed, when
+    // it has.
+    let (mut sent, mut canceled, mut late) = (owing(), owing(), owing());
+    sent.note_sent(NOW + 1);
+    let word = Message::new_order(Some(stage.order_id), None, None, Action::Canceled, None);
+    stage.to_seller(&mut canceled, &word).await.expect("word");
+    assert!(!late.expire_unanswered(NOW + 48 * 3_600 - 1) && !late.finished());
+    assert!(late.expire_unanswered(NOW + 48 * 3_600));
+    for run in [sent, canceled, late] {
+        assert!(run.finished() && !run.send_again_due(NOW + 2, Repeats::Once));
+        assert!(run.pending().expect("pending").is_empty());
+    }
+    // Only a run that ended owes one.
+    let open = json.replace("\"state\":\"canceled\"", "\"state\":\"open\"");
+    assert_ne!(open, json);
+    assert!(SellerRun::from_json(&open).is_err());
 }
 
 #[tokio::test]
