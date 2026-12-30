@@ -1,0 +1,51 @@
+# One run by hand, on this branch only: all tests, and the labs with real regtest nodes, on several
+# open changes merged together. Never merged.
+name: labs
+
+on:
+  push:
+    branches: [test/noissue-trial-labs]
+
+permissions: {}
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+      - run: rustup component add clippy
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p bipnip-ln --features lnd,cln,ldk
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  lab:
+    name: lab ${{ matrix.lab }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lab: [lnd, cln, ldk, mixed, web, fiat]
+    env:
+      BIPNIPD_REV: 2f7c16d7dccdb95540b8d71dd832b2016064d166
+      BIPNIP_WEB_REV: b4ea4dbb2a91265172bd5a58d6b4c1156c8f6f81
+      LAB: ${{ matrix.lab }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: room on the disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      # The labs run as root, and LDK Server's tree names no Rust version of its own.
+      - name: a Rust version for trees that name none
+        run: sudo -E env "PATH=$PATH" rustup default 1.94.0
+      - name: the lab
+        run: sudo -E env "PATH=$PATH" bash "itest/ln/run-$LAB.sh"
