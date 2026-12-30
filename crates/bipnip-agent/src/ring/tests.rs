@@ -1589,6 +1589,84 @@ async fn a_bond_is_paid_once_and_only_to_the_instances_node_for_the_rings_amount
     assert_eq!(run.state(), RingState::Open);
 }
 
+/// The node answered that the bond's payment was under way, and then found no route.
+#[tokio::test]
+async fn a_bond_whose_payment_failed_after_it_was_out_is_paid_again() {
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let node = &table.members[0].node;
+    let run = &mut runs[0];
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
+    table.deliver(run, 0, invoice).await.expect("bond invoice");
+    run.tick(node, NOW).await.expect("tick");
+    assert_eq!(run.bond_status(), "sent");
+    let hash = "05".repeat(32);
+    let failed = PaymentState::Failed {
+        reason: "no route".into(),
+    };
+    {
+        let mut world = table.world.lock().expect("world");
+        world.payments.insert(hash.clone(), failed.clone());
+        world.pays_nothing = Some(Ok(failed));
+    }
+    run.tick(node, NOW + 60).await.expect("tick");
+    assert_eq!(run.bond_status(), "checked");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("no route"), "{why}");
+    table.world.lock().expect("world").pays_nothing = None;
+    run.tick(node, NOW + 90).await.expect("tick");
+    assert_eq!((run.bond_status(), run.waiting_on()), ("sent", None));
+
+    // Out, and without a record: it may have been paid.
+    table.world.lock().expect("world").payments.remove(&hash);
+    run.tick(node, NOW + 120).await.expect("tick");
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 0));
+}
+
+/// A member's node gives an error while it handles the roster. The instance sends that once, so it
+/// is looked at again, and the error is told.
+#[tokio::test]
+async fn a_roster_the_node_failed_at_is_looked_at_again() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-roster-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let mut run = table.seated().await.remove(0);
+    let member = &table.members[0];
+    let roster = Message::new_order(
+        Some(table.order_id),
+        None,
+        None,
+        Action::RingRoster,
+        Some(Payload::Ring(RingPayload::Roster(table.roster(&[0, 1, 2])))),
+    );
+    let to = member.trade.public_key();
+    let event = lease_wire::seal_for_peer(&roster, &table.instance, to).expect("seal");
+    let mut link = Link::shared(
+        Client::default(),
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    link.deliver(vec![event], true);
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    let told = report.expect("step").problems;
+    assert!(told.len() == 1 && told[0].starts_with("node: "), "{told:?}");
+    assert_eq!(run.state(), RingState::Seated);
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    assert_eq!(report.expect("step").handled, 1);
+    assert_eq!(run.state(), RingState::Committed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A ring's bond waits while the instance's node is revoked or bound to another key, says why, and
 /// goes out once that node is bound to the instance again.
 #[tokio::test(flavor = "multi_thread")]
@@ -1676,7 +1754,7 @@ async fn a_bond_waits_for_the_binding_of_the_instances_node() {
 /// that opened in time. The agent neither proposes nor joins such a ring; a lab's blocks come when it
 /// likes, and without a bond nobody loses anything.
 #[test]
-fn a_ring_with_a_bond_needs_a_window_of_three_hours() {
+fn a_ring_with_a_bond_needs_a_window_of_six_hours() {
     let window = |network, bond_sat, open_window_secs| {
         check_bonded_window(&RingTerms {
             network,
@@ -1692,9 +1770,9 @@ fn a_ring_with_a_bond_needs_a_window_of_three_hours() {
         Network::Signet,
     ];
     for network in real {
-        let why = window(network, BOND, 3 * 3_600 - 1).expect_err("too short");
-        assert!(why.contains("10799") && why.contains("3 hours"), "{why}");
-        assert!(window(network, BOND, 3 * 3_600).is_ok());
+        let why = window(network, BOND, 6 * 3_600 - 1).expect_err("too short");
+        assert!(why.contains("21599") && why.contains("6 hours"), "{why}");
+        assert!(window(network, BOND, 6 * 3_600).is_ok());
         assert!(window(network, 0, 3_600).is_ok());
     }
     assert!(window(Network::Regtest, BOND, 60).is_ok());
@@ -1743,8 +1821,8 @@ async fn no_ring_with_a_bond_and_a_short_window_is_proposed_or_joined() {
     };
     // Past the window's check, the next one looks for the instance's node, which nothing binds here.
     for (open_window_secs, why) in [
-        (3 * 3_600 - 1, "3 hours"),
-        (3 * 3_600, "no standing binding"),
+        (6 * 3_600 - 1, "6 hours"),
+        (6 * 3_600, "no standing binding"),
     ] {
         let create = CreateParams {
             capacity_sat: CAPACITY,
@@ -1855,30 +1933,34 @@ async fn a_bond_waits_while_another_run_opens_a_channel_to_a_neighbour() {
 
 #[tokio::test]
 async fn a_bond_whose_payment_failed_waits_for_a_neighbours_channel_too() {
-    let table = Table::bonded(3);
-    let (mut run, _ring) = before_the_bond(&table).await;
-    let node = &table.members[0].node;
-    let hash = run.bond().expect("bond").payment_hash.clone();
-    let reason = "no route".into();
-    let failed = PaymentState::Failed { reason };
-    {
-        let mut world = table.world.lock().expect("world");
-        world.payments.insert(hash.clone(), failed.clone());
+    for was_out in [false, true] {
+        let table = Table::bonded(3);
+        let (mut run, _ring) = before_the_bond(&table).await;
+        let node = &table.members[0].node;
+        if was_out {
+            run.tick(node, NOW).await.expect("tick");
+            assert_eq!(run.bond_status(), "sent");
+        }
+        let hash = run.bond().expect("bond").payment_hash.clone();
+        let reason = "no route".into();
+        let failed = PaymentState::Failed { reason };
+        {
+            let mut world = table.world.lock().expect("world");
+            world.payments.insert(hash.clone(), failed.clone());
+        }
+        let pending = table.channel(1, 0, CAPACITY / 2).await;
+        run.tick(node, NOW + 5).await.expect("tick");
+        let state = || table.world.lock().expect("world").payments[&hash].clone();
+        assert_eq!((run.bond_status(), state()), ("checked", failed));
+        let why = run.waiting_on().expect("a reason");
+        assert!(why.contains("neighbour"), "{why}");
+        confirm(&table.world, &pending, 1);
+        run.tick(node, NOW + 10).await.expect("tick");
+        assert_eq!(
+            (run.bond_status(), state()),
+            ("sent", PaymentState::InFlight)
+        );
     }
-    let pending = table.channel(1, 0, CAPACITY / 2).await;
-    run.tick(node, NOW).await.expect("tick");
-    let state = || table.world.lock().expect("world").payments[&hash].clone();
-    assert_eq!((run.bond_status(), state()), ("checked", failed));
-    assert!(
-        run.waiting_on()
-            .is_some_and(|why| why.contains("neighbour"))
-    );
-    confirm(&table.world, &pending, 1);
-    run.tick(node, NOW + 10).await.expect("tick");
-    assert_eq!(
-        (run.bond_status(), state()),
-        ("sent", PaymentState::InFlight)
-    );
 }
 
 #[tokio::test]

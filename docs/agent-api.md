@@ -65,8 +65,8 @@ first writes a `{"status": "run", …}` line for each run under way, then `{"sta
 `run` line for every change and a `{"status": "problem", "run": "…", "problem": "…"}` line for whatever
 went wrong in a step. It ends when the client closes the connection.
 
-Outside regtest `ring.create` and `ring.join` refuse a ring with a bond and an `open_window_secs` under 10800
-(three hours): its members could lose their bonds although they opened in time.
+Outside regtest `ring.create` and `ring.join` refuse a ring with a bond and an `open_window_secs` under 21600
+(six hours): its members could lose their bonds although they opened in time.
 
 `orders` reads every configured instance's order events in one request over the agent's relay connection,
 keeps the newest version of each (an order is named by its instance and its id together) and only events
@@ -102,9 +102,25 @@ any, is paid), `closed` (the channel went first, or the node cannot tell when, o
 seller whether the completion share was paid), `unpaid` (a seller billed and was never paid) or `unbilled`
 (a buyer was never billed).
 
+A buyer's lease also ends `unbilled` two weeks after it ran its length when its last completion invoice
+expired unpaid, or when the node has no record any more of a completion payment that was under way. That one
+may have been made, so the agent pays nothing more, and `waiting_on` says so, also once the lease has ended.
+
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
+
+`lease.cancel` ends a buyer's lease until the node has taken on its upfront payment, also when that payment
+failed at once. In a lease without a bond it also works later, while the agent makes a failed payment again:
+once the node says that none is out. The node is asked each time: a cancel is refused while a payment is out,
+while the node cannot tell yet whether it goes out, and while the node does not answer. In a lease with a bond
+it is refused from the moment the node has the payment.
+
+Updating an agent from before a grant noted which payments were seen out, on Core Lightning: stop it only while
+no payment of a lease is being made. It took a payment for out while the node still looked for a route. If none
+went out after all, this version ends a lease whose upfront payment that was. A completion payment is made again
+while its invoice is good if the node has it down as failed; if the node has no record of it, the agent pays
+nothing more.
 
 Go back to an older agent only when every run that `lease.list` and `ring.list` show is `finished` or
 `watching`, none is `halted`, their `refused` lists (files the agent could not load) are empty, and no ring is
@@ -114,6 +130,14 @@ could not load. `under_way` alone does not tell: it is also false for a run whos
 configuration any more, or could not be read yet. An older agent refuses the file of a run that holds
 something it does not know yet: it leaves that file as it is, does not step that run, and does not know which
 channel belongs to it.
+
+An agent from before a grant noted which payments were seen out needs more: every run that paid or tried to pay
+to be over, not only watched (also a buyer's whose node cannot tell yet whether its upfront payment goes out: no
+grant shows it), and `grep -l seen_out <data_dir>/policy/grant-*.json` to name no file. One such grant stops it
+from starting any lease or ring, also when that run is over. With the agent stopped, move those it names to
+`policy/done` by hand, once their runs are over and no sooner than a day after those runs began: a grant moved
+earlier no longer counts towards the day's limits. The agent makes that directory only when it first puts a run
+away, so make it yourself if it is not there: `mkdir -m 700 <data_dir>/policy/done`.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance

@@ -123,10 +123,15 @@ pub async fn step(
                     Err(e) => {
                         // A refusal can still change the run (a refused take ends it).
                         store.save(run)?;
-                        // Only a message that came too early may fit later.
-                        if !matches!(e, RingRunError::OutOfOrder(_)) {
-                            link.mark_done(id);
-                            report.problems.push(format!("refused a message: {e}"));
+                        // A message that came too early may fit later, and a node that gave an
+                        // error may answer the next time.
+                        match e {
+                            RingRunError::OutOfOrder(_) => {}
+                            RingRunError::Node(_) => report.node_error(&e),
+                            _ => {
+                                link.mark_done(id);
+                                report.problems.push(format!("refused a message: {e}"));
+                            }
                         }
                     }
                 }

@@ -34,8 +34,9 @@ const BOND_PAY_WAIT_SECS: u32 = 5;
 /// The shortest window of a ring with a bond that this agent offers or joins, in seconds (#79). A
 /// channel counts at the end of the window only once our neighbour's node calls it usable, or the
 /// instance's node has it in its graph: six blocks for either. The window starts with the roster, so
-/// the commits and the bonds, for which the members have an hour, come out of it as well.
-pub const MIN_BONDED_WINDOW_SECS: u64 = 3 * 3_600;
+/// the commits and the bonds, for which the members have an hour, come out of it as well. With half
+/// of six hours gone, fewer than six blocks in the rest is a chance of one in three thousand.
+pub const MIN_BONDED_WINDOW_SECS: u64 = 6 * 3_600;
 
 /// Refuses a ring whose members can lose their bond although they opened in time, because its window
 /// is shorter than [`MIN_BONDED_WINDOW_SECS`]. A lab mines its blocks when it likes, so on regtest any
@@ -49,7 +50,7 @@ pub fn check_bonded_window(terms: &RingTerms) -> Result<(), String> {
     }
     Err(format!(
         "this ring has a bond and gives its members {} seconds to open their channels; this agent \
-         takes part from {MIN_BONDED_WINDOW_SECS} seconds (3 hours) on: a channel counts only after \
+         takes part from {MIN_BONDED_WINDOW_SECS} seconds (6 hours) on: a channel counts only after \
          about six blocks, so a member that opened in time could lose its bond",
         terms.open_window_secs
     ))
@@ -63,7 +64,7 @@ pub struct BondPayment {
     pub invoice: String,
     /// Its payment hash, 64 hex.
     pub payment_hash: String,
-    /// True once our node has a payment out for it.
+    /// True once our node has a payment out for it, until its record says that it failed.
     pub sent: bool,
 }
 
@@ -178,8 +179,10 @@ pub fn waits_on(paid: &Result<Option<String>, BackendError>) -> Option<String> {
 
 /// Pays a bond whose invoice passed [`check_bond_invoice`], unless a payment for it is already
 /// out: our node is asked first, so a restart, or a stop between paying and saving, never pays
-/// twice. Marks the bond sent once a payment is out. Returns why none is, if none is; it is tried
-/// again on a later look.
+/// twice. Marks the bond sent once our node shows a payment out. Some nodes show one while they
+/// still look for a route, so one that then failed is made again; one that our node has no record
+/// of any more may have been made, and nothing more is paid. Returns why no payment is out, if none
+/// is; it is tried again on a later look.
 pub async fn pay_bond(
     backend: &dyn LightningBackend,
     bond: &mut BondPayment,
@@ -197,20 +200,23 @@ pub async fn pay_bond_unless(
     bond_sat: u64,
     held_back: impl Future<Output = Result<Option<&'static str>, BackendError>>,
 ) -> Result<Option<String>, BackendError> {
-    if bond.sent {
-        return Ok(None);
-    }
     // `None` only when our node says plainly it has no payment for this hash.
     let known = backend.payment_lookup(&bond.payment_hash).await?;
     let state = match known {
+        None if bond.sent => return Ok(None),
         None | Some(PaymentState::Failed { .. }) => {
             if let Some(why) = held_back.await? {
+                // Either none was made, or our node says that the last one failed.
+                bond.sent = false;
                 return Ok(Some(why.to_string()));
             }
             let max_fee_msat = routing_reserve_sat(bond_sat).max(10).saturating_mul(1_000);
-            backend
+            let state = backend
                 .pay_invoice(&bond.invoice, max_fee_msat, BOND_PAY_WAIT_SECS)
-                .await?
+                .await?;
+            // Only once this try has an answer: one that ends in an error may have gone out.
+            bond.sent = false;
+            state
         }
         Some(state) => state,
     };

@@ -56,11 +56,12 @@ the window is one hour to two weeks (on regtest, one minute); no node is in a ri
 at least 1 000 sat and at most the capacity, and a ring with a bond has announced channels and a window of
 at most 48 hours.
 
-Outside regtest an agent neither proposes nor joins a ring with a bond and a window under three hours. A
+Outside regtest an agent neither proposes nor joins a ring with a bond and a window under six hours. A
 channel counts at the end of the window only once the receiving member's node calls it usable, or the
 instance's node has it in its graph, and either can take six blocks. In one hour fewer than six come almost
 every second time, and then members that opened at once lose their bonds. The commits and the bonds come out of
-the window too, so a ring that is slow with them has less than the three hours left. A longer window is safer.
+the window too, and a member may open late. With half of the six hours gone, fewer than six blocks come in the
+rest once in three thousand times.
 
 ## Messages
 
