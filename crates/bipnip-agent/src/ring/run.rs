@@ -173,6 +173,16 @@ impl From<bipnip_ln::BackendError> for RingRunError {
     }
 }
 
+/// What a run holds of all that its [`cancel`](RingRun::cancel) changes.
+#[derive(Debug, Clone)]
+pub struct BeforeCancel {
+    state: RingState,
+    closed_at: Option<u64>,
+    outcome_sent: bool,
+    waiting_on: Option<String>,
+    unsent: Vec<Message>,
+}
+
 /// Where a member's part in a ring stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -700,6 +710,11 @@ impl RingRun {
     /// The ring's terms: what the order showed, and what the roster is held to.
     pub fn terms(&self) -> &RingTerms {
         &self.terms
+    }
+
+    /// How many members the ring has, ourselves included: from the order, as its terms are.
+    pub fn slots(&self) -> u8 {
+        self.slots
     }
 
     /// The fee rate our funding transaction will pay, in sat/vB.
@@ -1975,5 +1990,26 @@ impl RingRun {
             }
             _ => Err(RingRunError::OutOfOrder("nothing to cancel at this point")),
         }
+    }
+
+    /// What a [`cancel`](Self::cancel) made now would change, as it is.
+    pub fn before_cancel(&self) -> BeforeCancel {
+        BeforeCancel {
+            state: self.state,
+            closed_at: self.closed_at,
+            outcome_sent: self.outcome_sent,
+            waiting_on: self.waiting_on.clone(),
+            unsent: self.unsent.clone(),
+        }
+    }
+
+    /// Puts back what was there before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again and nothing we owe or wait for is lost.
+    pub fn cancel_not_saved(&mut self, before: BeforeCancel) {
+        self.state = before.state;
+        self.closed_at = before.closed_at;
+        self.outcome_sent = before.outcome_sent;
+        self.waiting_on = before.waiting_on;
+        self.unsent = before.unsent;
     }
 }

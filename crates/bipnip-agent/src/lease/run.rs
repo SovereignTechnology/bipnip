@@ -19,7 +19,8 @@
 //!   buyer's locked HTLC is within [`super::SELLER_CANCEL_MARGIN_BLOCKS`] of its expiry, it gives
 //!   the payment back itself, before the hop in front of it must go on chain for it (#67). The
 //!   buyer, in turn, ends as soon as its own node says the payment came back, whatever messages
-//!   were lost.
+//!   were lost. Until the seller reports a channel it pays the same invoice again first, for as
+//!   long as that is good, but not in a lease with a bond.
 //!
 //! Both runs can be written out and read back ([`SellerRun::to_json`], [`BuyerRun::to_json`],
 //! [`super::store::LeaseStore`]). The caller saves after every message and every tick, and saves
@@ -55,7 +56,8 @@
 //! if its own node saw that too, even if the channel is gone by the time the bill arrives. A
 //! channel that went before that ends the lease with the completion share not owed, whoever
 //! closed it. The buyer pays one completion invoice per lease: a second is taken only after the
-//! first expired with no payment for it out or made.
+//! first expired with no payment for it out or made. A payment that was out and that the buyer's
+//! node has no record of any more may have been made: nothing more is paid then (#139).
 
 use crate::stall::{Dial, Stall};
 use std::path::Path;
@@ -157,6 +159,14 @@ const MAX_COMPLETION_INVOICES: u8 = 8;
 const COMPLETION_BILLING_SECS: u64 = 7 * 24 * 3_600;
 /// How long after a lease ended its buyer waits for the seller's completion invoice.
 const COMPLETION_WAIT_SECS: u64 = 14 * 24 * 3_600;
+/// How long after the contract's date the seller's upfront invoice can still be good: made at the
+/// last moment a seller accepts the contract, for as long as we let it stay payable. The date in
+/// the invoice is the seller's to write, so one dated later is not paid for longer.
+const UPFRONT_GOOD_SECS: u64 =
+    lease_wire::MAX_CONTRACT_AGE_SECS + mostro_core::lease::MAX_HOLD_SECS as u64;
+/// What a buyer's run says when nobody can tell any more whether the last share was paid (#139).
+const NO_RECORD: &str = "our node has no record any more of a completion payment that was under \
+                         way: it may have been made, so nothing more is paid";
 
 /// A message to send.
 #[derive(Debug, Clone)]
@@ -305,6 +315,20 @@ fn outcome_builder(
     Ok(outcome
         .to_event_builder(binding)?
         .custom_created_at(Timestamp::from(ended_at.unwrap_or_default())))
+}
+
+/// Settles the buyer's locked payment with its preimage. A run that stopped after settling and
+/// before it was saved has nothing left to settle.
+async fn settle(
+    lease: &SellerLease,
+    backend: &dyn LightningBackend,
+    secret: &str,
+) -> Result<(), LeaseStepError> {
+    let hash = &lease.contract().payment_hash;
+    if backend.hold_invoice_state(hash).await? == HoldState::Settled {
+        return Ok(());
+    }
+    lease.settle(backend, secret).await
 }
 
 /// Stores the other party's trade key, or checks it has not changed.
@@ -1245,15 +1269,10 @@ impl SellerRun {
                     .as_ref()
                     .ok_or(RunError::OutOfOrder("no lease"))?;
                 let secret = lease_wire::check_preimage(lease.contract(), &preimage)?;
-                // A run that stopped after settling and before it was saved has nothing left
-                // to settle.
-                let settled = backend
-                    .hold_invoice_state(&lease.contract().payment_hash)
-                    .await
-                    .map_err(LeaseStepError::from)?
-                    == HoldState::Settled;
-                if !settled {
-                    lease.settle(backend, secret).await?;
+                // Tried again at once after an error: when the lock is running out, the look at our
+                // node that follows gives the payment back, and there is no later try.
+                if settle(lease, backend, secret).await.is_err() {
+                    settle(lease, backend, secret).await?;
                 }
                 self.state = SellerState::Active;
                 Ok(vec![Outgoing::ToInstance(lease_wire::active(order_id))])
@@ -1268,7 +1287,9 @@ impl SellerRun {
                 Ok(Vec::new())
             }
             (Incoming::Canceled { .. }, SellerState::Invoiced) => {
-                // No channel yet: give the buyer its payment back at once.
+                // No channel yet: give the buyer its payment back at once. If our node fails at
+                // that, the next step does it: nothing is opened from here on.
+                self.canceled_by_instance = true;
                 if let Some(lease) = &self.lease {
                     lease.cancel(backend).await?;
                 }
@@ -1334,13 +1355,23 @@ impl SellerRun {
         };
         match self.state {
             SellerState::Invoiced => {
-                if lease.payment_locked(backend).await? {
+                if self.canceled_by_instance {
+                    lease.cancel(backend).await?;
+                    self.state = SellerState::Canceled;
+                } else if lease.payment_locked(backend).await? {
                     let channels = backend
                         .channels_with(&lease.contract().buyer_node.to_string())
                         .await
                         .map_err(LeaseStepError::from)?;
                     self.channels_before = held::names(&channels);
                     self.state = SellerState::Opening;
+                } else if lease.given_back(backend).await? {
+                    // Nobody can pay an invoice that our node canceled or let run out: by a cancel
+                    // of ours that could not be saved, say. The lease ends as after a cancel.
+                    self.state = SellerState::Canceled;
+                    return Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
+                        order_id, now,
+                    ))]);
                 }
                 Ok(Vec::new())
             }
@@ -1761,6 +1792,13 @@ impl SellerRun {
             order_id, request_id,
         ))])
     }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again. A hold invoice stays canceled at our node: the next
+    /// [`step`](Self::step) finds it so, and ends the lease.
+    pub fn cancel_not_saved(&mut self, before: SellerState) {
+        self.state = before;
+    }
 }
 
 /// Where the buyer's side stands.
@@ -1769,7 +1807,9 @@ impl SellerRun {
 pub enum BuyerState {
     /// The take is sent; waiting for the seller's invoice.
     Taking,
-    /// The upfront payment is locked at the seller's node.
+    /// The upfront payment is out, and locked once it reached the seller's node. One that our node
+    /// gave up on is made again, for as long as the seller's invoice is good; in a lease with a
+    /// bond it ends the lease.
     Paid,
     /// The seller reported a channel; our node is checking it.
     Verifying,
@@ -1783,7 +1823,9 @@ pub enum BuyerState {
     /// The channel was gone before the lease had run its length (or our node cannot tell when
     /// it went): the completion share is not owed.
     Closed,
-    /// The lease ran its length and the seller never billed the completion share in time.
+    /// The lease ran its length and the seller never billed the completion share in time, or its
+    /// last invoice expired unpaid. Also when nobody can tell any more whether the share was paid
+    /// (#139).
     Unbilled,
     /// Over with nothing paid: before the preimage was released, or with our payment given back
     /// before the preimage reached the seller (#67).
@@ -1801,7 +1843,12 @@ pub struct CompletionPayment {
     pub payment_hash: String,
     /// Unix seconds after which it can no longer be paid.
     pub expires_at: u64,
-    /// True once a payment for it was seen out.
+    /// True once a payment for it was seen out, until our node's own record says that it failed
+    /// (#139). A payment that went out just before the agent stopped, and whose record the node
+    /// deleted before the agent looked again, was never seen out and counts as never made. Core
+    /// Lightning can delete the try of a payment that got through and keep one that failed: its
+    /// record then says that the payment failed, and is believed. On Core Lightning an agent from
+    /// before this was told apart set it when its wait ran out, whether or not anything was sent.
     pub sent: bool,
 }
 
@@ -1865,6 +1912,9 @@ pub struct BuyerRun {
     /// The Nostr key the seller's node was bound to at the take. A run stored before this was
     /// kept has none.
     seller_key: Option<PublicKey>,
+    /// The seller's upfront invoice, once we paid it, to pay it again in `Paid`. None once the
+    /// instance canceled the lease, and in a run stored in that state before this was kept.
+    upfront_invoice: Option<String>,
     /// Funding outpoints of the channels our node already had with the seller at the take.
     channels_before: Vec<String>,
     outpoint: Option<String>,
@@ -1910,6 +1960,10 @@ struct BuyerRecord {
     /// reads only a record without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seller_key: Option<String>,
+    /// Left out in every state but `Paid`, the only one that needs it: an agent from before it was
+    /// kept cannot read a record that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upfront_invoice: Option<String>,
     channels_before: Vec<String>,
     outpoint: Option<String>,
     binding: String,
@@ -1959,6 +2013,10 @@ impl BuyerRun {
             state: self.state,
             seller_trade: self.seller_trade.map(|key| key.to_hex()),
             seller_key: seller_key.map(|key| key.to_hex()),
+            upfront_invoice: self
+                .upfront_invoice
+                .clone()
+                .filter(|_| self.state == BuyerState::Paid),
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),
@@ -2000,6 +2058,10 @@ impl BuyerRun {
         if record.bond.is_some() && record.bond_terms.is_none() {
             return Err(corrupt("a bond payment in a lease without a bond"));
         }
+        // What the run waits on is not stored. This one its owner is to see after the end as well,
+        // and no other lease ends unbilled with a payment that was out (#139).
+        let no_record = state == BuyerState::Unbilled
+            && record.completion.as_ref().is_some_and(|kept| kept.sent);
         Ok(BuyerRun {
             instance: stored_key(&record.instance)?,
             order_id: Uuid::parse_str(&record.order_id).map_err(|_| corrupt("the order id"))?,
@@ -2013,9 +2075,10 @@ impl BuyerRun {
             state,
             seller_trade,
             seller_key: record.seller_key.as_deref().map(stored_key).transpose()?,
+            upfront_invoice: record.upfront_invoice,
             channels_before: record.channels_before,
             outpoint: record.outpoint,
-            waiting_on: None,
+            waiting_on: no_record.then(|| NO_RECORD.into()),
             stall: Stall::default(),
             binding: record.binding,
             node_address: record.node_address,
@@ -2069,6 +2132,7 @@ impl BuyerRun {
             state: BuyerState::Taking,
             seller_trade: None,
             seller_key: Some(request.seller_key),
+            upfront_invoice: None,
             channels_before: held::names(&channels),
             outpoint: None,
             waiting_on: None,
@@ -2271,8 +2335,10 @@ impl BuyerRun {
             }
             // A refusal ends a take the instance never accepted. Once it sent us a bond invoice
             // it did accept it, and a refusal (of a take sent twice, say) changes nothing.
+            // While our node gives an error the next look (`tick`) follows it up and says so; what
+            // the instance refused is told now.
             if self.state == BuyerState::Taking && self.bond.is_none() {
-                self.state = BuyerState::Canceled;
+                let _ = self.end_unless_out(backend).await;
             }
             return Err(RunError::Refused(reason.clone()));
         }
@@ -2327,22 +2393,31 @@ impl BuyerRun {
                     self.lease.payment_state(backend).await,
                     Ok(PaymentState::InFlight)
                 ) {
-                    self.state = BuyerState::Paid;
-                    self.waiting_on = None;
+                    self.upfront_is_out(invoice.invoice);
                     return Ok(Vec::new());
                 }
-                // One that has expired cannot be paid any more, and the seller makes no other. It
-                // is given up once our node says that no payment of it is out.
-                let expires = Bolt11Invoice::from_str(&invoice.invoice).ok();
-                let expires = expires.and_then(|parsed| parsed.expires_at());
-                let hash = &self.lease.contract().payment_hash;
-                if expires.is_some_and(|at| at.as_secs() <= now)
-                    && let Ok(None | Some(PaymentState::Failed { .. })) =
-                        backend.payment_lookup(hash).await
-                {
-                    self.waiting_on =
-                        Some("the upfront invoice expired unpaid: the lease cannot go on".into());
-                    return Err(LeaseStepError::Invoice("it has expired".into()).into());
+                // One that has expired is not paid any more, and the seller makes no other. It is
+                // given up once our node says that no payment of it is out. While our node does
+                // not say, nothing is paid either, and it is asked again on the next step.
+                let good_until = self.upfront_good_until(&invoice.invoice);
+                if good_until.is_some_and(|at| at <= now) {
+                    let hash = &self.lease.contract().payment_hash;
+                    let (why, error) = match backend.payment_lookup(hash).await {
+                        Ok(None | Some(PaymentState::Failed { .. })) => (
+                            "the upfront invoice expired unpaid: the lease cannot go on".into(),
+                            LeaseStepError::Invoice("it has expired".into()),
+                        ),
+                        Ok(Some(_)) => {
+                            self.upfront_is_out(invoice.invoice);
+                            return Ok(Vec::new());
+                        }
+                        Err(e) => (
+                            format!("our node gave an error for the upfront payment: {e}"),
+                            e.into(),
+                        ),
+                    };
+                    self.waiting_on = Some(why);
+                    return Err(error.into());
                 }
                 let paid = self
                     .lease
@@ -2353,6 +2428,17 @@ impl BuyerRun {
                         self.config.max_cltv_delta,
                     )
                     .await;
+                // Our node has the payment and cannot tell yet whether it goes out. It is followed
+                // like one that is out ([`Self::follow_upfront`]): our node is asked from then on,
+                // also before the lease ends for a cancel, and with a bond nothing is paid again.
+                if let Err(LeaseStepError::Node(BackendError::Undecided(e))) = &paid {
+                    self.waiting_on = Some(format!(
+                        "our node cannot tell yet whether the upfront payment goes out: {e}"
+                    ));
+                    self.upfront_invoice = Some(invoice.invoice);
+                    self.state = BuyerState::Paid;
+                    return Ok(Vec::new());
+                }
                 // It could not be made now, or whether it went out is not known: a node that is
                 // starting, or that stops while it pays, may call that a refusal. The invoice is
                 // looked at again: a payment that is out is found then, and paying again would
@@ -2367,6 +2453,7 @@ impl BuyerRun {
                     self.waiting_on = Some(format!("the upfront payment failed: {reason}"));
                     return Err(RunError::PaymentFailed(reason));
                 }
+                self.upfront_invoice = Some(invoice.invoice);
                 self.state = BuyerState::Paid;
                 self.waiting_on = None;
                 Ok(Vec::new())
@@ -2400,27 +2487,142 @@ impl BuyerRun {
                 self.state = BuyerState::Active;
                 Ok(Vec::new())
             }
-            (Incoming::Canceled { .. }, BuyerState::Taking) => {
-                self.state = BuyerState::Canceled;
-                Ok(Vec::new())
-            }
-            (Incoming::Canceled { .. }, BuyerState::Paid | BuyerState::Verifying) => {
-                // Our node decides, not the instance: while the payment is still locked at the
-                // seller the lease goes on, and a channel that passes the check is paid for.
-                if !matches!(
-                    self.lease.payment_state(backend).await?,
-                    PaymentState::InFlight
-                ) {
-                    self.state = BuyerState::Canceled;
-                }
+            (
+                Incoming::Canceled { .. },
+                BuyerState::Taking | BuyerState::Paid | BuyerState::Verifying,
+            ) => {
+                self.end_unless_out(backend).await?;
                 Ok(Vec::new())
             }
             _ => Err(RunError::OutOfOrder("the message does not fit this lease")),
         }
     }
 
+    /// The instance said that the lease is over. Our node decides, not the instance: while the
+    /// payment is still locked at the seller the lease goes on, and a channel that passes the check
+    /// is paid for. When that payment comes back the lease is over, and nothing is paid again for
+    /// one canceled, also when our node gives an error now.
+    async fn end_unless_out(
+        &mut self,
+        backend: &dyn LightningBackend,
+    ) -> Result<(), LeaseStepError> {
+        self.upfront_invoice = None;
+        // A try that ended in an error leaves the lease in `Taking`, and may have gone out. From
+        // `Paid` the payment is only followed, whatever the seller's invoice still says.
+        if self.state == BuyerState::Taking {
+            self.state = BuyerState::Paid;
+        }
+        if self.unreleased_payment(backend).await? != PaymentState::InFlight {
+            self.state = BuyerState::Canceled;
+        }
+        self.waiting_on = None;
+        Ok(())
+    }
+
+    /// Our node showed a payment of the seller's upfront invoice out: the lease follows it from now
+    /// on. The invoice is kept, to be paid again, only if it is the one we would have paid.
+    fn upfront_is_out(&mut self, bolt11: String) {
+        let (contract, max_cltv) = (self.lease.contract(), self.config.max_cltv_delta);
+        if super::check_upfront_invoice(&bolt11, contract, max_cltv).is_ok() {
+            self.upfront_invoice = Some(bolt11);
+        }
+        self.state = BuyerState::Paid;
+        self.waiting_on = None;
+    }
+
+    /// When the seller's upfront invoice stops being good (unix seconds): when it says, and never
+    /// later than one made in time for this contract can be. `None` for one that cannot be read.
+    fn upfront_good_until(&self, bolt11: &str) -> Option<u64> {
+        let expires_at = Bolt11Invoice::from_str(bolt11).ok()?.expires_at()?;
+        Some(expires_at.as_secs().min(self.upfront_over_at()))
+    }
+
+    /// When no upfront invoice made in time for this contract is good any more (unix seconds).
+    fn upfront_over_at(&self) -> u64 {
+        (self.lease.contract().created_at).saturating_add(UPFRONT_GOOD_SECS)
+    }
+
+    /// Where the upfront payment stands as the lease is canceled, up to `Verifying`. The preimage
+    /// has never left us by then, and the seller takes no payment for a lease that was canceled: one
+    /// that our node has no record of counts as failed.
+    async fn unreleased_payment(
+        &self,
+        backend: &dyn LightningBackend,
+    ) -> Result<PaymentState, LeaseStepError> {
+        let hash = &self.lease.contract().payment_hash;
+        let known = backend.payment_lookup(hash).await?;
+        Ok(known.unwrap_or_else(|| PaymentState::Failed {
+            reason: "our node has no record of it".into(),
+        }))
+    }
+
+    /// The look at our node in `Paid`. A payment that failed is made again while the seller's
+    /// invoice is good: our node may only have found no route in time. Once the invoice has
+    /// expired nothing is paid and nothing is billed, so the lease is over. That is also how it
+    /// ends when the seller gave the payment back and its channel report never reached us (#67):
+    /// its node takes no payment for that invoice any more. While the payment is still locked, we
+    /// wait.
+    ///
+    /// In a lease with a bond nothing is paid again. A payment that gets through late can leave the
+    /// channel too little time before the bond's window ends, and the instance takes the bond then.
+    /// A lease that ends before a channel is reported gives it back. While our node has no record of
+    /// the payment, such a lease goes on until the invoice we kept has expired: after a restart of
+    /// ours the node may still be looking for a route for it.
+    async fn follow_upfront(
+        &mut self,
+        backend: &dyn LightningBackend,
+        now: u64,
+    ) -> Result<(), RunError> {
+        let known = backend
+            .payment_lookup(&self.lease.contract().payment_hash)
+            .await
+            .map_err(LeaseStepError::from)?;
+        let failed = match known {
+            None => None,
+            Some(PaymentState::Failed { reason }) => Some(reason),
+            Some(_) => {
+                self.waiting_on = None;
+                return Ok(());
+            }
+        };
+        let bonded = self.bond_terms.is_some();
+        let kept = (self.upfront_invoice.clone()).filter(|_| !bonded || failed.is_none());
+        let good = |bolt11: &String| self.upfront_good_until(bolt11).is_some_and(|at| now < at);
+        let Some(invoice) = kept.filter(good) else {
+            self.state = BuyerState::Canceled;
+            self.waiting_on = None;
+            return Ok(());
+        };
+        let reason = failed.unwrap_or_else(|| "our node has no record of it".into());
+        if bonded {
+            self.waiting_on = Some(format!(
+                "the upfront payment may still go out, or the lease ends with its invoice: {reason}"
+            ));
+            return Ok(());
+        }
+        let (max_fee_msat, max_cltv_delta) = (self.config.max_fee_msat, self.config.max_cltv_delta);
+        let again = self
+            .lease
+            .pay_upfront(backend, &invoice, max_fee_msat, max_cltv_delta)
+            .await;
+        let next = match &again {
+            Ok(PaymentState::Failed { reason }) => reason.clone(),
+            Ok(_) => {
+                self.waiting_on = None;
+                return Ok(());
+            }
+            Err(e) => e.to_string(),
+        };
+        self.waiting_on = Some(format!(
+            "the upfront payment failed ({reason}) and is made again: {next}"
+        ));
+        again?;
+        Ok(())
+    }
+
     /// Looks at our node, at `now` (unix seconds). After the take, in a lease with a bond: pays
-    /// the bond invoice that passed our checks, once. Once the channel the seller reported passes
+    /// the bond invoice that passed our checks, once. Until the seller reports a channel: pays the
+    /// upfront invoice again if our node gave up on it and no bond is at stake. Once the channel the seller reported passes
     /// the check, and only while our payment is still locked, releases the preimage to the
     /// seller's trade key. Once the lease is active: watches the channel, and pays the
     /// completion invoice we accepted.
@@ -2434,21 +2636,25 @@ impl BuyerRun {
             return Ok(Vec::new());
         }
         if self.state == BuyerState::Taking {
-            // Once it is out, what we wait on is no longer the bond's to say.
-            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms)
-                && !bond.sent
-            {
+            if let (Some(bond), Some(terms)) = (&mut self.bond, &self.bond_terms) {
+                let was_out = bond.sent;
                 let paid = bond::pay_bond(backend, bond, terms.bond_sat).await;
-                self.waiting_on = bond::waits_on(&paid);
+                // While it is out, what we wait on is not the bond's to say.
+                if !was_out || !bond.sent {
+                    self.waiting_on = bond::waits_on(&paid);
+                }
                 paid.map_err(LeaseStepError::from)?;
             }
             return Ok(Vec::new());
         }
-        if matches!(self.state, BuyerState::Paid | BuyerState::Released) {
+        if self.state == BuyerState::Paid {
+            self.follow_upfront(backend, now).await?;
+            return Ok(Vec::new());
+        }
+        if self.state == BuyerState::Released {
             // Our payment came back: the seller gave it back at the end of its lock, before our
-            // preimage reached it, or after its channel report never reached us (#67). No
-            // message is left to come. Nothing is paid and nothing is billed, so the lease is
-            // over. While the payment is still locked, we wait.
+            // preimage reached it (#67). No message is left to come. Nothing is paid and nothing
+            // is billed, so the lease is over. While the payment is still locked, we wait.
             if matches!(
                 self.lease.payment_state(backend).await?,
                 PaymentState::Failed { .. }
@@ -2466,14 +2672,33 @@ impl BuyerRun {
         }
         // Our node first: the payment can come back while we still wait for the seller's trade
         // key, and then there is nobody left to wait for.
-        match self.lease.payment_state(backend).await? {
-            PaymentState::InFlight => {}
+        let hash = &self.lease.contract().payment_hash;
+        match backend
+            .payment_lookup(hash)
+            .await
+            .map_err(LeaseStepError::from)?
+        {
+            Some(PaymentState::InFlight) => {}
             // The seller gave the payment back, or it timed out: there is nothing to release for.
-            PaymentState::Failed { .. } => {
+            Some(PaymentState::Failed { .. }) => {
                 self.state = BuyerState::Canceled;
+                self.waiting_on = None;
                 return Ok(Vec::new());
             }
-            PaymentState::Succeeded { .. } => {
+            // The seller reported a channel for a payment it cannot hold yet. As in `Paid`, one may
+            // still go out while its invoice is good: after a restart of ours the node may still be
+            // looking for a route for it. The invoice is not stored in this state, so the wait is
+            // for the latest time that any invoice of this contract can be good.
+            None => {
+                if now < self.upfront_over_at() {
+                    self.waiting_on = Some("our node has no record of the upfront payment".into());
+                } else {
+                    self.state = BuyerState::Canceled;
+                    self.waiting_on = None;
+                }
+                return Ok(Vec::new());
+            }
+            Some(PaymentState::Succeeded { .. }) => {
                 return Err(RunError::OutOfOrder(
                     "the payment settled before the preimage was released",
                 ));
@@ -2481,6 +2706,7 @@ impl BuyerRun {
         }
         let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
         else {
+            self.waiting_on = None;
             return Ok(Vec::new());
         };
         // The channel can be spliced once it is confirmed, and our node shows it at another outpoint
@@ -2667,8 +2893,11 @@ impl BuyerRun {
     /// look at our node, so it is on disk before any payment leaves.
     ///
     /// **One completion payment per lease.** A different invoice replaces the one kept only once
-    /// that one has expired and our node says no payment for it is out or made; otherwise it is
-    /// refused.
+    /// that one has expired and our node says that no payment for it is out or made. It is refused
+    /// for good when the share is paid. Until that is known it is looked at again later: the
+    /// payment under way may fail, and our clock may be behind the seller's. A payment that was
+    /// out and that our node has no record of any more may have been made (#139): no other invoice
+    /// is taken then, unless the record turns up again and says that it failed.
     async fn accept_completion(
         &mut self,
         invoice: &LeaseInvoice,
@@ -2682,30 +2911,41 @@ impl BuyerRun {
             .ok()
             .and_then(|parsed| parsed.expires_at())
             .map_or(0, |at| at.as_secs());
-        if let Some(kept) = &self.completion {
-            if kept.invoice == invoice.invoice {
-                return Ok(Vec::new());
-            }
-            if now < kept.expires_at {
-                return Err(bond_error(
-                    "a completion invoice for this lease is already being paid".into(),
-                ));
-            }
-            match backend
-                .payment_lookup(&kept.payment_hash)
-                .await
-                .map_err(LeaseStepError::from)?
-            {
-                None | Some(PaymentState::Failed { .. }) => {}
-                Some(_) => {
-                    return Err(bond_error(
-                        "the completion share is already paid, or its payment is under way".into(),
-                    ));
-                }
-            }
+        let kept = self.completion.as_mut();
+        if (kept.as_ref()).is_some_and(|kept| kept.invoice == invoice.invoice) {
+            return Ok(Vec::new());
         }
+        // Before the one kept is looked at: a message that is looked at again must end some time.
         if now >= expires_at {
             return Err(bond_error("the completion invoice has expired".into()));
+        }
+        if let Some(kept) = kept {
+            let known = backend
+                .payment_lookup(&kept.payment_hash)
+                .await
+                .map_err(LeaseStepError::from)?;
+            // As in `pay_completion`, also when the other invoice is refused below: the record may
+            // be gone at the next look.
+            match known {
+                Some(PaymentState::Failed { .. }) => kept.sent = false,
+                Some(PaymentState::InFlight | PaymentState::Succeeded { .. }) => kept.sent = true,
+                None => {}
+            }
+            match known {
+                Some(PaymentState::Succeeded { .. }) => {
+                    return Err(bond_error("the completion share is already paid".into()));
+                }
+                Some(PaymentState::InFlight) => {
+                    return Err(RunError::OutOfOrder("a completion payment is under way"));
+                }
+                None if kept.sent => return Err(RunError::OutOfOrder(NO_RECORD)),
+                None | Some(PaymentState::Failed { .. }) if now < kept.expires_at => {
+                    return Err(RunError::OutOfOrder(
+                        "another completion invoice for this lease is still good",
+                    ));
+                }
+                None | Some(PaymentState::Failed { .. }) => {}
+            }
         }
         self.look(backend).await?;
         if !self.watch.ran(contract.terms.duration_blocks) {
@@ -2753,8 +2993,7 @@ impl BuyerRun {
             return Ok(());
         }
         if ran {
-            let ended_at = self.ended_at.unwrap_or(now);
-            if now >= ended_at.saturating_add(COMPLETION_WAIT_SECS) {
+            if self.billing_over(now) {
                 self.state = BuyerState::Unbilled;
             } else {
                 self.waiting_on = Some("the seller's completion invoice".into());
@@ -2765,8 +3004,18 @@ impl BuyerRun {
         Ok(())
     }
 
+    /// True once the seller has had [`COMPLETION_WAIT_SECS`] to be paid, counted from the end that
+    /// stands: a reorganisation can take one back (#137).
+    fn billing_over(&self, now: u64) -> bool {
+        self.ended_at
+            .is_some_and(|ended_at| now >= ended_at.saturating_add(COMPLETION_WAIT_SECS))
+    }
+
     /// Pays the completion invoice we kept, once: our node is asked first, so a restart, or a
-    /// stop between paying and saving, never pays it twice.
+    /// stop between paying and saving, never pays it twice. When a payment was out and our node
+    /// has no record of it any more, nobody can tell whether the share was paid, and nothing more
+    /// is paid (#139). An invoice that no payment was seen out for stays payable without a record:
+    /// a payment that found no route may leave none.
     async fn pay_completion(
         &mut self,
         mut kept: CompletionPayment,
@@ -2777,6 +3026,12 @@ impl BuyerRun {
             .payment_lookup(&kept.payment_hash)
             .await
             .map_err(LeaseStepError::from)?;
+        // Only our node's own record takes back that a payment was out: not one that was held back,
+        // nor the invoice's expiry. Kept only once the next try has an answer: one that ends in an
+        // error may have gone out.
+        if matches!(known, Some(PaymentState::Failed { .. })) {
+            kept.sent = false;
+        }
         let ran = self.watch.ran(self.lease.contract().terms.duration_blocks);
         let state = match known {
             // A reorganisation that moved the funding tx took the lease back below its length
@@ -2798,11 +3053,24 @@ impl BuyerRun {
                 }
                 return Ok(());
             }
-            Some(PaymentState::Failed { .. }) | None if now >= kept.expires_at => {
-                kept.sent = false;
+            // Its owner is told, and the lease ends after the usual wait, as one never billed.
+            None if kept.sent => {
                 self.completion = Some(kept);
-                self.waiting_on =
-                    Some("the completion invoice expired unpaid; waiting for a new one".into());
+                self.waiting_on = Some(NO_RECORD.into());
+                if self.billing_over(now) {
+                    self.state = BuyerState::Unbilled;
+                }
+                return Ok(());
+            }
+            Some(PaymentState::Failed { .. }) | None if now >= kept.expires_at => {
+                self.completion = Some(kept);
+                if self.billing_over(now) {
+                    self.state = BuyerState::Unbilled;
+                    self.waiting_on = None;
+                } else {
+                    self.waiting_on =
+                        Some("the completion invoice expired unpaid; waiting for a new one".into());
+                }
                 return Ok(());
             }
             Some(PaymentState::Failed { .. }) | None => backend
@@ -2829,7 +3097,6 @@ impl BuyerRun {
                 self.waiting_on = Some("the completion payment is under way".into());
             }
             PaymentState::Failed { reason } => {
-                kept.sent = false;
                 self.waiting_on = Some(format!("the completion payment failed: {reason}"));
             }
         }
@@ -2837,16 +3104,38 @@ impl BuyerRun {
         Ok(())
     }
 
-    /// Backs out before paying. After the payment is locked there is nothing for the buyer to
-    /// cancel: the seller gives the payment back, or it times out.
-    pub fn cancel(&mut self, request_id: u64) -> Result<Vec<Outgoing>, RunError> {
-        if self.state != BuyerState::Taking {
+    /// Backs out before paying, or once our node says that the upfront payment failed: without a
+    /// bond that one is made again until this. Our node is asked each time, also in `Taking`: a try
+    /// that ended in an error may have gone out. After the payment is locked there is nothing for
+    /// the buyer to cancel: the seller gives the payment back, or it times out.
+    pub async fn cancel(
+        &mut self,
+        backend: &dyn LightningBackend,
+        request_id: u64,
+    ) -> Result<Vec<Outgoing>, RunError> {
+        let nothing_out = match self.state {
+            BuyerState::Taking => true,
+            BuyerState::Paid | BuyerState::Verifying => self.bond_terms.is_none(),
+            _ => false,
+        } && matches!(
+            self.unreleased_payment(backend).await?,
+            PaymentState::Failed { .. }
+        );
+        if !nothing_out {
             return Err(RunError::OutOfOrder("nothing to cancel at this point"));
         }
         self.state = BuyerState::Canceled;
+        self.waiting_on = None;
         Ok(vec![Outgoing::ToInstance(lease_wire::cancel(
             self.order_id,
             request_id,
         ))])
+    }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, and what
+    /// the run waited on, so that it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: BuyerState, waiting_on: Option<String>) {
+        self.state = before;
+        self.waiting_on = waiting_on;
     }
 }

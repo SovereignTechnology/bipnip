@@ -31,13 +31,14 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use bipnip_ln::LightningBackend;
+use bipnip_ln::{BackendError, LightningBackend};
 use mostro_core::node_binding::Network;
 use mostro_core::prelude::Message;
 use nostr_sdk::prelude::{
     Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, PublicKey, Timestamp,
 };
 
+use super::LeaseStepError;
 use super::run::{BuyerRun, BuyerState, Outgoing, RunError, SellerRun};
 use super::store::{LeaseStore, StoreError};
 use crate::config::{PublishOutcomes, Repeats};
@@ -448,9 +449,25 @@ async fn send_all(link: &Link, outgoing: &[Outgoing], report: &mut StepReport) -
 
 /// Whether a refused message should be looked at again: one that came too early may fit later
 /// (relays do not promise an order, and a completion invoice can arrive before our node agrees
-/// the lease is over), and a payment our node could not make now may go through later.
+/// the lease is over), a payment our node could not make now may go through later, and a node that
+/// gave an error may answer the next time. A buyer sends its preimage once: lost to such an error,
+/// it would leave the seller unpaid.
 fn retry_later(error: &RunError) -> bool {
-    matches!(error, RunError::OutOfOrder(_) | RunError::PaymentFailed(_))
+    matches!(
+        error,
+        RunError::OutOfOrder(_)
+            | RunError::PaymentFailed(_)
+            | RunError::Step(LeaseStepError::Node(_))
+    )
+}
+
+/// The error of our node that a message is looked at again for, if it was one. The run does not
+/// say it anywhere else, so it goes in the step's report.
+fn node_failed(error: &RunError) -> Option<&BackendError> {
+    match error {
+        RunError::Step(LeaseStepError::Node(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// Saves a seller's new run, then sends its offer at `now` (unix seconds). If no relay takes it,
@@ -536,6 +553,7 @@ pub async fn step_seller(
         Vec::new()
     }));
     let mut asked = None;
+    let mut node_errors = Vec::new();
     loop {
         // The buyer's messages, as soon as we wait for one and know whom to ask: that may be only
         // since the message just handled. They are read before the look at our node below, which
@@ -581,6 +599,7 @@ pub async fn step_seller(
             Err(e) => {
                 // A refusal can still change the run (a refused offer ends it).
                 store.save_seller(run)?;
+                node_errors.extend(node_failed(&e).cloned());
                 if !retry_later(&e) {
                     link.mark_done(message.id);
                     report.problems.push(format!("refused a message: {e}"));
@@ -618,6 +637,10 @@ pub async fn step_seller(
                 .map_err(|save| save.after_node_error(&e))?;
             report.problems.push(format!("node: {e}"));
         }
+    }
+    // After the look at our node, which may have failed the same way: told once.
+    for e in &node_errors {
+        report.node_error(e);
     }
     if run.outcome_owed() {
         let done = match (link.outcomes.allows(run.announced()), run.outcome_event()) {
@@ -665,7 +688,10 @@ pub async fn step_buyer(
     }
     match link.poll().await {
         Err(e) => report.problems.push(e),
-        Ok(received) => {
+        Ok(mut received) => {
+            // That the lease is canceled comes first: the seller's invoice, read again after a try
+            // that failed, is not paid for a lease that is already over.
+            received.sort_by_key(|m| !matches!(m.incoming, Incoming::Canceled { .. }));
             for message in received {
                 match run
                     .on_message(message.incoming, &message.sender, &checked, now)
@@ -686,6 +712,9 @@ pub async fn step_buyer(
                     }
                     Err(e) => {
                         store.save_buyer(run)?;
+                        if let Some(e) = node_failed(&e) {
+                            report.node_error(e);
+                        }
                         if !retry_later(&e) {
                             link.mark_done(message.id);
                             report.problems.push(format!("refused a message: {e}"));

@@ -1679,6 +1679,124 @@ async fn a_preimage_is_found_in_a_round_that_could_not_read_the_instance() {
     assert!(report.problems[0].contains("could not be read"));
 }
 
+/// The seller's node gives errors when it is to settle. The buyer sends its preimage once, so the
+/// message is not marked done: the payment is settled at the next look. The error is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preimage_the_node_failed_at_is_settled_at_the_next_look() {
+    let mut wired = Wired::new("settle-failed").await;
+    let (mut seller, buyer) = until_released(&mut wired).await;
+    let mut link = wired.seller_link().await;
+    // It is asked twice in one look.
+    wired.stage.world.lock().expect("world").fail_settles = 2;
+    for (state, held, problems) in [
+        (SellerState::Opened, HoldState::Accepted, 1),
+        (SellerState::Active, HoldState::Settled, 0),
+    ] {
+        let (node, store) = (&wired.stage.seller_node, &wired.seller_store);
+        let report = step_seller(&mut seller, &mut link, node, store, NOW).await;
+        let told = report.expect("step").problems;
+        assert_eq!(told.len(), problems, "{told:?}");
+        let of_the_node = |line: &String| line.starts_with("node: ") && line.ends_with("no answer");
+        assert!(told.iter().all(of_the_node), "{told:?}");
+        assert_eq!(seller.state(), state);
+        assert_eq!(wired.stage.hold_state(&buyer).await, held);
+    }
+}
+
+/// The seller's node gives one error when it is to settle, with the lock running out: the look at
+/// the node in the same step gives the payment back then, so the settle is tried again before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preimage_the_node_failed_at_once_is_settled_before_the_payment_goes_back() {
+    let mut wired = Wired::new("settle-at-the-end").await;
+    let (mut seller, buyer) = until_released(&mut wired).await;
+    let stage = &wired.stage;
+    stage.at_height(1_000);
+    stage.lock_expires_at(&buyer, 1_000 + SELLER_CANCEL_MARGIN_BLOCKS);
+    let mut link = wired.seller_link().await;
+    stage.world.lock().expect("world").fail_settles = 1;
+    let (node, store) = (&stage.seller_node, &wired.seller_store);
+    let report = step_seller(&mut seller, &mut link, node, store, NOW).await;
+    let told = report.expect("step").problems;
+    assert_eq!(seller.state(), SellerState::Active, "{told:?}");
+    assert_eq!(stage.hold_state(&buyer).await, HoldState::Settled);
+}
+
+/// The buyer's node gives an error while it handles the instance's cancel, and not at the look
+/// after it: the payment came back, and is not made again for a lease that was canceled.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_paid_again_after_a_cancel_the_buyers_node_failed_at() {
+    let wired = Wired::new("cancel-failed-once").await;
+    let stage = &wired.stage;
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let hash = buyer.contract().payment_hash.clone();
+    stage.set_payment(&hash, super::no_route());
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    link.deliver(vec![to_buyer(stage, &stage.canceled(), NOW)], true);
+    stage.world.lock().expect("world").fail_payment_lookups = 1;
+    let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+    let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+    let told = report.expect("step").problems;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert_eq!(stage.payment(&buyer).await, super::no_route());
+}
+
+/// The buyer's node gives an error while it handles the instance's cancel: the cancel is looked at
+/// again, and still ends the lease once the node says that the payment came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_the_buyers_node_failed_at_is_looked_at_again() {
+    let wired = Wired::new("cancel-failed").await;
+    let stage = &wired.stage;
+    let (_seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    let hash = buyer.contract().payment_hash.clone();
+    stage.set_payment(&hash, super::no_route());
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    link.deliver(vec![to_buyer(stage, &stage.canceled(), NOW)], true);
+    // The message, and the look at the node after it.
+    stage.world.lock().expect("world").fail_payment_lookups = 2;
+    for (state, problems) in [(BuyerState::Paid, 1), (BuyerState::Canceled, 0)] {
+        let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+        let report = report.expect("step");
+        assert_eq!(report.handled, 1 - problems);
+        let told = report.problems;
+        assert_eq!(told.len(), problems, "told once: {told:?}");
+        assert_eq!(buyer.state(), state);
+    }
+}
+
+/// A completion payment was out, and the node has no record of it any more. That a payment is held
+/// back, as one made again too soon is, says nothing about the one that was out: nothing is paid,
+/// then or later (#139).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_held_back_does_not_say_that_the_one_before_it_failed() {
+    let wired = Wired::new("held-back").await;
+    let stage = &wired.stage;
+    let (_seller, mut buyer) = stage.billed().await;
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let mut step = async |buyer: &mut BuyerRun, now| {
+        let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(buyer, &mut link, node, store, now).await;
+        report.expect("step");
+    };
+    // Under way, and the node keeps no record of it.
+    let world = || stage.world.lock().expect("world");
+    world().pays_nothing = Some(Ok(PaymentState::InFlight));
+    step(&mut buyer, NOW).await;
+    assert!(buyer.completion().is_some_and(|kept| kept.sent));
+    world().pays_nothing = None;
+    let paid = stage.payments();
+    for later in [1, 10, HOLD_SECS + 20] {
+        step(&mut buyer, NOW + later).await;
+        assert!(buyer.completion().is_some_and(|kept| kept.sent));
+        assert_eq!(stage.payments(), paid, "paid again after {later} s");
+    }
+    let why = buyer.waiting_on().expect("a reason");
+    assert!(why.contains("no record"), "{why}");
+}
+
 /// The same deadline, and the seller first learns whose preimage it waits for in that very round.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preimage_is_found_in_the_round_that_names_the_buyer() {
@@ -1977,6 +2095,35 @@ async fn every_payment_of_a_lease_waits_for_its_payees_binding() {
     // has ended leaves it out, so its channel is held there too.
     assert!(buyer.seller_key().is_some());
     assert!(!buyer.to_json().expect("json").contains("seller_key"));
+}
+
+/// A seller's invoice whose payment failed is read again at every step. Once the instance's word
+/// that the lease is over is there too, it is not paid any more, although it was written first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upfront_invoice_is_not_paid_beside_a_cancel_of_its_lease() {
+    let wired = Wired::on("canceled-upfront", LocalRelay::builder().build()).await;
+    let stage = &wired.stage;
+    let (_, mut buyer, upfront) = stage.taken().await;
+    wired.seller_says(BindingAction::Bind, NOW - 60).await;
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+    let invoice = to_buyer(stage, &upfront, NOW);
+    stage.no_route(true);
+    link.deliver(vec![invoice.clone()], true);
+    let stepped = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+    stepped.expect("step");
+    assert_eq!((buyer.state(), stage.tries()), (BuyerState::Taking, 1));
+
+    // After a restart nothing holds the next try back.
+    stage.no_route(false);
+    let mut buyer = stage.stored(&buyer, &buyer.to_json().expect("json"));
+    let mut link = Wired::given_link(stage, wired.instance.client.clone());
+    let canceled = to_buyer(stage, &stage.canceled(), NOW + 60);
+    link.deliver(vec![invoice, canceled], true);
+    let stepped = step_buyer(&mut buyer, &mut link, node, store, NOW + 120).await;
+    assert_eq!(stepped.expect("step").problems, Vec::<String>::new());
+    assert_eq!(buyer.state(), BuyerState::Canceled);
+    assert_eq!((stage.tries(), stage.payments()), (1, 0));
 }
 
 /// An upfront invoice that our node could not pay in time is given up, and said to be, once the

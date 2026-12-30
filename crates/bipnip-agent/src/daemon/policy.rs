@@ -59,6 +59,41 @@ pub struct Ask {
     /// parts per billion (as the order book shows it), at the largest capacity offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sale_ppb_per_block: Option<u64>,
+    /// For a lease taken: what it gives for the fee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<AskedLease>,
+    /// For a ring: how it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<AskedRing>,
+}
+
+/// The terms of a lease to take that no limit weighs. An approval is for them all the same: they
+/// come from the order, which can be published again with others while the request waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedLease {
+    /// How long the channel is kept open, in blocks.
+    pub duration_blocks: u32,
+    /// Confirmations of the channel that we wait for before the seller is paid.
+    pub min_confirmations: u32,
+    /// The share of the fee that is paid upfront, in percent.
+    pub upfront_percent: u8,
+    /// Whether the channel is announced.
+    pub announce: bool,
+}
+
+/// The same for a ring to create or join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedRing {
+    /// How many members the ring has.
+    pub slots: u8,
+    /// How long they have to open their channels, in seconds.
+    pub open_window_secs: u64,
+    /// Whether the channels are announced.
+    pub announce: bool,
+    /// What every member's node must show in the public graph.
+    pub rules: mostro_core::rules::Rules,
 }
 
 fn no_feerate_limit() -> u64 {
@@ -66,19 +101,33 @@ fn no_feerate_limit() -> u64 {
 }
 
 impl Ask {
-    /// True when `self` asks for no more than `shown` did, of the same peer, and sells for no
-    /// less: what an approval of `shown` covers.
+    /// True when `self` asks for no more than `shown` did, of the same peer, and gives no less for
+    /// it: what an approval of `shown` covers.
     pub fn within(&self, shown: &Ask) -> bool {
         let sale_within = match (self.sale_ppb_per_block, shown.sale_ppb_per_block) {
             (Some(now), Some(then)) => now >= then,
             (None, None) => true,
             _ => false,
         };
+        // A request parked before these terms were kept shows none: it passes as it did then.
+        let lease_within = match (&self.lease, &shown.lease) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(now), Some(then)) => {
+                now.duration_blocks >= then.duration_blocks
+                    && now.min_confirmations >= then.min_confirmations
+                    && now.upfront_percent <= then.upfront_percent
+                    && now.announce == then.announce
+            }
+        };
+        let ring_within = shown.ring.is_none() || self.ring == shown.ring;
         self.fee_sat <= shown.fee_sat
             && self.capacity_sat <= shown.capacity_sat
             && self.bond_sat <= shown.bond_sat
             && self.feerate_sat_vb <= shown.feerate_sat_vb
             && sale_within
+            && lease_within
+            && ring_within
             && self.peer == shown.peer
     }
 }
@@ -214,6 +263,11 @@ pub struct Paid {
     pub hash: String,
     /// The invoice's amount, in millisatoshi (routing fees are capped apart, per payment).
     pub msat: u64,
+    /// True once the node showed the payment out or made, until its record says that it failed: it
+    /// then counts also when the node has no record of it any more (#139). Left out while false; an
+    /// agent from before it was kept cannot read a grant that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen_out: bool,
 }
 
 /// What one run was allowed, and what it has used of it.
@@ -238,20 +292,29 @@ pub struct Grant {
     /// The parked request the run was approved from, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// True while the file lacks something noted here, because it could not be saved.
+    #[serde(skip)]
+    unsaved: bool,
 }
 
 impl Grant {
-    /// A grant for a run that starts now.
+    /// A grant for a run that starts now. The terms of its lease or its ring are left out: only an
+    /// approval is for them, and an agent from before they were kept refuses a grant that has them.
     pub fn new(run: String, at: u64, ask: Ask, approved: bool) -> Self {
         Grant {
             run,
             at,
-            ask,
+            ask: Ask {
+                lease: None,
+                ring: None,
+                ..ask
+            },
             approved,
             paid: Vec::new(),
             opened_sat: 0,
             session: None,
             approval: None,
+            unsaved: false,
         }
     }
 
@@ -463,9 +526,10 @@ fn refused(why: String) -> BackendError {
 /// open to before it promises a channel ([`LightningBackend::refuses_peer`]).
 ///
 /// A payment or an open is written into the grant before the node is asked, so a crash cannot
-/// forget it. A payment the node says failed, or never heard of, no longer counts: an invoice
-/// that expired and was replaced does not use the allowance twice. An open the node could not
-/// answer for (it was unreachable) stays counted.
+/// forget it. A payment the node says failed no longer counts, nor does one it has no record of
+/// that was never seen out: an invoice that expired and was replaced does not use the allowance
+/// twice. One that was seen out may have been made, and counts without a record too (#139). An
+/// open the node could not answer for (it was unreachable) stays counted.
 pub struct Guard<'a> {
     inner: &'a dyn LightningBackend,
     store: &'a PolicyStore,
@@ -507,11 +571,38 @@ impl<'a> Guard<'a> {
         let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = grant.clone();
         change(&mut next);
+        next.unsaved = false;
         self.store
             .save_grant(&next)
             .map_err(|e| BackendError::Unavailable(format!("policy: {e}")))?;
         *grant = next;
         Ok(())
+    }
+
+    /// Notes in the grant whether the payment `hash` is out or made, as `state`, the node's own
+    /// record, shows it, if it is one of the run's. One that failed is no longer: the run may
+    /// replace it then, also once the node has deleted that record.
+    ///
+    /// The node's answer stands also when this cannot be saved. A payment that is out counts from
+    /// now on all the same, and the next answer saves it; one that failed counts until it is saved.
+    fn note_seen(&self, hash: &str, state: &PaymentState) {
+        let seen_out = !matches!(state, PaymentState::Failed { .. });
+        let differs = |paid: &Paid| paid.hash == hash && paid.seen_out != seen_out;
+        let grant = self.snapshot();
+        let news = grant.paid.iter().any(differs);
+        if !news && !grant.unsaved {
+            return;
+        }
+        let note = |grant: &mut Grant| {
+            for paid in grant.paid.iter_mut().filter(|paid| paid.hash == hash) {
+                paid.seen_out = seen_out;
+            }
+        };
+        if self.record(note).is_err() && news && seen_out {
+            let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            note(&mut grant);
+            grant.unsaved = true;
+        }
     }
 }
 
@@ -565,10 +656,12 @@ impl LightningBackend for Guard<'_> {
         let grant = self.snapshot();
         let mut committed = 0u64;
         for paid in grant.paid.iter().filter(|paid| paid.hash != hash) {
-            match self.inner.payment_lookup(&paid.hash).await {
-                // Failed, or the node says it never had it: nothing left the wallet.
-                Ok(None | Some(PaymentState::Failed { .. })) => {}
-                // Paid, under way, or the node could not say: it counts.
+            match self.payment_lookup(&paid.hash).await {
+                // It failed: nothing left the wallet.
+                Ok(Some(PaymentState::Failed { .. })) => {}
+                // The node has no record of it, and it was never seen out: the same.
+                Ok(None) if !paid.seen_out => {}
+                // Paid, under way, or the node could not say, or no longer can: it counts.
                 _ => committed = committed.saturating_add(paid.msat),
             }
         }
@@ -580,26 +673,41 @@ impl LightningBackend for Guard<'_> {
             )));
         }
         self.record(|grant| {
+            // The same invoice paid again: that it was seen out before stands.
+            let seen_out = (grant.paid.iter()).any(|paid| paid.hash == hash && paid.seen_out);
             grant.paid.retain(|paid| paid.hash != hash);
             grant.paid.push(Paid {
                 hash: hash.clone(),
                 msat,
+                seen_out,
             });
         })?;
-        self.inner
+        let state = self
+            .inner
             .pay_invoice(bolt11, max_fee_msat, wait_secs)
-            .await
+            .await?;
+        // That this try failed says nothing of one before it: only the record does.
+        if !matches!(state, PaymentState::Failed { .. }) {
+            self.note_seen(&hash, &state);
+        }
+        Ok(state)
     }
 
     async fn payment_state(&self, payment_hash: &str) -> Result<PaymentState, BackendError> {
-        self.inner.payment_state(payment_hash).await
+        let state = self.inner.payment_state(payment_hash).await?;
+        self.note_seen(payment_hash, &state);
+        Ok(state)
     }
 
     async fn payment_lookup(
         &self,
         payment_hash: &str,
     ) -> Result<Option<PaymentState>, BackendError> {
-        self.inner.payment_lookup(payment_hash).await
+        let known = self.inner.payment_lookup(payment_hash).await?;
+        if let Some(state) = &known {
+            self.note_seen(payment_hash, state);
+        }
+        Ok(known)
     }
 
     async fn add_invoice(
@@ -708,6 +816,8 @@ impl LightningBackend for Guard<'_> {
 mod tests {
     use std::sync::Arc;
 
+    use mostro_core::rules::Rules;
+
     use super::*;
     use crate::lease::tests::{Node, World, secret};
 
@@ -736,6 +846,8 @@ mod tests {
             peer: None,
             feerate_sat_vb: 0,
             sale_ppb_per_block: None,
+            lease: None,
+            ring: None,
         }
     }
 
@@ -990,6 +1102,128 @@ mod tests {
             assert!(!more.within(&offer), "{more:?}");
         }
         assert!(!offer.within(&ask(0, 1_000_000, 0)));
+    }
+
+    const A_LEASE: AskedLease = AskedLease {
+        duration_blocks: 4_320,
+        min_confirmations: 3,
+        upfront_percent: 50,
+        announce: true,
+    };
+
+    const A_RING: AskedRing = AskedRing {
+        slots: 3,
+        open_window_secs: 172_800,
+        announce: true,
+        rules: Rules {
+            min_channels: 5,
+            min_capacity_sat: 0,
+        },
+    };
+
+    fn take(lease: AskedLease) -> Ask {
+        Ask {
+            peer: Some("02aa".into()),
+            lease: Some(lease),
+            ..ask(3_000, 0, 0)
+        }
+    }
+
+    fn slot(ring: AskedRing) -> Ask {
+        Ask {
+            feerate_sat_vb: 2,
+            ring: Some(ring),
+            ..ask(0, 300_000, 10_000)
+        }
+    }
+
+    #[test]
+    fn an_approval_of_a_take_covers_a_lease_that_is_no_worse() {
+        type Change = fn(&mut AskedLease);
+        let changed = |change: Change| {
+            let mut lease = A_LEASE;
+            change(&mut lease);
+            lease
+        };
+        let covered: [Change; 4] = [
+            |_| {},
+            |lease| lease.duration_blocks += 1,
+            |lease| lease.min_confirmations += 1,
+            |lease| lease.upfront_percent -= 1,
+        ];
+        for lease in covered.map(changed) {
+            assert!(take(lease).within(&take(A_LEASE)), "{lease:?}");
+        }
+        let not_covered: [Change; 4] = [
+            |lease| lease.duration_blocks -= 1,
+            |lease| lease.min_confirmations -= 1,
+            |lease| lease.upfront_percent += 1,
+            |lease| lease.announce = false,
+        ];
+        for lease in not_covered.map(changed) {
+            assert!(!take(lease).within(&take(A_LEASE)), "{lease:?}");
+        }
+    }
+
+    #[test]
+    fn an_approval_of_a_ring_covers_that_ring_only() {
+        assert!(slot(A_RING).within(&slot(A_RING)));
+        let others: [fn(&mut AskedRing); 5] = [
+            |ring| ring.slots += 1,
+            |ring| ring.slots -= 1,
+            |ring| ring.open_window_secs -= 1,
+            |ring| ring.announce = false,
+            |ring| ring.rules = Rules::default(),
+        ];
+        for change in others {
+            let mut ring = A_RING;
+            change(&mut ring);
+            assert!(!slot(ring).within(&slot(A_RING)), "{ring:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_agent_s_request_and_grant_know_no_terms() {
+        // Parked before the terms were kept, a request is held to the amounts and the node alone.
+        let without: Ask = serde_json::from_str(
+            r#"{"fee_sat":3000,"capacity_sat":0,"bond_sat":0,"peer":"02aa","feerate_sat_vb":0}"#,
+        )
+        .expect("an older ask");
+        assert!(take(A_LEASE).within(&without));
+        assert!(slot(A_RING).within(&Ask {
+            ring: None,
+            ..slot(A_RING)
+        }));
+
+        // They are kept with a parked request, and left out of a grant: an older agent refuses a
+        // grant with a field it does not know, and starts nothing while there is one.
+        let store = store("terms");
+        for asked in [take(A_LEASE), slot(A_RING)] {
+            let parked = Parked {
+                approval: "aa".into(),
+                at: 5,
+                method: "lease.take".into(),
+                params: serde_json::json!({}),
+                ask: asked.clone(),
+                over: vec!["max_runs".into()],
+                session: None,
+            };
+            store.park(&parked).expect("park");
+            assert_eq!(store.parked("aa").expect("read"), Some(parked));
+
+            let grant = Grant::new("run-1".into(), 5, asked.clone(), true);
+            store.save_grant(&grant).expect("save");
+            let grant = store.grant("run-1").expect("read").expect("there");
+            let without = Ask {
+                lease: None,
+                ring: None,
+                ..asked
+            };
+            assert_eq!(grant.ask, without);
+            let written = std::fs::read_to_string(store.dir.join("grant-run-1.json"));
+            let written = written.expect("read");
+            assert!(!written.contains("\"lease\"") && !written.contains("\"ring\""));
+        }
     }
 
     #[test]
@@ -1255,6 +1489,190 @@ mod tests {
             .pay_invoice(&second, 10, 5)
             .await
             .expect("replacement");
+    }
+
+    /// The payment hash of `bolt11`.
+    fn hash_of(bolt11: &str) -> String {
+        let parsed = Bolt11Invoice::from_str(bolt11).expect("invoice");
+        parsed.payment_hash().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_payment_seen_out_counts_without_a_record_of_it() {
+        // Nobody can tell whether it was made (#139), so what it takes of the grant stays taken.
+        let (ours, theirs) = nodes();
+        let store = store("guard-no-record");
+        let policy = policy();
+        let mut invoices = Vec::new();
+        for _ in 0..2 {
+            let made = theirs.add_invoice(1_000_000, 600, "").await;
+            invoices.push(made.expect("invoice"));
+        }
+        let (first, second) = (&invoices[0], &invoices[1]);
+        let hash = hash_of(first);
+        let world = || ours.world.lock().expect("world");
+        let failed = || PaymentState::Failed {
+            reason: "no route".into(),
+        };
+        let stored = |run: &str| store.grant(run).expect("read").expect("a grant");
+        let seen_out = |run: &str| stored(run).paid[0].seen_out;
+
+        // The node's answer to the payment shows it, or a later look does: here the agent stopped
+        // before it had the answer.
+        for (run, answer) in [
+            ("buyer-1a", Ok(PaymentState::InFlight)),
+            (
+                "buyer-1b",
+                Err(BackendError::Unavailable("no answer".into())),
+            ),
+        ] {
+            let grant = Grant::new(run.into(), 10, ask(1_000, 0, 0), false);
+            let guard = Guard::new(&ours, &store, &policy, grant);
+            let at_once = answer.is_ok();
+            world().pays_nothing = Some(answer);
+            let _ = guard.pay_invoice(first, 10, 5).await;
+            assert_eq!(seen_out(run), at_once, "{run}");
+            if !at_once {
+                world()
+                    .payments
+                    .insert(hash.clone(), PaymentState::InFlight);
+                guard.payment_lookup(&hash).await.expect("lookup");
+                assert!(seen_out(run), "{run}");
+                world().payments.remove(&hash);
+            }
+            // After a restart, too.
+            let guard = Guard::new(&ours, &store, &policy, stored(run));
+            world().pays_nothing = None;
+            let refused = guard.pay_invoice(second, 10, 5).await;
+            assert!(refused.is_err(), "{run}: {refused:?}");
+
+            // The same invoice may be paid again, and stays noted when that comes to nothing.
+            world().pays_nothing = Some(Ok(failed()));
+            guard.pay_invoice(first, 10, 5).await.expect("the same");
+            assert!(seen_out(run), "{run}");
+            world().pays_nothing = None;
+            let refused = guard.pay_invoice(second, 10, 5).await;
+            assert!(refused.is_err(), "{run}: {refused:?}");
+
+            // The node's record says that it failed: another may be paid.
+            world().payments.insert(hash.clone(), failed());
+            let paid = guard.pay_invoice(second, 10, 5).await;
+            paid.expect("a replacement");
+            world().payments.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payment_whose_record_said_that_it_failed_does_not_count_once_that_is_deleted() {
+        // The run was told that it failed, and takes another invoice for what it owes.
+        let (ours, theirs) = nodes();
+        let store = store("guard-failed-deleted");
+        let policy = policy();
+        let grant = Grant::new("buyer-1e".into(), 10, ask(1_000, 0, 0), false);
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        let first = theirs.add_invoice(1_000_000, 600, "").await;
+        let first = first.expect("invoice");
+        let second = theirs.add_invoice(1_000_000, 600, "").await;
+        let hash = hash_of(&first);
+        let world = || ours.world.lock().expect("world");
+        let stored = || store.grant("buyer-1e").expect("read").expect("a grant");
+        world().pays_nothing = Some(Ok(PaymentState::InFlight));
+        guard.pay_invoice(&first, 10, 5).await.expect("under way");
+        assert!(stored().paid[0].seen_out);
+        let failed = PaymentState::Failed {
+            reason: "no route".into(),
+        };
+        world().payments.insert(hash.clone(), failed);
+        // While that cannot be saved, it counts.
+        let away = store.dir.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&store.dir, &away).expect("move the store away");
+        guard.payment_lookup(&hash).await.expect("lookup");
+        std::fs::rename(&away, &store.dir).expect("move it back");
+        assert!(guard.snapshot().paid[0].seen_out && stored().paid[0].seen_out);
+        guard.payment_lookup(&hash).await.expect("lookup");
+        assert!(!stored().paid[0].seen_out);
+        world().payments.remove(&hash);
+        world().pays_nothing = None;
+        let guard = Guard::new(&ours, &store, &policy, stored());
+        let paid = guard.pay_invoice(&second.expect("invoice"), 10, 5).await;
+        paid.expect("a replacement");
+    }
+
+    #[tokio::test]
+    async fn a_payment_never_seen_out_does_not_count_without_a_record_of_it() {
+        // One that found no route may leave none.
+        let (ours, theirs) = nodes();
+        let store = store("guard-unseen");
+        let policy = policy();
+        let grant = Grant::new("buyer-1c".into(), 10, ask(1_000, 0, 0), false);
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        let first = theirs.add_invoice(1_000_000, 600, "").await;
+        let second = theirs.add_invoice(1_000_000, 600, "").await;
+        let no_route = PaymentState::Failed {
+            reason: "no route".into(),
+        };
+        ours.world.lock().expect("world").pays_nothing = Some(Ok(no_route));
+        let first = first.expect("invoice");
+        guard.pay_invoice(&first, 10, 5).await.expect("no route");
+        // Left out of the file, so an agent from before the note reads it, and one of its files
+        // is read here.
+        let grant = store.grant("buyer-1c").expect("read").expect("a grant");
+        assert_eq!((grant.paid.len(), grant.paid[0].seen_out), (1, false));
+        assert!(
+            !serde_json::to_string(&grant)
+                .expect("json")
+                .contains("seen_out")
+        );
+        ours.world.lock().expect("world").pays_nothing = None;
+        let paid = guard.pay_invoice(&second.expect("invoice"), 10, 5).await;
+        paid.expect("a replacement");
+    }
+
+    #[tokio::test]
+    async fn a_note_that_cannot_be_saved_leaves_the_nodes_answer_standing() {
+        let (ours, theirs) = nodes();
+        let store = store("guard-unsaved");
+        let policy = policy();
+        let invoice = theirs.add_invoice(1_000_000, 600, "").await;
+        let invoice = invoice.expect("invoice");
+        let hash = hash_of(&invoice);
+        let mut grant = Grant::new("buyer-1d".into(), 10, ask(1_000, 0, 0), false);
+        grant.paid.push(Paid {
+            hash: hash.clone(),
+            msat: 1_000_000,
+            seen_out: false,
+        });
+        let guard = Guard::new(&ours, &store, &policy, grant);
+        let world = || ours.world.lock().expect("world");
+        world()
+            .payments
+            .insert(hash.clone(), PaymentState::InFlight);
+        let away = store.dir.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&store.dir, &away).expect("move the store away");
+        let answer = guard.payment_lookup(&hash).await;
+        assert_eq!(answer.expect("lookup"), Some(PaymentState::InFlight));
+        let answer = guard.payment_state(&hash).await;
+        assert_eq!(answer.expect("state"), PaymentState::InFlight);
+        // It counts at once, also in the run's next step and without a record of it.
+        let guard = Guard::new(&ours, &store, &policy, guard.into_grant());
+        assert!(guard.snapshot().paid[0].seen_out);
+        std::fs::rename(&away, &store.dir).expect("move it back");
+        world().payments.remove(&hash);
+        let second = theirs.add_invoice(1_000_000, 600, "").await;
+        let second = second.expect("invoice");
+        let refused = guard.pay_invoice(&second, 10, 5).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(store.grant("buyer-1d").expect("read"), None);
+        // Saved at the next answer that shows it.
+        world()
+            .payments
+            .insert(hash.clone(), PaymentState::InFlight);
+        guard.payment_state(&hash).await.expect("state");
+        let grant = store.grant("buyer-1d").expect("read").expect("a grant");
+        assert!(grant.paid[0].seen_out);
+        assert_eq!(guard.into_grant(), grant);
     }
 
     #[tokio::test]

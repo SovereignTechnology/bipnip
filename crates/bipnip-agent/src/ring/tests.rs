@@ -1630,6 +1630,84 @@ async fn a_bond_is_paid_once_and_only_to_the_instances_node_for_the_rings_amount
     assert_eq!(run.state(), RingState::Open);
 }
 
+/// The node answered that the bond's payment was under way, and then found no route.
+#[tokio::test]
+async fn a_bond_whose_payment_failed_after_it_was_out_is_paid_again() {
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let node = &table.members[0].node;
+    let run = &mut runs[0];
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
+    table.deliver(run, 0, invoice).await.expect("bond invoice");
+    run.tick(node, NOW).await.expect("tick");
+    assert_eq!(run.bond_status(), "sent");
+    let hash = "05".repeat(32);
+    let failed = PaymentState::Failed {
+        reason: "no route".into(),
+    };
+    {
+        let mut world = table.world.lock().expect("world");
+        world.payments.insert(hash.clone(), failed.clone());
+        world.pays_nothing = Some(Ok(failed));
+    }
+    run.tick(node, NOW + 60).await.expect("tick");
+    assert_eq!(run.bond_status(), "checked");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("no route"), "{why}");
+    table.world.lock().expect("world").pays_nothing = None;
+    run.tick(node, NOW + 90).await.expect("tick");
+    assert_eq!((run.bond_status(), run.waiting_on()), ("sent", None));
+
+    // Out, and without a record: it may have been paid.
+    table.world.lock().expect("world").payments.remove(&hash);
+    run.tick(node, NOW + 120).await.expect("tick");
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 0));
+}
+
+/// A member's node gives an error while it handles the roster. The instance sends that once, so it
+/// is looked at again, and the error is told.
+#[tokio::test]
+async fn a_roster_the_node_failed_at_is_looked_at_again() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-roster-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let mut run = table.seated().await.remove(0);
+    let member = &table.members[0];
+    let roster = Message::new_order(
+        Some(table.order_id),
+        None,
+        None,
+        Action::RingRoster,
+        Some(Payload::Ring(RingPayload::Roster(table.roster(&[0, 1, 2])))),
+    );
+    let to = member.trade.public_key();
+    let event = lease_wire::seal_for_peer(&roster, &table.instance, to).expect("seal");
+    let mut link = Link::shared(
+        Client::default(),
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    link.deliver(vec![event], true);
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    let told = report.expect("step").problems;
+    assert!(told.len() == 1 && told[0].starts_with("node: "), "{told:?}");
+    assert_eq!(run.state(), RingState::Seated);
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    assert_eq!(report.expect("step").handled, 1);
+    assert_eq!(run.state(), RingState::Committed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A ring's bond waits while the instance's node is revoked or bound to another key, says why, and
 /// goes out once that node is bound to the instance again.
 #[tokio::test(flavor = "multi_thread")]
@@ -4769,6 +4847,46 @@ async fn a_run_can_be_ended_by_hand_once_the_window_is_over() {
         assert_eq!(run.state(), RingState::Partial);
         assert!(run.finished());
         assert!(run.cancel(9, end).is_err(), "only once");
+    }
+}
+
+/// A cancel that could not be saved leaves nothing of itself in the run: what we owe and wait for
+/// is there again, and it can be asked for once more.
+#[tokio::test]
+async fn a_cancel_that_was_not_saved_leaves_no_trace_in_the_run() {
+    let table = Table::new(3);
+    let order = [0, 1, 2];
+    let (mut opened, ring) = table.opened(&order).await;
+    let (mut committed, _) = table.committed(&order).await;
+    let mut seated = table.seated().await;
+    let end = ring.window_ends_at();
+    // The last member opens, and the first one waits for that channel to confirm.
+    let out = opened[2].tick(&table.members[2].node, NOW).await;
+    let report = Table::relayed(&out.expect("tick").remove(0));
+    let reported = table.deliver(&mut opened[0], 0, report).await;
+    reported.expect("report");
+    let waits = opened[0].tick(&table.members[0].node, NOW).await;
+    waits.expect("tick");
+    assert!(opened[0].waiting_on().is_some());
+    for (run, at) in [
+        (&mut seated[0], NOW),
+        (&mut committed[0], end),
+        (&mut opened[0], end),
+    ] {
+        run.set_unsent(vec![ring_wire::cancel(table.order_id, 1)]);
+        let shown = |run: &RingRun| {
+            let waiting_on = run.waiting_on().map(str::to_string);
+            (run.to_json().expect("json"), waiting_on)
+        };
+        let before = shown(run);
+        // Asked for twice: neither leaves anything behind.
+        for _ in 0..2 {
+            let kept = run.before_cancel();
+            run.cancel(9, at).expect("cancel");
+            assert_ne!(shown(run), before);
+            run.cancel_not_saved(kept);
+            assert_eq!(shown(run), before);
+        }
     }
 }
 

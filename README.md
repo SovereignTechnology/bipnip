@@ -81,6 +81,15 @@ tls_cert = "/home/me/.ldk-server/tls.crt"
 macaroon = "/home/me/.ldk-server/bitcoin/macaroons/bipnip.macaroon"
 ```
 
+On Core Lightning, `autoclean` must not delete succeeded payments before failed ones. With
+`autoclean-succeededpays-age` set, set `autoclean-failedpays-age` too, to the same time or a shorter one, but not
+to 0: that means never. If the succeeded ones go first, what is left of a payment that got through at its second
+try says that it failed, and the agent may pay that share again. Keep succeeded payments until the agent has looked
+at each payment that was out as well: one that got through and is deleted before that no longer counts against what
+the run may spend. The agent does not look while it is stopped, nor, once it was started again, at a run whose
+instance is not in the configuration or could not be read yet. On every node, delete no payments by hand while a
+lease is under way.
+
 ### Leases
 
 Add the instance to the config (its Nostr key, and the proof of work it asks for, if any):

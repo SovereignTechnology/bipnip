@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use mostro_core::lease_message::LeasePayload;
 use mostro_core::lease_order::{LeaseOrder, LeaseOrderStatus};
-use mostro_core::node_binding::KIND_NODE_BINDING;
+use mostro_core::node_binding::{KIND_NODE_BINDING, Network};
 use mostro_core::prelude::{Action, Message, Payload, Peer, unwrap_message_nip44};
+use mostro_core::ring_order::{RingOrder, RingOrderStatus};
+use mostro_core::rules::Rules;
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::{
     Client, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, PublicKey, Tag, Timestamp,
@@ -20,14 +22,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-use super::policy::PolicyStore;
+use super::policy::{Ask, Parked, PolicyStore};
 use super::server::serve;
 use super::session::{KIND_WEB_REQUEST, START_EVERY_SECS};
 use crate::config::Config;
 use crate::keys::Wallet;
 use crate::lease::tests::{Node, World, secret};
 use crate::lease_wire;
-use crate::relay::connected;
+use crate::relay::{connected, fetch_lease_order};
 use crate::secretfile;
 
 const POLL: Duration = Duration::from_millis(100);
@@ -518,6 +520,48 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         assert_eq!(bad["code"], json!("bad-request"));
         let missing = error(&buyer.socket(), "lease.cancel", json!({"run": "buyer-00"})).await;
         assert_eq!(missing["code"], json!("not-found"));
+        // A cancel that cannot be saved has not happened: it can be asked for again, and the lease
+        // goes on after the restart. A directory in the file's place makes the save fail.
+        let run = taken["result"]["run"].as_str().expect("a run").to_string();
+        let file = (buyer.config.leases_dir()).join(format!("{run}.json"));
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).expect("aside");
+        std::fs::create_dir(&file).expect("in its place");
+        let watch = UnixStream::connect(&buyer.socket()).await.expect("watch");
+        let mut watch = BufReader::new(watch).lines();
+        watch
+            .get_mut()
+            .write_all(b"{\"v\":1,\"method\":\"watch\"}\n")
+            .await
+            .expect("write");
+        // First the run as it is, then the word that this connection watches.
+        for status in ["run", "watching"] {
+            let line = watch.next_line().await.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            assert_eq!(line["status"], json!(status), "{line}");
+        }
+        for _ in 0..2 {
+            let unsaved = error(&buyer.socket(), "lease.cancel", json!({"run": run})).await;
+            assert_eq!(unsaved["code"], json!("internal"), "{unsaved}");
+        }
+        std::fs::remove_dir(&file).expect("away");
+        std::fs::rename(&aside, &file).expect("back");
+        // It is not known then what is on disk, so the run is stopped until then, and says why.
+        let listed = ok(&buyer.socket(), "lease.list", Value::Null).await;
+        let why = listed["runs"][0]["halted"].as_str().unwrap_or_default();
+        assert!(why.contains("cannot be saved"), "{listed}");
+        // Who watches is told that too, once.
+        let mut problems = Vec::new();
+        while let Ok(line) = tokio::time::timeout(POLL * 5, watch.next_line()).await {
+            let line = line.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            if line["status"] == json!("problem") {
+                problems.push(line);
+            }
+        }
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0]["run"], json!(run), "{problems:?}");
+        assert_eq!(problems[0]["problem"], json!(why), "{problems:?}");
     };
     tokio::select! {
         end = seller.run(&world, "seller") => panic!("the seller's daemon ended: {end:?}"),
@@ -671,6 +715,54 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert_eq!(world.payments.len(), 1);
 }
 
+/// The engine lets go of a canceled run at once, although no round steps any other run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canceled_run_is_not_listed_as_under_way() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let mut instance = Instance {
+        keys: Keys::generate(),
+        client: connected(std::slice::from_ref(&url))
+            .await
+            .expect("connect"),
+        done: HashSet::new(),
+        order_id: Uuid::new_v4(),
+        seller: None,
+        buyer: None,
+    };
+    let agent = Agent::new("let-go", &url, &instance.keys.public_key(), "", 5);
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        let parked = error(&agent.socket(), "lease.offer", offer).await;
+        let approval = json!({"approval": parked["approval"]});
+        let started = ok(&agent.socket(), "approve", approval).await;
+        // The stand-in instance takes the offer; it knows no cancel, so it is gone by then.
+        let socket = agent.socket();
+        let taking = async {
+            loop {
+                instance.step().await;
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            () = taking => {}
+            () = wait_for_state(&socket, "open", &world) => {}
+        }
+        let run = json!({"run": started["run"]});
+        let canceled = ok(&agent.socket(), "lease.cancel", run).await;
+        assert_eq!(canceled["state"], json!("canceled"), "{canceled}");
+        let listed = ok(&agent.socket(), "lease.list", Value::Null).await;
+        assert_eq!(listed["runs"][0]["finished"], json!(true), "{listed}");
+        assert_eq!(listed["runs"][0]["under_way"], json!(false), "{listed}");
+    };
+    tokio::select! {
+        end = agent.run(&world, "let-go") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
 /// An approval is spent when its run starts, not when somebody tries to start it.
 /// `sent` says of a cancel whether a relay took its message for the instance. A ring whose window
 /// is over has none: there is nothing to tell any more.
@@ -733,6 +825,284 @@ async fn an_approved_request_that_cannot_start_yet_stays_approvable() {
     };
     tokio::select! {
         end = agent.run(&world, "retry") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// The person who approves reads the parameters by name. A list names none of them, so it is
+/// refused, and so is the approval of one that an earlier agent parked.
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_given_as_a_list_are_neither_parked_nor_approved() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate().public_key();
+    let agent = Agent::new("list", &url, &instance, "max_runs = 1", 5);
+    // Two years, 1 % of the fee upfront, 100 confirmations, not announced.
+    let offer = json!([500_000, 1_000_000, 105_120, 0, 85_000, 2, 1, 100, false]);
+    let checks = async {
+        let refused = error(&agent.socket(), "lease.offer", offer.clone()).await;
+        assert_eq!(refused["code"], json!("bad-request"), "{refused}");
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+
+        let store = PolicyStore::open(&agent.config.policy_dir()).expect("store");
+        store
+            .park(&Parked {
+                approval: "ab12".into(),
+                at: unix_now(),
+                method: "lease.offer".into(),
+                params: offer.clone(),
+                ask: Ask {
+                    capacity_sat: 1_000_000,
+                    feerate_sat_vb: 2,
+                    sale_ppb_per_block: Some(808),
+                    ..Ask::default()
+                },
+                over: vec!["max_runs".into()],
+                session: None,
+            })
+            .expect("park");
+        let approval = json!({"approval": "ab12"});
+        let refused = error(&agent.socket(), "approve", approval.clone()).await;
+        assert_eq!(refused["code"], json!("bad-request"), "{refused}");
+        assert_eq!(lease_state(&agent.socket()).await, None);
+        // It still waits, and can be denied.
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"][0]["params"], offer);
+        ok(&agent.socket(), "deny", approval).await;
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(waiting["approvals"], json!([]));
+    };
+    tokio::select! {
+        end = agent.run(&world, "list") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// A node may take a fee rate of 0 for "not set" and pick one itself, whatever the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_promised_at_a_fee_rate_of_zero() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate().public_key();
+    let policy = "max_runs = 4\nmax_capacity_per_day_sat = 5000000\nmax_feerate_sat_vb = 10\n\
+                  min_sale_ppb_per_block = 1";
+    let agent = Agent::new("feerate", &url, &instance, policy, 6);
+    let offer = |feerate: u64| {
+        let mut offer: Value = serde_json::from_str(OFFER).expect("offer");
+        offer["feerate_sat_vb"] = json!(feerate);
+        offer
+    };
+    let checks = async {
+        let ring = json!({"capacity_sat": 300_000, "slots": 3, "feerate_sat_vb": 0});
+        let slot = json!({"order_id": Uuid::new_v4().to_string(), "feerate_sat_vb": 0});
+        for (method, params) in [
+            ("lease.offer", offer(0)),
+            ("ring.create", ring),
+            ("ring.join", slot),
+        ] {
+            let refused = error(&agent.socket(), method, params).await;
+            assert_eq!(refused["code"], json!("refused"), "{method}: {refused}");
+            assert!(
+                refused["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("at least 1 sat/vB")),
+                "{method}: {refused}"
+            );
+        }
+        // The limit as before: 11 waits for a person, and the lowest rate there is starts.
+        let over = error(&agent.socket(), "lease.offer", offer(11)).await;
+        assert_eq!(over["code"], json!("needs-approval"), "{over}");
+        assert!(
+            over["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("max_feerate_sat_vb")),
+            "{over}"
+        );
+        let started = ok(&agent.socket(), "lease.offer", offer(1)).await;
+        assert_eq!(started["role"], json!("seller"));
+    };
+    tokio::select! {
+        end = agent.run(&world, "feerate") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// Publishes an order again as `instance`, dated `ahead` seconds from now: the newest one counts.
+async fn publish_again(client: &Client, instance: &Keys, order: EventBuilder, ahead: u64) {
+    let order = order
+        .custom_created_at(Timestamp::from_secs(unix_now() + ahead))
+        .finalize(instance)
+        .expect("sign");
+    client.send_event(&order).await.expect("publish");
+}
+
+/// Approves a request whose order has changed since it was parked: refused, and nothing starts.
+async fn refused_as_changed(socket: &Path, approval: &Value, runs: &str) {
+    let refused = error(socket, "approve", approval.clone()).await;
+    assert_eq!(refused["code"], json!("refused"), "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("has changed since it was parked")),
+        "{refused}"
+    );
+    let listed = ok(socket, runs, Value::Null).await;
+    assert_eq!(listed["runs"], json!([]));
+}
+
+/// The instance can publish an order again while a take of it waits for its approval, at the same
+/// fee and with a worse lease for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_take_starts_only_on_the_terms_it_was_approved_for() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let mut instance = Instance {
+        keys: Keys::generate(),
+        client: connected(std::slice::from_ref(&url))
+            .await
+            .expect("connect"),
+        done: HashSet::new(),
+        order_id: Uuid::new_v4(),
+        seller: None,
+        buyer: None,
+    };
+    let instance_key = instance.keys.public_key();
+    let seller = Agent::new("terms-seller", &url, &instance_key, "max_runs = 1", 1);
+    let buyer = Agent::new("terms-buyer", &url, &instance_key, "max_runs = 1", 2);
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        let parked = error(&seller.socket(), "lease.offer", offer).await;
+        let approval = json!({"approval": parked["approval"]});
+        ok(&seller.socket(), "approve", approval).await;
+        instance.step().await;
+        let order = fetch_lease_order(instance.order_id, &instance_key, std::slice::from_ref(&url))
+            .await
+            .expect("fetch")
+            .expect("the order");
+
+        let take = json!({"order_id": instance.order_id.to_string(), "capacity_sat": 1_000_000});
+        let parked = error(&buyer.socket(), "lease.take", take).await;
+        assert_eq!(parked["code"], json!("needs-approval"), "{parked}");
+        let approval = json!({"approval": parked["approval"]});
+        let waiting = ok(&buyer.socket(), "approvals", Value::Null).await;
+        assert_eq!(
+            waiting["approvals"][0]["ask"]["lease"],
+            json!({"duration_blocks": 4_320, "min_confirmations": 3, "upfront_percent": 100,
+                   "announce": true}),
+            "{waiting}"
+        );
+
+        let mut ahead = 0;
+        for worse in [
+            LeaseOrder {
+                duration_blocks: 144,
+                ..order.clone()
+            },
+            LeaseOrder {
+                min_confirmations: 1,
+                ..order.clone()
+            },
+            LeaseOrder {
+                announce: false,
+                ..order.clone()
+            },
+        ] {
+            ahead += 1;
+            let worse = worse.to_event_builder();
+            publish_again(&instance.client, &instance.keys, worse, ahead).await;
+            refused_as_changed(&buyer.socket(), &approval, "lease.list").await;
+        }
+        // Published again as it was: what was approved starts.
+        let same = order.to_event_builder();
+        publish_again(&instance.client, &instance.keys, same, ahead + 1).await;
+        let started = ok(&buyer.socket(), "approve", approval).await;
+        assert_eq!(started["terms"]["duration_blocks"], json!(4_320));
+    };
+    tokio::select! {
+        end = seller.run(&world, "terms-seller") => panic!("the seller's daemon ended: {end:?}"),
+        end = buyer.run(&world, "terms-buyer") => panic!("the buyer's daemon ended: {end:?}"),
+        () = checks => {}
+    }
+}
+
+/// As for a take: a slot of a ring is approved for the ring as its order showed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_slot_is_taken_only_in_the_ring_it_was_approved_for() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let instance = Keys::generate();
+    let client = connected(std::slice::from_ref(&url))
+        .await
+        .expect("connect");
+    let agent = Agent::new("slot", &url, &instance.public_key(), "max_runs = 1", 7);
+    let order = RingOrder {
+        id: Uuid::new_v4(),
+        status: RingOrderStatus::Pending,
+        network: Network::Regtest,
+        capacity_sat: 300_000,
+        slots: 4,
+        taken: 1,
+        announce: true,
+        open_window_secs: 172_800,
+        bond_sat: 0,
+        expires_at: unix_now() + 86_400,
+        rules: Rules {
+            min_channels: 5,
+            min_capacity_sat: 0,
+        },
+    };
+    let checks = async {
+        publish_again(&client, &instance, order.to_event_builder(), 0).await;
+        let slot = json!({"order_id": order.id.to_string(), "feerate_sat_vb": 2});
+        let parked = error(&agent.socket(), "ring.join", slot).await;
+        assert_eq!(parked["code"], json!("needs-approval"), "{parked}");
+        let approval = json!({"approval": parked["approval"]});
+        let waiting = ok(&agent.socket(), "approvals", Value::Null).await;
+        assert_eq!(
+            waiting["approvals"][0]["ask"]["ring"],
+            json!({"slots": 4, "open_window_secs": 172_800, "announce": true,
+                   "rules": {"min_channels": 5}}),
+            "{waiting}"
+        );
+
+        let mut ahead = 0;
+        for other in [
+            RingOrder {
+                slots: 5,
+                ..order.clone()
+            },
+            RingOrder {
+                open_window_secs: 3_600,
+                ..order.clone()
+            },
+            RingOrder {
+                announce: false,
+                ..order.clone()
+            },
+            RingOrder {
+                rules: Rules::default(),
+                ..order.clone()
+            },
+        ] {
+            ahead += 1;
+            publish_again(&client, &instance, other.to_event_builder(), ahead).await;
+            refused_as_changed(&agent.socket(), &approval, "ring.list").await;
+        }
+        publish_again(&client, &instance, order.to_event_builder(), ahead + 1).await;
+        let started = ok(&agent.socket(), "approve", approval).await;
+        assert_eq!(started["terms"]["open_window_secs"], json!(172_800));
+    };
+    tokio::select! {
+        end = agent.run(&world, "slot") => panic!("the daemon ended: {end:?}"),
         () = checks => {}
     }
 }
