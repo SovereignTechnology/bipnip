@@ -15,7 +15,8 @@
 //!   it would expire.
 //! - **Payments** are started with `pay` on a connection of its own and followed with
 //!   `listpays`: `pay` answers only when the payment is over, which for a hold invoice is when
-//!   the payee settles.
+//!   the payee settles. While it looks for a route nothing is out, and it may end that way: until
+//!   the node shows a payment out, the answer is that this cannot be told yet.
 //! - **Confirmations** of a channel are counted from its short channel id and the node's own
 //!   height; a channel that has no short channel id yet counts as unconfirmed.
 //! - **`graph_channels` is not supported**: the node's graph names channels by short channel
@@ -26,8 +27,10 @@
 //! Every RPC has a deadline (except the `pay` that is left running). Errors carry the node's
 //! own text only.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -158,6 +161,8 @@ pub struct ClnBackend {
     socket: PathBuf,
     labels: AtomicU64,
     gap: crate::ReconnectGap,
+    /// The `pay` calls left running, by payment hash.
+    paying: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 impl ClnBackend {
@@ -169,6 +174,7 @@ impl ClnBackend {
             socket: rpc_socket.to_path_buf(),
             labels: AtomicU64::new(0),
             gap: crate::ReconnectGap::default(),
+            paying: Mutex::default(),
         }
     }
 
@@ -181,12 +187,33 @@ impl ClnBackend {
         }
     }
 
-    /// The node's record of an outbound payment, if it has one.
+    /// True while a `pay` of ours for `payment_hash` still runs.
+    fn still_paying(&self, payment_hash: &str) -> bool {
+        let mut paying = self.paying.lock().unwrap_or_else(PoisonError::into_inner);
+        paying.retain(|_, call| !call.is_finished());
+        paying.contains_key(payment_hash)
+    }
+
+    /// The node's record of an outbound payment, if it has one. While a `pay` of ours still runs,
+    /// that there is none, or that it failed, is an error: the next try may go out yet.
     async fn pay_record(&self, payment_hash: &str) -> Result<Option<PaymentState>, BackendError> {
+        // Before the record is read: what a `pay` that ends meanwhile came to is in that record.
+        let still_paying = self.still_paying(payment_hash);
         let answer = self
             .rpc("listpays", json!({"payment_hash": payment_hash}))
             .await?;
-        let Some(pay) = answer["pays"].as_array().and_then(|pays| pays.last()) else {
+        // An empty list says that the node has no such payment. An answer without the list says
+        // nothing, and must not be taken for that.
+        let pays = answer["pays"].as_array().ok_or_else(|| {
+            BackendError::Unavailable("Core Lightning's answer has no list of payments".into())
+        })?;
+        let pay = pays.last();
+        if still_paying && pay.is_none_or(|pay| pay["status"] == "failed") {
+            return Err(BackendError::Undecided(
+                "Core Lightning is still looking for a route for the payment".into(),
+            ));
+        }
+        let Some(pay) = pay else {
             return Ok(None);
         };
         Ok(Some(match pay["status"].as_str() {
@@ -356,6 +383,10 @@ impl LightningBackend for ClnBackend {
         let socket = self.socket.clone();
         let params = json!({"bolt11": bolt11, "maxfee": max_fee_msat});
         let paying = tokio::spawn(async move { call_on(&socket, "pay", params).await });
+        self.paying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(payment_hash.clone(), paying.abort_handle());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait_secs));
         loop {
             if paying.is_finished() {
@@ -370,9 +401,17 @@ impl LightningBackend for ClnBackend {
                     )),
                 };
             }
+            // Still unresolved when the caller's wait ran out: the node keeps paying. Only its
+            // record says that the payment is out: `pay` may yet end without having sent any. So
+            // while the record cannot be read, it is not known either.
             if tokio::time::Instant::now() >= deadline {
-                // Still unresolved when the caller's wait ran out: the node keeps paying.
-                return Ok(PaymentState::InFlight);
+                match self.pay_record(&payment_hash).await {
+                    Ok(Some(state)) => return Ok(state),
+                    // `pay` ended just now: the next round looks at what it came to.
+                    Ok(None) => {}
+                    Err(e @ BackendError::Undecided(_)) => return Err(e),
+                    Err(e) => return Err(BackendError::Undecided(e.to_string())),
+                }
             }
             tokio::time::sleep(POLL).await;
         }
@@ -547,30 +586,7 @@ impl LightningBackend for ClnBackend {
         let channels = answer["channels"].as_array().cloned().unwrap_or_default();
         Ok(channels
             .iter()
-            .filter_map(|channel| {
-                // A channel that is closing or gone is not one a lease or a ring can count on.
-                let state = channel["state"].as_str()?;
-                if !LIVE_STATES.contains(&state) {
-                    return None;
-                }
-                let txid = channel["funding_txid"].as_str()?;
-                let output = channel["funding_outnum"].as_u64()?;
-                let confirmations = channel["short_channel_id"]
-                    .as_str()
-                    .and_then(scid_block)
-                    .map_or(0, |block| height.saturating_add(1).saturating_sub(block));
-                Some(ChannelView {
-                    remote_pubkey: remote_pubkey.to_string(),
-                    funding_outpoint: format!("{txid}:{output}"),
-                    capacity_sat: msat(&channel["total_msat"])? / 1000,
-                    local_initiator: channel["opener"].as_str() == Some("local"),
-                    announced: channel["private"].as_bool() == Some(false),
-                    confirmations,
-                    active: state == "CHANNELD_NORMAL"
-                        && channel["peer_connected"].as_bool() == Some(true),
-                    channel_type: channel_type(&channel["channel_type"]),
-                })
-            })
+            .filter_map(|channel| live_channel(channel, remote_pubkey, height))
             .collect())
     }
 
@@ -659,6 +675,32 @@ impl LightningBackend for ClnBackend {
     }
 }
 
+/// A channel with `remote_pubkey` in `listpeerchannels`, while our node's best block is `height`.
+/// `None` when it is closing or gone: a lease or a ring cannot count on it.
+fn live_channel(channel: &Value, remote_pubkey: &str, height: u32) -> Option<ChannelView> {
+    let state = channel["state"].as_str()?;
+    if !LIVE_STATES.contains(&state) {
+        return None;
+    }
+    let txid = channel["funding_txid"].as_str()?;
+    let output = channel["funding_outnum"].as_u64()?;
+    let confirmations = channel["short_channel_id"]
+        .as_str()
+        .and_then(scid_block)
+        .map_or(0, |block| height.saturating_add(1).saturating_sub(block));
+    Some(ChannelView {
+        remote_pubkey: remote_pubkey.to_string(),
+        funding_outpoint: format!("{txid}:{output}"),
+        channel_id: channel["channel_id"].as_str().map(str::to_string),
+        capacity_sat: msat(&channel["total_msat"])? / 1000,
+        local_initiator: channel["opener"].as_str() == Some("local"),
+        announced: channel["private"].as_bool() == Some(false),
+        confirmations,
+        active: state == "CHANNELD_NORMAL" && channel["peer_connected"].as_bool() == Some(true),
+        channel_type: channel_type(&channel["channel_type"]),
+    })
+}
+
 /// The channel type in `listpeerchannels`' `channel_type`: its feature bits. A channel without
 /// one (a node too old to say) is of a type not reported.
 fn channel_type(channel_type: &Value) -> ChannelType {
@@ -677,6 +719,9 @@ fn channel_type(channel_type: &Value) -> ChannelType {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -693,6 +738,45 @@ mod tests {
         );
         assert_eq!(channel_type(&Value::Null), ChannelType::Unknown);
         assert_eq!(channel_type(&json!({"bits": ["22"]})), ChannelType::Unknown);
+    }
+
+    /// Core Lightning lists a spliced channel under its new funding transaction, with the short
+    /// channel id and the capacity that go with it. Its `channel_id` stays.
+    #[test]
+    fn a_spliced_channel_keeps_its_id() {
+        let mut channel = json!({
+            "state": "CHANNELD_NORMAL", "peer_connected": true, "opener": "local",
+            "private": false, "total_msat": 2_000_000_000u64, "short_channel_id": "101x1x0",
+            "channel_id": "5a".repeat(32), "funding_txid": "ab".repeat(32), "funding_outnum": 0,
+        });
+        let view = |channel: &Value| live_channel(channel, "02", 210).expect("it is open");
+        let before = view(&channel);
+        assert_eq!(
+            (before.confirmations, before.capacity_sat),
+            (110, 2_000_000)
+        );
+        // While the splice waits for its confirmations the channel is open as before.
+        channel["state"] = json!("CHANNELD_AWAITING_SPLICE");
+        assert_eq!(view(&channel).channel_id, before.channel_id);
+        channel["state"] = json!("CHANNELD_NORMAL");
+        channel["funding_txid"] = json!("cd".repeat(32));
+        channel["short_channel_id"] = json!("201x4x0");
+        channel["total_msat"] = json!(3_000_000_000u64);
+        let after = view(&channel);
+        assert_eq!((after.confirmations, after.capacity_sat), (10, 3_000_000));
+        assert_ne!(after.funding_outpoint, before.funding_outpoint);
+        assert_eq!(after.channel_id, before.channel_id);
+        assert!(
+            after
+                .names()
+                .any(|name| before.names().any(|known| known == name))
+        );
+        // A node that gives no id is known by its outpoint alone.
+        channel["channel_id"] = Value::Null;
+        let names: Vec<_> = view(&channel).names().map(str::to_string).collect();
+        assert_eq!(names, [after.funding_outpoint]);
+        channel["state"] = json!("ONCHAIN");
+        assert_eq!(live_channel(&channel, "02", 210), None);
     }
 
     #[test]
@@ -714,6 +798,155 @@ mod tests {
         assert_eq!(closer_of(&json!("remote")), Closer::Remote);
         assert_eq!(closer_of(&Value::Null), Closer::Unknown);
         assert_eq!(closer_of(&json!("mutual")), Closer::Unknown);
+    }
+
+    /// A node that gives each call the next of these answers to its method, and none where that is
+    /// null. Returns its RPC socket, and the calls left without an answer: to drop one ends it.
+    fn node_answering(
+        name: &str,
+        mut answers: Vec<(&'static str, Value)>,
+    ) -> (PathBuf, Arc<Mutex<Vec<UnixStream>>>) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bipnip-cln-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let socket = dir.join("lightning-rpc");
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let unanswered = Arc::new(Mutex::new(Vec::new()));
+        let held = unanswered.clone();
+        std::thread::spawn(move || {
+            while !answers.is_empty() {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut requests = serde_json::Deserializer::from_reader(&stream).into_iter();
+                let request: Value = requests.next().expect("a request").expect("JSON");
+                let next = (answers.iter()).position(|(method, _)| request["method"] == **method);
+                let (_, answer) = answers.remove(next.expect("an answer for the method"));
+                if answer.is_null() {
+                    held.lock().expect("held").push(stream);
+                    continue;
+                }
+                let line = json!({"jsonrpc": "2.0", "id": request["id"], "result": answer});
+                let line = format!("{line}\n\n");
+                stream.write_all(line.as_bytes()).expect("write");
+            }
+        });
+        (socket, unanswered)
+    }
+
+    #[test]
+    fn an_answer_without_a_list_of_payments_is_not_no_record() {
+        let answers = vec![
+            json!({"pays": []}),
+            json!({}),
+            json!({"pays": null}),
+            json!({"pays": [{"status": "pending"}]}),
+        ];
+        let answers = answers.into_iter().map(|answer| ("listpays", answer));
+        let node = ClnBackend::connect(&node_answering("pays", answers.collect()).0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let lookup = || runtime.block_on(node.payment_lookup(&"11".repeat(32)));
+        assert_eq!(lookup(), Ok(None));
+        for _ in 0..2 {
+            let unclear = lookup();
+            assert!(
+                matches!(unclear, Err(BackendError::Unavailable(_))),
+                "{unclear:?}"
+            );
+        }
+        assert_eq!(lookup(), Ok(Some(PaymentState::InFlight)));
+    }
+
+    #[test]
+    fn a_payment_the_node_has_is_undecided_while_its_record_cannot_be_read() {
+        let answers = vec![
+            ("decode", json!({"payment_hash": "33".repeat(32)})),
+            ("listpays", json!({"pays": []})),
+            ("pay", Value::Null),
+            ("listpays", json!({})),
+        ];
+        let (socket, unanswered) = node_answering("unread", answers);
+        let node = ClnBackend::connect(&socket);
+        let paid = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(node.pay_invoice("lnbcrt1", 0, 0));
+        assert!(matches!(paid, Err(BackendError::Undecided(_))), "{paid:?}");
+        drop(unanswered);
+    }
+
+    #[test]
+    fn a_payment_is_out_only_once_the_nodes_record_shows_it() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(out_once_recorded());
+    }
+
+    async fn out_once_recorded() {
+        let hash = "22".repeat(32);
+        let pays = |records: Value| ("listpays", json!({"pays": records}));
+        let decoded = || ("decode", json!({"payment_hash": hash}));
+        let failed = || pays(json!([{"status": "failed"}]));
+        // The node is asked to pay twice in all: any more, and the fake has no answer.
+        let (socket, unanswered) = node_answering(
+            "paying",
+            vec![
+                decoded(),
+                pays(json!([])),
+                ("pay", Value::Null),
+                pays(json!([])),
+                pays(json!([])),
+                failed(),
+                decoded(),
+                failed(),
+                pays(json!([{"status": "pending"}])),
+                failed(),
+                pays(json!([])),
+                decoded(),
+                pays(json!([])),
+                ("pay", Value::Null),
+                pays(json!([{"status": "pending"}])),
+            ],
+        );
+        let node = ClnBackend::connect(&socket);
+        let unknown = |answer: Result<Option<PaymentState>, BackendError>| {
+            assert!(
+                matches!(answer, Err(BackendError::Undecided(_))),
+                "{answer:?}"
+            );
+        };
+        // The wait is over while `pay` looks for a route: the node has no record of a payment, and
+        // `pay` may end without one. Nor is one try that failed the end of it.
+        unknown(node.pay_invoice("lnbcrt1", 0, 0).await.map(Some));
+        unknown(node.payment_lookup(&hash).await);
+        unknown(node.payment_lookup(&hash).await);
+        // Asked to pay again meanwhile, it starts no second `pay`.
+        unknown(node.pay_invoice("lnbcrt1", 0, 0).await.map(Some));
+        assert_eq!(unanswered.lock().expect("held").len(), 1);
+        let out = node.payment_lookup(&hash).await;
+        assert_eq!(out, Ok(Some(PaymentState::InFlight)));
+
+        // Once `pay` is over the record stands as it is, and so does that there is none.
+        unanswered.lock().expect("held").clear();
+        while node.still_paying(&hash) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let over = node.payment_lookup(&hash).await;
+        assert!(
+            matches!(over, Ok(Some(PaymentState::Failed { .. }))),
+            "{over:?}"
+        );
+        assert_eq!(node.payment_lookup(&hash).await, Ok(None));
+        // Out by the time the wait is over.
+        let paid = node.pay_invoice("lnbcrt1", 0, 0).await;
+        assert_eq!(paid, Ok(PaymentState::InFlight));
     }
 
     #[test]

@@ -30,7 +30,8 @@ many connections, or a page asking too often), `node` (the Lightning node could 
 A client has ten seconds to send its request line. At most 16 connections are served at once. A client
 that reads slower than the agent writes loses lines; the agent never waits for a client.
 
-Unknown fields are errors. Amounts are integers in satoshi unless the name ends in `_msat`.
+Unknown fields are errors. `params` is an object that names each parameter; a list is an error. Amounts are
+integers in satoshi unless the name ends in `_msat`.
 
 ## What never crosses the socket
 
@@ -99,9 +100,25 @@ any, is paid), `closed` (the channel went first, or the node cannot tell when, o
 seller whether the completion share was paid), `unpaid` (a seller billed and was never paid) or `unbilled`
 (a buyer was never billed).
 
+A buyer's lease also ends `unbilled` two weeks after it ran its length when its last completion invoice
+expired unpaid, or when the node has no record any more of a completion payment that was under way. That one
+may have been made, so the agent pays nothing more, and `waiting_on` says so, also once the lease has ended.
+
 A run that finished more than 30 days ago is put away: its files move into a `done` directory beside the
 others (`<data_dir>/leases/done`, `rings/done`, `policy/done`). Nothing is deleted, and such a run is no
 longer listed.
+
+`lease.cancel` ends a buyer's lease until the node has taken on its upfront payment, also when that payment
+failed at once. In a lease without a bond it also works later, while the agent makes a failed payment again:
+once the node says that none is out. The node is asked each time: a cancel is refused while a payment is out,
+while the node cannot tell yet whether it goes out, and while the node does not answer. In a lease with a bond
+it is refused from the moment the node has the payment.
+
+Updating an agent from before a grant noted which payments were seen out, on Core Lightning: stop it only while
+no payment of a lease is being made. It took a payment for out while the node still looked for a route. If none
+went out after all, this version ends a lease whose upfront payment that was. A completion payment is made again
+while its invoice is good if the node has it down as failed; if the node has no record of it, the agent pays
+nothing more.
 
 Go back to an older agent only when every run that `lease.list` and `ring.list` show is `finished` or
 `watching`, none is `halted`, their `refused` lists (files the agent could not load) are empty, and no ring is
@@ -111,6 +128,20 @@ could not load. `under_way` alone does not tell: it is also false for a run whos
 configuration any more, or could not be read yet. An older agent refuses the file of a run that holds
 something it does not know yet: it leaves that file as it is, does not step that run, and does not know which
 channel belongs to it.
+
+An agent from before a grant noted which payments were seen out needs more: every run that paid or tried to pay
+to be over, not only watched (also a buyer's whose node cannot tell yet whether its upfront payment goes out: no
+grant shows it), and `grep -l seen_out <data_dir>/policy/grant-*.json` to name no file. One such grant stops it
+from starting any lease or ring, also when that run is over. With the agent stopped, move those it names to
+`policy/done` by hand, once their runs are over and no sooner than a day after those runs began: a grant moved
+earlier no longer counts towards the day's limits. The agent makes that directory only when it first puts a run
+away, so make it yourself if it is not there: `mkdir -m 700 <data_dir>/policy/done`.
+
+On Core Lightning and LDK Server, an agent from before runs noted the id of their channel needs every run to be
+`finished`. It refuses the file of a lease that is only watched too, and that lease is then neither billed nor
+paid at its end. The other way round, a run that such an agent saved knows the channels from before it by their
+outpoints alone: one of those that is spliced after that can still pass for a new channel in that run. So update
+when no run waits for a channel.
 
 A seller or a ring member that is owed a bond claims it for seven days, as long as the instance keeps it for
 them. After that no new claim is started; one that was waiting for a relay can still go out, and the instance
@@ -176,9 +207,22 @@ capacity offered (where an offer is cheapest). That is checked twice:
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice.
 
+A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
+An LDK node takes no fee rate at all: it always picks one itself, so for the channel of a ring neither
+`max_feerate_sat_vb` nor an approval limits it there. Before updating an agent that still took a rate of 0, let
+every run on LND that has one (`"feerate_sat_vb":0` in its file) open its channel, or end it: after the update
+that open is refused, and a ring member that opens nothing loses its bond.
+
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval
-is refused and the request must be asked again. An approval does not raise a limit.
+is refused and the request must be asked again. The same holds for a lease to take that is now shorter,
+pays its seller after fewer confirmations or more of the fee upfront, or has another announce flag, and for
+a ring that now has another size, opening window, announce flag or rules. An approval does not raise a
+limit.
+
+Approve or deny every parked request before going back to an agent from before approvals covered these
+terms: it cannot read a request parked with them (`<data_dir>/policy/approval-….json`), and answers neither
+`approvals` nor `status` while there is one.
 
 A run started by a one-shot command (`bipnip-agent lease …`, `ring …`) has no grant. The agent carries it
 on as that command would have; the person who typed it gave it its limits. Of the limits above, only
@@ -209,7 +253,8 @@ never published: `content` is a request line as above, a `p` tag names the agent
 `nonce` tag keeps equal requests apart. A request must be dated within 120 s before and 5 s after the
 agent's clock (and after its start), must not have been seen before, and must come from a key with a live
 session whose scope covers it. New codes: `unpaired` (no live session: pair again) and `stale` (the
-answer's `error.now` is the agent's time).
+answer's `error.now` is the agent's time). While 4,096 keys have asked within the last two minutes, any
+other key without a live session is told `busy`.
 
 | method | who | params | result |
 |---|---|---|---|
