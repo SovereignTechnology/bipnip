@@ -635,6 +635,29 @@ impl SellerLease {
         &self,
         backend: &dyn LightningBackend,
     ) -> Result<bool, LeaseStepError> {
+        self.lock_ends_within(backend, SELLER_CANCEL_MARGIN_BLOCKS)
+            .await
+    }
+
+    /// The same, or already too late for a channel opened now: its confirmations would not come
+    /// before our node is that close to the expiry, and the seller would fund it for nothing.
+    pub async fn too_late_to_open(
+        &self,
+        backend: &dyn LightningBackend,
+    ) -> Result<bool, LeaseStepError> {
+        let confirmations = self.contract.terms.min_confirmations;
+        self.lock_ends_within(
+            backend,
+            SELLER_CANCEL_MARGIN_BLOCKS.saturating_add(confirmations),
+        )
+        .await
+    }
+
+    async fn lock_ends_within(
+        &self,
+        backend: &dyn LightningBackend,
+        blocks: u32,
+    ) -> Result<bool, LeaseStepError> {
         let Some(expiry) = backend
             .hold_htlc_expiry(&self.contract.payment_hash)
             .await?
@@ -642,7 +665,7 @@ impl SellerLease {
             return Ok(false);
         };
         let height = backend.node_info().await?.block_height;
-        Ok(height.saturating_add(SELLER_CANCEL_MARGIN_BLOCKS) >= expiry)
+        Ok(height.saturating_add(blocks) >= expiry)
     }
 }
 
