@@ -6,9 +6,17 @@
 //! open with as many confirmations as the lease is long. When the channel is gone, how it ended
 //! is decided from what our node saw before and what it says of the close; when it cannot be
 //! told, the answer is [`Ending::Unknown`], never a guess.
+//!
+//! A splice closes nothing. It moves the channel to another funding transaction, and our node then
+//! lists it under that one's outpoint; the id that the channel keeps tells that it is the same. The
+//! lease goes on, counted from the first funding transaction. Only when a splice leaves the channel
+//! with less than the leased capacity is what was leased gone, from that block on.
 
 use bipnip_ln::{BackendError, ClosedChannel, Closer, LightningBackend};
+use mostro_core::lease::LeaseTerms;
 use serde::{Deserialize, Serialize};
+
+use crate::held;
 
 /// Looks in a row that must find the channel neither open nor known to be closing before it is
 /// taken as gone (a node that keeps no record of closed channels says nothing more).
@@ -62,11 +70,18 @@ pub struct Gone {
 }
 
 /// What our node has shown of the leased channel. Stored with the run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Watch {
+    /// The id that the channel keeps when a splice moves it, if our node gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// The funding outpoint that a splice moved the channel to, the last one if there were more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spliced_to: Option<String>,
     /// Height of the block that holds the funding transaction, as our node's last count put it:
-    /// moved when a reorganisation moves the transaction ([`Watch::saw_open`]).
+    /// moved when a reorganisation moves the transaction ([`Watch::saw_open`]). The first funding
+    /// transaction, however often the channel is spliced after that.
     #[serde(default)]
     pub funding_height: Option<u32>,
     /// Most confirmations, since the funding transaction was last put in a block, at which our
@@ -177,15 +192,34 @@ impl Watch {
         }
     }
 
-    /// Looks at our node: notes the channel at `outpoint` with `peer` as open, or as missing with
-    /// what the node says of its close. A node that keeps no record of closed channels counts as
-    /// saying nothing; any other failure is passed on and nothing is noted.
+    /// As [`Watch::look`], for a lease that is not active yet: notes the channel when our node shows
+    /// it open, and nothing otherwise. True unless the look failed or did not find it open.
+    pub async fn note(
+        &mut self,
+        backend: &dyn LightningBackend,
+        peer: &str,
+        outpoint: &str,
+        terms: &LeaseTerms,
+    ) -> bool {
+        let mut seen = self.clone();
+        let looked = seen.look(backend, peer, outpoint, terms).await;
+        let open = looked.is_ok() && seen.gone.is_none() && seen.missing_looks == 0;
+        if open {
+            *self = seen;
+        }
+        open
+    }
+
+    /// Looks at our node: notes the channel with `peer` that a lease of these `terms` got at
+    /// `outpoint` as open, or as missing with what the node says of its close. A node that keeps no
+    /// record of closed channels counts as saying nothing; any other failure is passed on and
+    /// nothing is noted.
     pub async fn look(
         &mut self,
         backend: &dyn LightningBackend,
         peer: &str,
         outpoint: &str,
-        duration_blocks: u32,
+        terms: &LeaseTerms,
     ) -> Result<(), BackendError> {
         if self.gone.is_some() {
             return Ok(());
@@ -199,19 +233,39 @@ impl Watch {
         if tip != before {
             return Ok(());
         }
-        if let Some(channel) = channels
-            .iter()
-            .find(|channel| channel.funding_outpoint == outpoint)
-        {
-            self.saw_open(channel.confirmations, tip, backend.close_lag_blocks());
+        let outpoint = self.spliced_to.as_deref().unwrap_or(outpoint);
+        let there = held::find(&channels, outpoint, self.channel_id.as_deref());
+        let Some(channel) = there else {
+            let closed = match backend.closed_channel(peer, outpoint).await {
+                Ok(closed) => closed,
+                Err(BackendError::Unsupported(_)) => None,
+                Err(e) => return Err(e),
+            };
+            self.saw_missing(closed, tip, terms.duration_blocks);
+            return Ok(());
+        };
+        if channel.funding_outpoint != outpoint {
+            self.spliced_to = Some(channel.funding_outpoint.clone());
+        }
+        self.channel_id.clone_from(&channel.channel_id);
+        let block = |confirmations: u32| tip.saturating_add(1).saturating_sub(confirmations);
+        if channel.capacity_sat < terms.capacity_sat {
+            // What was leased went with the splice, in the block that holds it. A splice takes both
+            // nodes, and ours does not say which of them asked for it.
+            let spliced = ClosedChannel {
+                closer: Closer::Unknown,
+                close_height: (channel.confirmations > 0).then(|| block(channel.confirmations)),
+                settling: false,
+            };
+            self.saw_missing(Some(spliced), tip, terms.duration_blocks);
             return Ok(());
         }
-        let closed = match backend.closed_channel(peer, outpoint).await {
-            Ok(closed) => closed,
-            Err(BackendError::Unsupported(_)) => None,
-            Err(e) => return Err(e),
+        // The node counts from the splice, the lease from the first funding transaction.
+        let confirmations = match (&self.spliced_to, self.funding_height) {
+            (Some(_), Some(height)) => block(height),
+            _ => channel.confirmations,
         };
-        self.saw_missing(closed, tip, duration_blocks);
+        self.saw_open(confirmations, tip, backend.close_lag_blocks());
         Ok(())
     }
 }

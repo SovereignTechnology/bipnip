@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::config::Repeats;
 use crate::held::HeldChannels;
 use crate::lease::store::StoreError;
-use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret};
+use crate::lease::tests::{NOW, NoHold, Node, World, confirm, secret, splice};
 use crate::lease_wire;
 use crate::ring::run::{
     JoinRequest, RING_ANSWER_GRACE_SECS, RING_OF_TWO_WAIT_SECS, RING_SEND_AGAIN_FIRST_SECS,
@@ -127,6 +127,17 @@ impl Table {
             know_house: true,
             rules: Default::default(),
         }
+    }
+
+    /// Another ring among the same nodes.
+    fn beside(&self) -> Self {
+        let mut other = Table::new(self.members.len() as u8);
+        other.world = self.world.clone();
+        other.house.world = self.world.clone();
+        for member in &mut other.members {
+            member.node.world = self.world.clone();
+        }
+        other
     }
 
     /// A table whose ring asks every member for a bond.
@@ -1586,6 +1597,84 @@ async fn a_bond_is_paid_once_and_only_to_the_instances_node_for_the_rings_amount
             .is_empty()
     );
     assert_eq!(run.state(), RingState::Open);
+}
+
+/// The node answered that the bond's payment was under way, and then found no route.
+#[tokio::test]
+async fn a_bond_whose_payment_failed_after_it_was_out_is_paid_again() {
+    let table = Table::bonded(3);
+    let (mut runs, ring) = table.committed(&[0, 1, 2]).await;
+    let node = &table.members[0].node;
+    let run = &mut runs[0];
+    let invoice = table.bond_invoice(&ring, &table.house, BOND, 300, 5).await;
+    table.deliver(run, 0, invoice).await.expect("bond invoice");
+    run.tick(node, NOW).await.expect("tick");
+    assert_eq!(run.bond_status(), "sent");
+    let hash = "05".repeat(32);
+    let failed = PaymentState::Failed {
+        reason: "no route".into(),
+    };
+    {
+        let mut world = table.world.lock().expect("world");
+        world.payments.insert(hash.clone(), failed.clone());
+        world.pays_nothing = Some(Ok(failed));
+    }
+    run.tick(node, NOW + 60).await.expect("tick");
+    assert_eq!(run.bond_status(), "checked");
+    let why = run.waiting_on().expect("a reason");
+    assert!(why.contains("no route"), "{why}");
+    table.world.lock().expect("world").pays_nothing = None;
+    run.tick(node, NOW + 90).await.expect("tick");
+    assert_eq!((run.bond_status(), run.waiting_on()), ("sent", None));
+
+    // Out, and without a record: it may have been paid.
+    table.world.lock().expect("world").payments.remove(&hash);
+    run.tick(node, NOW + 120).await.expect("tick");
+    assert_eq!((run.bond_status(), table.payments()), ("sent", 0));
+}
+
+/// A member's node gives an error while it handles the roster. The instance sends that once, so it
+/// is looked at again, and the error is told.
+#[tokio::test]
+async fn a_roster_the_node_failed_at_is_looked_at_again() {
+    use nostr_sdk::prelude::Client;
+
+    use crate::lease::link::Link;
+    use crate::ring::link::step;
+    use crate::ring::store::RingStore;
+
+    let dir = std::env::temp_dir().join(format!("bipnip-ring-roster-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RingStore::open(&dir).expect("store");
+    let table = Table::new(3);
+    let mut run = table.seated().await.remove(0);
+    let member = &table.members[0];
+    let roster = Message::new_order(
+        Some(table.order_id),
+        None,
+        None,
+        Action::RingRoster,
+        Some(Payload::Ring(RingPayload::Roster(table.roster(&[0, 1, 2])))),
+    );
+    let to = member.trade.public_key();
+    let event = lease_wire::seal_for_peer(&roster, &table.instance, to).expect("seal");
+    let mut link = Link::shared(
+        Client::default(),
+        member.identity.clone(),
+        member.trade.clone(),
+        table.instance.public_key(),
+        0,
+    );
+    link.deliver(vec![event], true);
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    let told = report.expect("step").problems;
+    assert!(told.len() == 1 && told[0].starts_with("node: "), "{told:?}");
+    assert_eq!(run.state(), RingState::Seated);
+    let report = step(&mut run, &mut link, &member.node, &store, NOW).await;
+    assert_eq!(report.expect("step").handled, 1);
+    assert_eq!(run.state(), RingState::Committed);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A ring's bond waits while the instance's node is revoked or bound to another key, says why, and
@@ -4081,6 +4170,237 @@ async fn a_channel_reported_to_a_member_is_held_only_once_confirmed() {
         .expect("tick");
     assert!(runs[1].incoming_confirmed());
     assert!(held.taken_held(&theirs));
+}
+
+#[tokio::test]
+async fn a_splice_does_not_make_an_old_channel_one_of_the_ring() {
+    let table = Table::new(3);
+    let from_previous = table.channel(0, 1, 100_000).await;
+    let to_next = table.channel(1, 2, 100_000).await;
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let from_previous = splice(&table.world, &from_previous, CAPACITY);
+    let to_next = splice(&table.world, &to_next, CAPACITY);
+    let node = &table.members[1].node;
+    // The previous member reports the old channel, now of the ring's capacity.
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &from_previous))
+        .await
+        .expect("no channel of ours is known at that outpoint");
+    let out = runs[1].tick(node, NOW + 10).await.expect("tick");
+    assert_eq!(out.len(), 1, "our own channel is reported, not theirs");
+    assert!(!runs[1].incoming_confirmed());
+    assert_eq!(
+        runs[1].waiting_on(),
+        Some("the channel existed before the ring")
+    );
+    // Nor did we take our old channel to the next member for the one we are to open.
+    assert_ne!(runs[1].opened_outpoint(), Some(to_next.as_str()));
+    assert_eq!(table.channels().len(), 3);
+}
+
+#[tokio::test]
+async fn a_member_never_takes_another_runs_channel_for_one_of_the_ring_after_a_splice() {
+    // Another run of ours holds a channel from the previous member and one to the next, both
+    // opened after the ring began and of its capacity. Then both are spliced.
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let held = HeldChannels::default();
+    runs[1].set_held(held.clone());
+    let from_previous = table.channel(0, 1, CAPACITY).await;
+    let to_next = table.channel(1, 2, CAPACITY).await;
+    let node = &table.members[1].node;
+    for (other, taken) in [(0, true), (2, false)] {
+        let channels = node.channels_with(&table.members[other].node.id()).await;
+        for name in crate::held::names(&channels.expect("the list")) {
+            match taken {
+                true => held.hold_taken(&name),
+                false => held.hold_opened(&name),
+            }
+        }
+    }
+    let from_previous = splice(&table.world, &from_previous, CAPACITY);
+    let to_next = splice(&table.world, &to_next, CAPACITY);
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &from_previous))
+        .await
+        .expect("no channel of ours is known at that outpoint");
+    let out = runs[1].tick(node, NOW + 10).await.expect("tick");
+    assert_eq!(out.len(), 1, "our own channel is reported, not theirs");
+    assert!(!runs[1].incoming_confirmed());
+    assert_eq!(
+        runs[1].waiting_on(),
+        Some("another run of ours holds that channel")
+    );
+    assert_ne!(runs[1].opened_outpoint(), Some(to_next.as_str()));
+    assert_eq!(table.channels().len(), 3);
+}
+
+#[tokio::test]
+async fn a_channel_opened_in_one_ring_is_never_taken_for_another_after_a_splice() {
+    // Our node opens to the same next member in two rings. The first ring's channel is spliced
+    // before the second ring's open. Also when the agent was restarted in between.
+    for restart in [false, true] {
+        let first = Table::new(3);
+        let second = first.beside();
+        let mut one = first.opened(&[0, 1, 2]).await.0.remove(1);
+        let mut two = second.opened(&[0, 1, 2]).await.0.remove(1);
+        let mut held = HeldChannels::default();
+        one.set_held(held.clone());
+        let node = &first.members[1].node;
+        let reported = one.tick(node, NOW + 10).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        first.confirm_all();
+        assert!(one.tick(node, NOW + 40).await.expect("tick").is_empty());
+        if restart {
+            held = HeldChannels::default();
+            one = restarted(one);
+            one.take_up_held(held.clone());
+        }
+
+        let ours = one.opened_outpoint().expect("opened");
+        let spliced = splice(&first.world, ours, CAPACITY);
+        two.set_held(held);
+        let reported = two.tick(node, NOW + 50).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        assert_ne!(two.opened_outpoint(), Some(spliced.as_str()));
+        assert_eq!(first.channels().len(), 2, "each ring has its own");
+    }
+}
+
+/// True when a run stored as `run` is now holds the channel that it opened after a splice too.
+fn holds_what_it_opened_through_a_splice(table: &Table, run: RingRun) -> bool {
+    let opened = run.opened_outpoint().expect("opened").to_string();
+    let held = HeldChannels::default();
+    restarted(run).hold_in(&held);
+    let id = {
+        let world = table.world.lock().expect("world");
+        let channel = world.channels.iter().find(|c| c.outpoint == opened);
+        channel.expect("the channel").channel_id.clone()
+    };
+    splice(&table.world, &opened, CAPACITY);
+    held.opened_held(&id.expect("an id"))
+}
+
+#[tokio::test]
+async fn a_member_has_both_names_of_its_channel_on_file_from_the_step_that_opens_it() {
+    // The ring can end, or the agent stop, before another step. Also when the answer to the open
+    // was lost and the next step finds the channel.
+    for lost in [false, true] {
+        let table = Table::new(3);
+        let mut run = table.opened(&[0, 1, 2]).await.0.remove(1);
+        let node = &table.members[1].node;
+        if lost {
+            table.world.lock().expect("world").lose_open_answers = 1;
+            assert!(run.tick(node, NOW + 10).await.is_err());
+        }
+        let reported = run.tick(node, NOW + 20).await.expect("tick");
+        assert_eq!(reported.len(), 1, "the edge reported");
+        assert!(holds_what_it_opened_through_a_splice(&table, run));
+    }
+}
+
+#[tokio::test]
+async fn a_member_notes_the_id_of_its_channel_once_the_ring_is_over_too() {
+    // A run that an agent saved which noted no ids. The instance ends the ring before a look.
+    for verified in [vec![0, 1, 2], vec![0]] {
+        let table = Table::new(3);
+        let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+        let node = &table.members[1].node;
+        let mut run = runs.remove(1);
+        run.tick(node, NOW + 10).await.expect("tick");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&run.to_json().expect("json")).expect("json");
+        old.as_object_mut()
+            .expect("object")
+            .remove("out_channel_id");
+        let mut run = RingRun::from_json(&old.to_string()).expect("stored");
+        let closed = RingIncoming::Closed {
+            order_id: table.order_id,
+            closed: RingClosed {
+                ring_id: ring.id(),
+                verified,
+                slashed: vec![],
+            },
+        };
+        table.deliver(&mut run, 1, closed).await.expect("closed");
+        assert!(run.ended());
+        // A node that does not answer is asked again at the next look.
+        table.world.lock().expect("world").fail_channel_lists = 1;
+        for at in [NOW + 20, NOW + 30] {
+            assert!(run.tick(node, at).await.expect("tick").is_empty());
+        }
+        assert!(holds_what_it_opened_through_a_splice(&table, run));
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_gives_no_ids_is_asked_for_that_of_a_channel_only_once() {
+    let table = Table::new(3);
+    let mut run = table.opened(&[0, 1, 2]).await.0.remove(1);
+    let node = &table.members[1].node;
+    run.tick(node, NOW + 10).await.expect("tick");
+    // As LND lists it, for a run taken up again.
+    let mut old: serde_json::Value =
+        serde_json::from_str(&run.to_json().expect("json")).expect("json");
+    old.as_object_mut()
+        .expect("object")
+        .remove("out_channel_id");
+    let mut run = RingRun::from_json(&old.to_string()).expect("stored");
+    table.world.lock().expect("world").channels[0].channel_id = None;
+    let edge = ring_wire::edge_verified(
+        table.order_id,
+        &table.roster(&[0, 1, 2]).validate().expect("ring"),
+        run.opened_outpoint().expect("opened"),
+    );
+    let verified = Table::relayed(&edge.expect("report"));
+    table.deliver(&mut run, 1, verified).await.expect("read");
+    run.tick(node, NOW + 20).await.expect("tick");
+    table.world.lock().expect("world").fail_channel_lists = 1;
+    run.tick(node, NOW + 30).await.expect("tick");
+    let world = table.world.lock().expect("world");
+    assert_eq!(world.fail_channel_lists, 1, "no list was asked for");
+}
+
+/// The second member of a ring of two opens once its node shows the first one's channel. An old
+/// channel of theirs that is spliced to the ring's capacity is not that one.
+#[tokio::test]
+async fn in_a_ring_of_two_a_spliced_old_channel_does_not_end_the_second_members_wait() {
+    let table = Table::new(2);
+    let (first, second) = first_and_second(&table);
+    let old = table.channel(first, second, 100_000).await;
+    let (mut runs, _ring) = table.opened(&[0, 1]).await;
+    splice(&table.world, &old, CAPACITY);
+    let node = &table.members[second].node;
+    let out = runs[second].tick(node, NOW + 10).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        runs[second].waiting_on(),
+        Some("the other member opens its channel first")
+    );
+    assert_eq!(table.channels().len(), 1, "only the old one");
+}
+
+#[tokio::test]
+async fn a_channel_confirmed_in_a_ring_stays_its_own_through_a_splice_and_a_restart() {
+    let table = Table::new(3);
+    let (mut runs, ring) = table.opened(&[0, 1, 2]).await;
+    let edge = table.channel(0, 1, CAPACITY).await;
+    table
+        .deliver(&mut runs[1], 1, table.edge_report(&ring, &edge))
+        .await
+        .expect("report");
+    table.confirm_all();
+    let node = &table.members[1].node;
+    runs[1].tick(node, NOW + 10).await.expect("tick");
+    assert!(runs[1].incoming_confirmed());
+    let held = HeldChannels::default();
+    restarted(runs.remove(1)).hold_in(&held);
+    let spliced = splice(&table.world, &edge, 2 * CAPACITY);
+    let channels = node.channels_with(&table.members[0].node.id()).await;
+    let channels = channels.expect("the list");
+    let channel = channels.iter().find(|c| c.funding_outpoint == spliced);
+    let mut names = channel.expect("listed").names();
+    assert!(names.any(|name| held.taken_held(name)));
 }
 
 #[tokio::test]

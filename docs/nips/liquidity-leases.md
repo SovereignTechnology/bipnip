@@ -175,7 +175,10 @@ between the two trade keys over the same transport.
    outpoint.
 5. **Verify and release** (*peer*). The buyer's agent waits until its own node shows a channel with:
    remote = the seller's node, the agreed capacity, seller as initiator, the agreed channel type and
-   announce flag, at least `confs` confirmations. Then it sends `P` to the seller's trade key
+   announce flag, at least `confs` confirmations, and it was not there before the lease. A splice gives an
+   old channel a new funding outpoint, so the agent also compares the id that a channel keeps through a
+   splice, where its node gives one. By that id it also knows the reported channel again if a splice moves it
+   before `P` has gone out, and checks it as it is after the splice. Then it sends `P` to the seller's trade key
    (`lease-preimage`). Before this point `P` is never sent anywhere, and it never goes to the instance.
 6. **Settle.** The seller's agent checks that `P` hashes to `H`, settles the hold invoice with it and
    reports `lease-active`.
@@ -186,6 +189,10 @@ between the two trade keys over the same transport.
    then; an invoice that expires unpaid may be replaced (the instance relays a new one once the last has
    expired, up to eight). The buyer pays one completion invoice per lease, and pays it when its own node saw
    the lease through, even if the channel is gone when the bill arrives.
+
+   A splice closes nothing. The channel moves to another funding transaction and is still the same one: the
+   lease goes on, counted from the first funding transaction, as long as the channel holds at least the
+   leased capacity. A splice that leaves it with less ends the lease in the block that holds the splice.
 9. **Outcomes.** Each party may publish a kind 8735 outcome (the liquidity-outcomes draft).
 
 ## The buyer's bond
@@ -219,10 +226,14 @@ of the graph, and liveness. What the seller trusts it with is being paid on a bo
 | channel differs from the terms | the buyer does not release `P`; the invoice expires; dispute if the seller claims otherwise |
 | buyer withholds `P` after a verified open | with a bond: once the bond window has ended, an announced channel visible in the instance's own graph → the buyer's bond is paid on to the seller, who then gives the upfront payment back. Without a bond, or unannounced: the upfront payment times out and the seller keeps a channel it was not paid for; a solver may later decide from the signed messages |
 | seller closes early | completion share unpaid; negative outcome |
+| a splice leaves less than the leased capacity | the lease ends there: completion share unpaid; `closed-early` with the closer `unknown` |
 | seller raises fees above `fee_caps` | negative outcome; buyer may close |
 
 ## Limits
 
 - Hold windows ≤ 48 h: held HTLCs tie up liquidity on every node in the payment path.
+- A splice takes both nodes, and a node does not say which of them asked for it. So a buyer with a balance in
+  the channel can splice it out, keep the rest of the fee, and is not named for it. The same goes for a seller
+  that takes its own liquidity back, which then goes without the completion share.
 - A seller's node must support hold invoices on an external hash (LND `AddHoldInvoice`, Core Lightning with
   a hold-invoice plugin, LDK `receive_for_hash`).

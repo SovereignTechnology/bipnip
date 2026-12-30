@@ -14,8 +14,8 @@ use super::run::{JoinRequest, RingRun};
 use super::store::RingStore;
 use crate::config::Config;
 use crate::lease::cmd::{
-    NEW_RUN_LOOKBACK_SECS, RESUME_LOOKBACK_SECS, Session, link_for, next_trade_index, own_binding,
-    problem_lines, say_round, unix_now,
+    NEW_RUN_LOOKBACK_SECS, RESUME_LOOKBACK_SECS, Session, check_feerate, link_for,
+    next_trade_index, own_binding, problem_lines, say_round, unix_now,
 };
 use crate::lease::link::{Link, StepReport};
 use crate::{relay, round};
@@ -134,6 +134,7 @@ pub async fn prepare_create(
     params: CreateParams,
 ) -> Result<(RingRun, Message, Link), String> {
     let config = session.config;
+    check_feerate(params.feerate_sat_vb)?;
     let instance = &session.instance().await?;
     let now = unix_now();
     let offer = RingOffer {
@@ -188,6 +189,7 @@ pub async fn prepare_join(
     params: JoinParams,
 ) -> Result<(RingRun, Message, Link), String> {
     let config = session.config;
+    check_feerate(params.feerate_sat_vb)?;
     let instance = &session.instance().await?;
     let now = unix_now();
     let order = relay::fetch_ring_order(params.order_id, &instance.pubkey, &config.relays)
