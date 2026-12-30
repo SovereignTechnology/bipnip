@@ -4755,6 +4755,18 @@ async fn what_the_instance_says_again_changes_nothing() {
         .expect("invoice");
     run.tick(node, NOW).await.expect("pays");
     assert_eq!(table.payments(), 1);
+    // While the others lock their bonds, and also once the invoice ran out. Another one has to be
+    // good still.
+    let kept = run.to_json().expect("json");
+    let late = NOW + 7_200;
+    for at in [NOW, late] {
+        let again = table.deliver_at(run, 1, invoice.clone(), at).await;
+        assert!(again.expect("again").is_empty());
+    }
+    let expired = table.bond_invoice(&ring, &table.house, BOND, 300, 7).await;
+    let refused = table.deliver_at(run, 1, expired, late).await;
+    assert!(matches!(refused, Err(RingRunError::Bond(_))), "{refused:?}");
+    assert_eq!(run.to_json().expect("json"), kept);
     let (opens, closed) = (
         table.opens(&order, &ring),
         table.closes(&ring, vec![1, 2], vec![0]),
