@@ -63,7 +63,9 @@ use crate::stall::{Dial, Stall};
 use std::path::Path;
 use std::str::FromStr;
 
-use bipnip_ln::{BackendError, HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil};
+use bipnip_ln::{
+    BackendError, ChannelView, HoldState, InvoiceStatus, LightningBackend, PaymentState, hexutil,
+};
 use lightning_invoice::Bolt11Invoice;
 use mostro_core::bond::{BOND_CLAIM_WINDOW_SECS, payout_sat};
 use mostro_core::lease::{LeaseContract, LeaseTerms};
@@ -80,7 +82,7 @@ use super::store::{Keep, StoreError};
 use super::watch::{ClosedBy, Ending, Watch};
 use super::{BuyerLease, LeaseStepError, SellerLease};
 use crate::config::Repeats;
-use crate::held::{HeldChannels, Opening};
+use crate::held::{self, HeldChannels, Opening};
 use crate::lease_wire::{self, Incoming, WireError};
 use crate::ring::bond::{self, BondClaim, BondPayment};
 
@@ -511,7 +513,7 @@ fn parsed_json<'a, T: Deserialize<'a>>(json: &'a str) -> Result<T, StoreError> {
 /// What a seller's run finds of the channel it opened ([`SellerRun::already_opened`]).
 enum OwnChannel {
     /// This channel.
-    Found(String),
+    Found(ChannelView),
     /// No such channel.
     Nothing,
     /// It cannot tell: another run's open to the same node is under way.
@@ -602,7 +604,7 @@ impl SellerRun {
             bond_claim: self.bond_claim.clone(),
             set_aside_claims: self.set_aside_claims.clone(),
             claim_wait_ticks: self.claim_wait_ticks,
-            watch: self.watch,
+            watch: self.watch.clone(),
             ended_at: self.ended_at,
             completion_issued: self.completion_issued,
             outcome_sent: self.outcome_sent,
@@ -730,28 +732,32 @@ impl SellerRun {
         {
             return Ok(OwnChannel::Unknown);
         }
-        let found = channels
-            .into_iter()
-            .find(|channel| {
-                channel.local_initiator
-                    && channel.capacity_sat == contract.terms.capacity_sat
-                    && !self.channels_before.contains(&channel.funding_outpoint)
-                    && !self.held.opened_held(&channel.funding_outpoint)
-            })
-            .map(|channel| channel.funding_outpoint);
+        let found = channels.into_iter().find(|channel| {
+            channel.local_initiator
+                && channel.capacity_sat == contract.terms.capacity_sat
+                && !held::is_among(&self.channels_before, channel)
+                && !channel.names().any(|name| self.held.opened_held(name))
+        });
         // Held before our open stops counting as under way, with nothing between.
-        if let Some(outpoint) = &found {
-            self.held.hold_opened(outpoint);
+        if let Some(channel) = &found {
+            channel.names().for_each(|name| self.held.hold_opened(name));
         }
         self.open_under_way = None;
         Ok(found.map_or(OwnChannel::Nothing, OwnChannel::Found))
+    }
+
+    /// Where this run's channel is: at the outpoint our node opened it with, or where a splice has
+    /// moved it since.
+    fn outpoint_now(&self) -> Option<&str> {
+        let spliced_to = self.watch.spliced_to.as_deref();
+        spliced_to.or(self.outpoint.as_deref())
     }
 
     /// True when our node knows this run's channel as closing or closed (#85). A node that cannot
     /// say counts as not knowing: the look at the payment's lock before it must never be held up
     /// by this one.
     async fn channel_closed(&self, lease: &SellerLease, backend: &dyn LightningBackend) -> bool {
-        let Some(outpoint) = self.outpoint.as_deref() else {
+        let Some(outpoint) = self.outpoint_now() else {
             return false;
         };
         matches!(
@@ -817,9 +823,11 @@ impl SellerRun {
 
     /// Holds the channel this run has, in `held` (#124).
     pub fn hold_in(&self, held: &HeldChannels) {
-        if let Some(outpoint) = &self.outpoint {
-            held.hold_opened(outpoint);
-        }
+        let names = [&self.outpoint, &self.watch.channel_id];
+        names
+            .into_iter()
+            .flatten()
+            .for_each(|name| held.hold_opened(name));
     }
 
     /// Shares what the runs stepped beside this one hold, as a run taken up again: holds its
@@ -1291,13 +1299,11 @@ impl SellerRun {
                     lease.cancel(backend).await?;
                     self.state = SellerState::Canceled;
                 } else if lease.payment_locked(backend).await? {
-                    self.channels_before = backend
+                    let channels = backend
                         .channels_with(&lease.contract().buyer_node.to_string())
                         .await
-                        .map_err(LeaseStepError::from)?
-                        .into_iter()
-                        .map(|channel| channel.funding_outpoint)
-                        .collect();
+                        .map_err(LeaseStepError::from)?;
+                    self.channels_before = held::names(&channels);
                     self.state = SellerState::Opening;
                 } else if lease.given_back(backend).await? {
                     // Nobody can pay an invoice that our node canceled or let run out: by a cancel
@@ -1334,7 +1340,7 @@ impl SellerRun {
                     return Ok(Vec::new());
                 }
                 let existing = match self.already_opened(&lease, backend).await {
-                    Ok(OwnChannel::Found(outpoint)) => Some(outpoint),
+                    Ok(OwnChannel::Found(channel)) => Some(channel),
                     Ok(OwnChannel::Nothing) => None,
                     // Looked at again once the other open is over (#124), or once our node says
                     // what channels it has. The deadline does not wait for that: the payment goes
@@ -1362,7 +1368,11 @@ impl SellerRun {
                     return Ok(Vec::new());
                 }
                 let outpoint = match existing {
-                    Some(outpoint) => outpoint,
+                    // On file by both its names, should the run stop before its next look.
+                    Some(channel) => {
+                        self.watch.channel_id = channel.channel_id;
+                        channel.funding_outpoint
+                    }
                     None => {
                         // A refused open is tried again after a growing wait, not at every look
                         // (#73).
@@ -1472,10 +1482,19 @@ impl SellerRun {
                 if self.bond_owed {
                     return self.claim_bond(&lease, order_id, backend, now).await;
                 }
+                let buyer = lease.contract().buyer_node.to_string();
+                // A confirmed channel can be spliced, and the buyer decides when we get the
+                // preimage. From here on the channel is known by the id that it keeps, and the
+                // lease by the block that its length counts from.
+                if let Some(outpoint) = &self.outpoint {
+                    let terms = &lease.contract().terms;
+                    if self.watch.note(backend, &buyer, outpoint, terms).await {
+                        self.hold_in(&self.held);
+                    }
+                }
                 // The buyer's node may drop the connection to set a stalled channel up again, and
                 // only we know where to dial (#92).
-                if let Some(outpoint) = self.outpoint.clone() {
-                    let buyer = lease.contract().buyer_node.to_string();
+                if let Some(outpoint) = self.outpoint_now().map(str::to_string) {
                     self.dial
                         .keep(backend, &buyer, self.buyer_addr.as_deref(), &outpoint, now)
                         .await;
@@ -1602,17 +1621,17 @@ impl SellerRun {
         let Some(outpoint) = self.outpoint.clone() else {
             return Ok(Vec::new());
         };
-        let duration = contract.terms.duration_blocks;
         self.watch
             .look(
                 backend,
                 &contract.buyer_node.to_string(),
                 &outpoint,
-                duration,
+                &contract.terms,
             )
             .await
             .map_err(LeaseStepError::from)?;
-        if self.watch.ran(duration) {
+        self.hold_in(&self.held);
+        if self.watch.ran(contract.terms.duration_blocks) {
             self.ended_at.get_or_insert(now);
             if contract
                 .terms
@@ -1944,7 +1963,7 @@ impl BuyerRun {
             node_address: self.node_address.clone(),
             bond_terms: self.bond_terms.clone(),
             bond: self.bond.clone(),
-            watch: self.watch,
+            watch: self.watch.clone(),
             ended_at: self.ended_at,
             completion: self.completion.clone(),
             outcome_sent: self.outcome_sent,
@@ -2032,13 +2051,10 @@ impl BuyerRun {
             now,
         )
         .await?;
-        let channels_before = backend
+        let channels = backend
             .channels_with(&request.seller_node)
             .await
-            .map_err(LeaseStepError::from)?
-            .into_iter()
-            .map(|channel| channel.funding_outpoint)
-            .collect();
+            .map_err(LeaseStepError::from)?;
         let message = lease_wire::take(
             request.order_id,
             request.request_id,
@@ -2057,7 +2073,7 @@ impl BuyerRun {
             seller_trade: None,
             seller_key: Some(request.seller_key),
             upfront_invoice: None,
-            channels_before,
+            channels_before: held::names(&channels),
             outpoint: None,
             waiting_on: None,
             stall: Stall::default(),
@@ -2102,8 +2118,12 @@ impl BuyerRun {
                 | BuyerState::Closed
                 | BuyerState::Unbilled
         );
-        if let (true, Some(outpoint)) = (checked, &self.outpoint) {
-            held.hold_taken(outpoint);
+        if checked {
+            let names = [&self.outpoint, &self.watch.channel_id];
+            names
+                .into_iter()
+                .flatten()
+                .for_each(|name| held.hold_taken(name));
         }
     }
 
@@ -2212,7 +2232,8 @@ impl BuyerRun {
                 self.node_address.clone(),
             ))]),
             (BuyerState::Released, Some(outpoint), Some(seller_trade)) => {
-                let proof = self.lease.verify_channel(backend, outpoint).await?;
+                let id = self.watch.channel_id.as_deref();
+                let proof = self.lease.verify_channel(backend, outpoint, id).await?;
                 let secret = self.lease.release(&proof)?;
                 Ok(vec![Outgoing::ToPeer {
                     to: seller_trade,
@@ -2381,7 +2402,7 @@ impl BuyerRun {
                 lease_wire::check_names(self.lease.contract(), &channel.lease_id)?;
                 let outpoint = channel.channel_point();
                 // A channel we already had is not the one this lease pays for, however well it
-                // matches the terms.
+                // matches the terms. One that was spliced since is found out by the check.
                 if self.channels_before.contains(&outpoint) {
                     return Err(RunError::Step(LeaseStepError::Channel(
                         "the channel existed before this lease".into(),
@@ -2579,6 +2600,10 @@ impl BuyerRun {
                 PaymentState::Failed { .. }
             ) {
                 self.state = BuyerState::Canceled;
+            } else if self.state == BuyerState::Released && self.watch.funding_height.is_none() {
+                // The look at the release could not tell, or an older agent made none.
+                self.watch = self.noted(backend).await;
+                self.hold_in(&self.held);
             }
             return Ok(Vec::new());
         }
@@ -2624,18 +2649,39 @@ impl BuyerRun {
             self.waiting_on = None;
             return Ok(Vec::new());
         };
-        match self.lease.verify_channel(backend, &outpoint).await {
+        // The channel can be spliced once it is confirmed, and our node shows it at another outpoint
+        // and counts from the splice then. So its id is noted before that, and the block that holds
+        // its funding now, from which the lease counts. The check comes after it: nothing may come
+        // between that and the hold. A look that cannot tell holds back no payment.
+        self.watch = self.noted(backend).await;
+        let id = self.watch.channel_id.as_deref();
+        let verified = self.lease.verify_channel(backend, &outpoint, id).await;
+        match verified {
+            Ok(proof) if held::is_among(&self.channels_before, proof.channel()) => {
+                self.stall.clear();
+                self.waiting_on = Some("the channel existed before this lease".into());
+                Ok(Vec::new())
+            }
             // Another run of ours checked the same channel first, and pays for it (#124).
-            Ok(_) if self.held.taken_held(&outpoint) => {
+            Ok(proof)
+                if proof
+                    .channel()
+                    .names()
+                    .any(|name| self.held.taken_held(name)) =>
+            {
                 self.stall.clear();
                 self.waiting_on = Some("another run of ours holds that channel".into());
                 Ok(Vec::new())
             }
             Ok(proof) => {
                 let secret = self.lease.release(&proof)?;
-                // Held with the release, with nothing between the check above and here.
-                self.held.hold_taken(&outpoint);
+                // Known from here on, whether the look before the check could tell or not.
+                self.watch
+                    .channel_id
+                    .clone_from(&proof.channel().channel_id);
                 self.state = BuyerState::Released;
+                // Held with the release, with nothing between the check above and here.
+                self.hold_in(&self.held);
                 self.waiting_on = None;
                 Ok(vec![Outgoing::ToPeer {
                     to: seller_trade,
@@ -2744,6 +2790,20 @@ impl BuyerRun {
         self.completion.as_ref()
     }
 
+    /// What we know of the leased channel, after a look at it for a lease that is not active yet
+    /// ([`Watch::note`]).
+    async fn noted(&self, backend: &dyn LightningBackend) -> Watch {
+        let mut watch = self.watch.clone();
+        if let Some(outpoint) = &self.outpoint {
+            let contract = self.lease.contract();
+            let seller = contract.seller_node.to_string();
+            watch
+                .note(backend, &seller, outpoint, &contract.terms)
+                .await;
+        }
+        watch
+    }
+
     /// Looks at the leased channel on our node. When a reorganisation has taken the lease back
     /// below its length (#104), it has not ended: the end time it had is dropped, whichever look
     /// finds that out (#137), and set again when it ends.
@@ -2754,15 +2814,14 @@ impl BuyerRun {
             ));
         };
         let contract = self.lease.contract();
-        let (peer, duration) = (
-            contract.seller_node.to_string(),
-            contract.terms.duration_blocks,
-        );
+        let peer = contract.seller_node.to_string();
         self.watch
-            .look(backend, &peer, &outpoint, duration)
+            .look(backend, &peer, &outpoint, &contract.terms)
             .await
             .map_err(LeaseStepError::from)?;
-        if !self.watch.ran(duration) && self.watch.gone.is_none() {
+        // By the id too, which a run of an older agent learns only here (#124).
+        self.hold_in(&self.held);
+        if !self.watch.ran(contract.terms.duration_blocks) && self.watch.gone.is_none() {
             self.ended_at = None;
         }
         Ok(())

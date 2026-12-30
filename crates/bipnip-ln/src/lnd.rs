@@ -186,6 +186,23 @@ pub fn wallet_confirmations(
     Some(u32::try_from(tx.block_height).map_or(0, |height| confirmations_at(height, tip)))
 }
 
+/// What LND is asked for `req`. A fee rate of 0 is refused: LND takes it for "not set" and picks a
+/// rate itself, however high.
+fn open_message(req: &OpenRequest) -> Result<OpenChannelRequest, BackendError> {
+    if req.feerate_sat_vb == 0 {
+        return Err(BackendError::Rejected(
+            "the funding fee rate must be at least 1 sat/vB".into(),
+        ));
+    }
+    Ok(OpenChannelRequest {
+        node_pubkey: node_key(&req.remote_pubkey)?,
+        local_funding_amount: to_i64(req.capacity_sat, "capacity")?,
+        private: !req.announce,
+        sat_per_vbyte: req.feerate_sat_vb,
+        ..Default::default()
+    })
+}
+
 /// What LND's `answer` to an open tells of the channel. One that does not name it comes from a
 /// node that has opened it.
 fn opened(answer: Result<ChannelPoint, BackendError>) -> Result<String, BackendError> {
@@ -594,18 +611,11 @@ impl LightningBackend for LndBackend {
     }
 
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
-        let node_pubkey = node_key(&req.remote_pubkey)?;
+        let msg = open_message(req)?;
         if let Some(addr) = &req.remote_addr {
             self.connect(&req.remote_pubkey, addr).await?;
         }
         let mut c = self.client.clone();
-        let msg = OpenChannelRequest {
-            node_pubkey,
-            local_funding_amount: to_i64(req.capacity_sat, "capacity")?,
-            private: !req.announce,
-            sat_per_vbyte: req.feerate_sat_vb,
-            ..Default::default()
-        };
         opened(call(OPEN_TIMEOUT, c.lightning().open_channel_sync(msg)).await)
     }
 
@@ -722,6 +732,7 @@ impl LightningBackend for LndBackend {
                 confirmations,
                 remote_pubkey: ch.remote_pubkey,
                 funding_outpoint: ch.channel_point,
+                channel_id: None,
                 capacity_sat: u64::try_from(ch.capacity).unwrap_or(0),
                 local_initiator: ch.initiator,
                 announced: !ch.private,
@@ -743,6 +754,7 @@ impl LightningBackend for LndBackend {
             out.push(ChannelView {
                 remote_pubkey: ch.remote_node_pub,
                 funding_outpoint: ch.channel_point,
+                channel_id: None,
                 capacity_sat: u64::try_from(ch.capacity).unwrap_or(0),
                 local_initiator: ch.initiator == Initiator::Local as i32,
                 announced: !ch.private,
@@ -1015,6 +1027,25 @@ mod tests {
         // Longer than LND waits for the other node's two messages, ten minutes each, and for the
         // look once a minute that ends it.
         assert!(OPEN_ENDS_AFTER > Duration::from_secs(22 * 60));
+    }
+
+    #[test]
+    fn a_channel_is_never_opened_at_a_rate_lnd_would_pick() {
+        let at = |feerate_sat_vb| {
+            open_message(&OpenRequest {
+                remote_pubkey: "02".repeat(33),
+                remote_addr: None,
+                capacity_sat: 100_000,
+                announce: true,
+                feerate_sat_vb,
+            })
+        };
+        let refused = at(0);
+        assert!(
+            matches!(refused, Err(BackendError::Rejected(_))),
+            "{refused:?}"
+        );
+        assert_eq!(at(1).expect("a rate").sat_per_vbyte, 1);
     }
 
     #[test]

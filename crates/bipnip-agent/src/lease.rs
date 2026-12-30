@@ -34,7 +34,7 @@ use mostro_core::node_binding::Network;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
-use crate::secretfile;
+use crate::{held, secretfile};
 use store::StoreError;
 
 /// Largest `min_final_cltv_expiry_delta` a buyer accepts on the upfront invoice by default: about
@@ -214,20 +214,12 @@ pub fn check_completion_invoice(
     Ok(invoice.payment_hash().to_string())
 }
 
-/// Checks a channel, as the buyer's own node reports it, against the contract and the funding
-/// outpoint the seller announced.
-pub fn check_channel(
-    view: &ChannelView,
-    contract: &LeaseContract,
-    funding_outpoint: &str,
-) -> Result<(), LeaseStepError> {
+/// Checks the channel the seller reported, as the buyer's own node shows it, against the contract.
+pub fn check_channel(view: &ChannelView, contract: &LeaseContract) -> Result<(), LeaseStepError> {
     let refuse = |why: String| Err(LeaseStepError::Channel(why));
     let terms = &contract.terms;
     if view.remote_pubkey != contract.seller_node.to_string() {
         return refuse("it is with a different node than the seller".into());
-    }
-    if view.funding_outpoint != funding_outpoint {
-        return refuse("it is not the funding outpoint the seller reported".into());
     }
     if view.local_initiator {
         return refuse("we funded it ourselves".into());
@@ -277,13 +269,18 @@ pub fn check_channel(
 #[derive(Debug)]
 pub struct VerifiedChannel {
     lease_id: String,
-    funding_outpoint: String,
+    channel: ChannelView,
 }
 
 impl VerifiedChannel {
     /// The funding outpoint that was verified.
     pub fn funding_outpoint(&self) -> &str {
-        &self.funding_outpoint
+        &self.channel.funding_outpoint
+    }
+
+    /// The channel that was verified, as our node shows it.
+    pub fn channel(&self) -> &ChannelView {
+        &self.channel
     }
 }
 
@@ -426,26 +423,25 @@ impl BuyerLease {
 
     /// Asks the buyer's **own node** about its channels with the seller and checks the one at
     /// `funding_outpoint` against the contract. The seller's word is only used to pick which
-    /// channel to look at.
+    /// channel to look at. One that a splice moved since is found by the `channel_id` that our node
+    /// gave for it before.
     pub async fn verify_channel(
         &self,
         backend: &dyn LightningBackend,
         funding_outpoint: &str,
+        channel_id: Option<&str>,
     ) -> Result<VerifiedChannel, LeaseStepError> {
         let seller = self.contract.seller_node.to_string();
         let channels = backend.channels_with(&seller).await?;
-        let Some(view) = channels
-            .iter()
-            .find(|c| c.funding_outpoint == funding_outpoint)
-        else {
+        let Some(channel) = held::find(&channels, funding_outpoint, channel_id) else {
             return Err(LeaseStepError::Channel(
                 "our node has no channel at that funding outpoint".into(),
             ));
         };
-        check_channel(view, &self.contract, funding_outpoint)?;
+        check_channel(channel, &self.contract)?;
         Ok(VerifiedChannel {
             lease_id: self.contract.id(),
-            funding_outpoint: funding_outpoint.to_string(),
+            channel: channel.clone(),
         })
     }
 

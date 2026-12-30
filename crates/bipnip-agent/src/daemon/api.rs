@@ -457,10 +457,17 @@ pub fn is_name(text: &str) -> bool {
 }
 
 fn typed<T: serde::de::DeserializeOwned>(method: &str, params: &Value) -> Result<T, ApiError> {
-    // A method whose parameters are all optional may be sent without any.
     let params = match params {
+        // A method whose parameters are all optional may be sent without any.
         Value::Null => Value::Object(Map::new()),
-        other => other.clone(),
+        Value::Object(_) => params.clone(),
+        // A list would be read as well, each value as the parameter in its place. But a person
+        // approves a request by the names of its parameters, and a list has none.
+        _ => {
+            return Err(ApiError::bad_request(format!(
+                "{method}: `params` must be an object that names each parameter"
+            )));
+        }
     };
     serde_json::from_value(params).map_err(|e| ApiError::bad_request(format!("{method}: {e}")))
 }
@@ -851,6 +858,15 @@ mod tests {
             (
                 r#"{"v":1,"method":"lease.take","params":{"order_id":"5d1c3a0e-8c2b-4a43-9a53-2f0e1c2d3e4f","capacity_sat":-1}}"#,
                 "a negative amount",
+            ),
+            (
+                r#"{"v":1,"method":"lease.offer","params":[500000,1000000,105120,0,85000,2,1,100,false]}"#,
+                "an offer as a list, which names no parameter",
+            ),
+            (r#"{"v":1,"method":"orders","params":[]}"#, "an empty list"),
+            (
+                r#"{"v":1,"method":"deny","params":["ab12"]}"#,
+                "an approval as a list",
             ),
             (
                 r#"{"v":1,"method":"lease.cancel","params":{"run":"../mnemonic"}}"#,

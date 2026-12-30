@@ -503,10 +503,16 @@ fn describe_parked(parked: &Value) -> String {
         format!("approval {}", parked["approval"].as_str().unwrap_or("?")),
         format!("  asked for: {}", parked["method"].as_str().unwrap_or("?")),
     ];
-    if let Some(params) = parked["params"].as_object() {
-        for (key, value) in params {
-            lines.push(format!("    {key}: {value}"));
+    match &parked["params"] {
+        Value::Null => {}
+        Value::Object(params) => {
+            for (key, value) in params {
+                lines.push(format!("    {key}: {value}"));
+            }
         }
+        // The agent refuses such a request, but may have parked it before it did. Without names
+        // it cannot be put in words: it is shown as it is, rather than left out.
+        other => lines.push(format!("    {other}")),
     }
     let mut would = format!(
         "  it would: pay up to {} sat in fees, open up to {} sat of channels, lock {} sat of bond",
@@ -519,12 +525,49 @@ fn describe_parked(parked: &Value) -> String {
     match ask["feerate_sat_vb"].as_u64() {
         Some(0) | None => {}
         Some(u64::MAX) => would.push_str(", funding fee rate not recorded"),
-        Some(rate) => would.push_str(&format!(", fund its channel at up to {rate} sat/vB")),
+        Some(rate) => {
+            would.push_str(&format!(", fund its channel at up to {rate} sat/vB"));
+            // No offer is funded by an LDK node: it cannot sell a lease.
+            if parked["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("ring."))
+            {
+                would.push_str(" (an LDK node picks the rate itself)");
+            }
+        }
     }
     if let Some(price) = ask["sale_ppb_per_block"].as_u64() {
         would.push_str(&format!(", sell at no less than {price} ppb per block"));
     }
     lines.push(would);
+    // What it gets for that. The approval is for these terms too; a request parked before the
+    // agent kept them has none.
+    let (lease, ring) = (&ask["lease"], &ask["ring"]);
+    if lease.is_object() {
+        lines.push(format!(
+            "  the lease: at least {} blocks, paid after at least {} confirmations, up to {}% of \
+             the fee upfront, announced: {}",
+            lease["duration_blocks"],
+            lease["min_confirmations"],
+            lease["upfront_percent"],
+            lease["announce"]
+        ));
+    }
+    if ring.is_object() {
+        let mut terms = format!(
+            "  the ring: {} members, {} s to open the channels, announced: {}",
+            ring["slots"], ring["open_window_secs"], ring["announce"]
+        );
+        for (rule, what) in [
+            ("min_channels", "public channels"),
+            ("min_capacity_sat", "sat of public capacity"),
+        ] {
+            if let Some(least) = ring["rules"][rule].as_u64() {
+                terms.push_str(&format!(", every node with at least {least} {what}"));
+            }
+        }
+        lines.push(terms);
+    }
     for reason in parked["over"].as_array().into_iter().flatten() {
         lines.push(format!("  parked: {}", reason.as_str().unwrap_or_default()));
     }
@@ -734,6 +777,88 @@ mod tests {
         }
         // A take opens nothing, and says nothing of fee rates.
         assert!(!describe_parked(&parked).contains("sat/vB"));
+    }
+
+    #[test]
+    fn parameters_parked_as_a_list_are_shown_too() {
+        // Two years, 1 % of the fee upfront, not announced: none of it is in `ask`.
+        let parked = json!({
+            "approval": "3f2a", "at": 5, "method": "lease.offer",
+            "params": [500_000, 1_000_000, 105_120, 0, 85_000, 2, 1, 100, false],
+            "ask": {"fee_sat": 0, "capacity_sat": 1_000_000, "bond_sat": 0, "peer": null,
+                    "feerate_sat_vb": 2, "sale_ppb_per_block": 808},
+            "over": ["asked from a paired web page"],
+            "asked_by": {"session": "5c0a", "label": "desk"},
+        });
+        let text = describe_parked(&parked);
+        assert!(
+            text.contains("\n    [500000,1000000,105120,0,85000,2,1,100,false]\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_terms_an_approval_is_for_are_shown_beside_the_amounts() {
+        let take = json!({
+            "approval": "3f2a", "method": "lease.take", "params": {"capacity_sat": 600_000},
+            "ask": {"fee_sat": 2_500, "capacity_sat": 0, "bond_sat": 0, "peer": "02ab",
+                    "feerate_sat_vb": 0,
+                    "lease": {"duration_blocks": 4_320, "min_confirmations": 3,
+                              "upfront_percent": 50, "announce": false}},
+            "over": ["max_runs"],
+        });
+        let text = describe_parked(&take);
+        assert!(
+            text.contains(
+                "\n  the lease: at least 4320 blocks, paid after at least 3 confirmations, up to \
+                 50% of the fee upfront, announced: false\n"
+            ),
+            "{text}"
+        );
+        let ring = |rules: Value| {
+            describe_parked(&json!({
+                "approval": "3f2b", "method": "ring.join", "params": {},
+                "ask": {"fee_sat": 0, "capacity_sat": 300_000, "bond_sat": 0, "peer": null,
+                        "feerate_sat_vb": 2,
+                        "ring": {"slots": 3, "open_window_secs": 172_800, "announce": true,
+                                 "rules": rules}},
+                "over": ["max_runs"],
+            }))
+        };
+        let line = "\n  the ring: 3 members, 172800 s to open the channels, announced: true";
+        let text = ring(json!({}));
+        assert!(text.contains(&format!("{line}\n")), "{text}");
+        let text = ring(json!({"min_channels": 5, "min_capacity_sat": 1_000_000}));
+        assert!(
+            text.contains(&format!(
+                "{line}, every node with at least 5 public channels, every node with at least \
+                 1000000 sat of public capacity\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_ring_s_fee_rate_is_not_promised_for_an_ldk_node() {
+        let parked = |method: &str| {
+            describe_parked(&json!({
+                "approval": "3f2a", "method": method, "params": {},
+                "ask": {"fee_sat": 0, "capacity_sat": 300_000, "bond_sat": 0, "peer": null,
+                        "feerate_sat_vb": 2},
+                "over": ["max_runs"],
+            }))
+        };
+        let promise = "fund its channel at up to 2 sat/vB";
+        for method in ["ring.create", "ring.join"] {
+            let text = parked(method);
+            assert!(
+                text.contains(&format!("{promise} (an LDK node picks the rate itself)")),
+                "{text}"
+            );
+        }
+        // Such a node cannot sell a lease.
+        let text = parked("lease.offer");
+        assert!(text.contains(&format!("{promise}\n")), "{text}");
     }
 
     #[test]
