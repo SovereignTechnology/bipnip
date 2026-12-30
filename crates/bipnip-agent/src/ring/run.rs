@@ -1412,6 +1412,13 @@ impl RingRun {
                 self.state = RingState::Committed;
                 Ok(vec![ring_wire::commit(order_id, &ring, identity)])
             }
+            // Again, as the answer to a commit sent again. It was checked when it first came, and
+            // may have run out since.
+            (RingIncoming::BondInvoice { invoice, .. }, RingState::Committed | RingState::Open)
+                if (self.bond.as_ref()).is_some_and(|bond| bond.invoice == invoice.invoice) =>
+            {
+                Ok(Vec::new())
+            }
             (RingIncoming::BondInvoice { invoice, .. }, RingState::Committed) => {
                 let (ring, _) = self.checked_roster(now)?;
                 if invoice.ring_id != ring.id() {
@@ -1428,22 +1435,17 @@ impl RingRun {
                     Some(now),
                 )
                 .map_err(RingRunError::Bond)?;
-                match &self.bond {
-                    Some(known) if known.invoice != invoice.invoice => {
-                        return Err(RingRunError::OutOfOrder(
-                            "another bond invoice was already sent to us",
-                        ));
-                    }
-                    Some(_) => {}
-                    // Kept first; paid on the next look at our node, once this is saved.
-                    None => {
-                        self.bond = Some(BondPayment {
-                            invoice: invoice.invoice,
-                            payment_hash,
-                            sent: false,
-                        });
-                    }
+                if self.bond.is_some() {
+                    return Err(RingRunError::OutOfOrder(
+                        "another bond invoice was already sent to us",
+                    ));
                 }
+                // Kept first; paid on the next look at our node, once this is saved.
+                self.bond = Some(BondPayment {
+                    invoice: invoice.invoice,
+                    payment_hash,
+                    sent: false,
+                });
                 Ok(Vec::new())
             }
             (RingIncoming::Open { open, .. }, RingState::Committed) => {
@@ -1456,11 +1458,6 @@ impl RingRun {
             }
             // Again, as the answer to a commit sent again; the first may have crossed it.
             (RingIncoming::Open { .. }, RingState::Open) => Ok(Vec::new()),
-            (RingIncoming::BondInvoice { invoice, .. }, RingState::Open)
-                if (self.bond.as_ref()).is_some_and(|bond| bond.invoice == invoice.invoice) =>
-            {
-                Ok(Vec::new())
-            }
             (RingIncoming::EdgeOpened { edge, .. }, RingState::Open) => {
                 let (ring, _) = self.checked_roster(now)?;
                 if edge.ring_id != ring.id() {
