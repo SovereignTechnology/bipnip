@@ -17,7 +17,8 @@ use nostr_sdk::prelude::{FinalizeEvent, Keys, PublicKey};
 use uuid::Uuid;
 
 use super::{NOW, Node, World, confirm, pair, secret, splice};
-use crate::config::Repeats;
+use crate::config::{PolicyConfig, Repeats};
+use crate::daemon::policy::{Ask, Grant, Guard, PolicyStore};
 use crate::held::HeldChannels;
 use crate::lease::run::{
     BondTerms, BuyerConfig, BuyerRun, BuyerState, OFFER_ANSWER_GRACE_SECS, Outgoing, RunError,
@@ -1008,16 +1009,17 @@ async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock
     stage.world.lock().expect("world").refuse_opens = u32::MAX;
     let expiry = 400;
     stage.lock_expires_at(&buyer, expiry);
+    let margin = SELLER_CANCEL_MARGIN_BLOCKS + stage.offer.min_confirmations;
 
     // One block before the margin the seller still tries, and is refused.
-    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS - 1);
+    stage.at_height(expiry - margin - 1);
     assert!(seller.tick(node, NOW).await.is_err());
     assert_eq!(seller.state(), SellerState::Opening);
     assert_eq!(stage.hold_state(&buyer).await, HoldState::Accepted);
 
     // Within it, even while it waits to try again, the payment goes back and the lease is over,
     // with no channel opened.
-    stage.at_height(expiry - SELLER_CANCEL_MARGIN_BLOCKS);
+    stage.at_height(expiry - margin);
     assert!(seller.tick(node, NOW + 1).await.expect("tick").is_empty());
     assert_eq!(seller.state(), SellerState::Canceled);
     assert!(seller.ended());
@@ -1033,6 +1035,121 @@ async fn a_seller_whose_opens_are_refused_gives_the_payment_back_before_its_lock
             .is_empty()
     );
     assert_eq!(buyer.state(), BuyerState::Canceled);
+}
+
+#[tokio::test]
+async fn a_seller_opens_no_channel_whose_confirmations_come_too_late() {
+    // The seller gives the payment back 18 blocks before its lock expires. A channel opened so late
+    // that the buyer cannot see its confirmations by then costs the funding fee and is never paid.
+    let expiry = 400;
+    let last = expiry - SELLER_CANCEL_MARGIN_BLOCKS - 3 - 1;
+    for (height, unanswered, state, hold, channels) in [
+        (last, false, SellerState::Opened, HoldState::Accepted, 1),
+        (
+            last + 1,
+            false,
+            SellerState::Canceled,
+            HoldState::Canceled,
+            0,
+        ),
+        // An open from before may still give a channel: its payment is kept as long as it can be.
+        (last + 1, true, SellerState::Opening, HoldState::Accepted, 0),
+        (last + 3, true, SellerState::Opening, HoldState::Accepted, 0),
+        (
+            last + 4,
+            true,
+            SellerState::Canceled,
+            HoldState::Canceled,
+            0,
+        ),
+    ] {
+        let stage = Stage::new();
+        assert_eq!(stage.offer.min_confirmations, 3);
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        stage.lock_expires_at(&buyer, expiry);
+        stage.at_height(last);
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        if unanswered {
+            stage.world.lock().expect("world").unanswered_opens = 1;
+            assert!(seller.tick(node, NOW).await.is_err(), "no answer");
+        }
+        assert_eq!(seller.state(), SellerState::Opening);
+
+        stage.at_height(height);
+        seller.tick(node, NOW + 1).await.expect("tick");
+        assert_eq!(
+            (
+                seller.state(),
+                stage.hold_state(&buyer).await,
+                stage.channels()
+            ),
+            (state, hold, channels),
+            "at {height}, an open without an answer: {unanswered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_seller_under_a_grant_opens_again_once_the_open_before_came_to_nothing() {
+    // The daemon's runs reach their node through a grant for one channel. Neither an open that the
+    // buyer's node never answered nor one that never reached it may use the grant up: the seller
+    // would hold a paid lease and could not open its channel.
+    let dir = std::env::temp_dir().join(format!("bipnip-grant-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = PolicyStore::open(&dir).expect("store");
+    let policy = PolicyConfig::default();
+    for (run, unanswered) in [("seller-0a", true), ("seller-0b", false)] {
+        let stage = Stage::new();
+        let (mut seller, mut buyer, invoice) = stage.taken().await;
+        stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+        let node = &stage.seller_node;
+        assert!(seller.tick(node, NOW).await.expect("tick").is_empty());
+        {
+            let mut world = stage.world.lock().expect("world");
+            world.open_ends_after = Some(std::time::Duration::from_secs(1_800));
+            match unanswered {
+                true => world.unanswered_opens = 1,
+                false => world.fail_opens = 1,
+            }
+        }
+        let ask = Ask {
+            capacity_sat: buyer.contract().terms.capacity_sat,
+            feerate_sat_vb: SELLER.feerate_sat_vb,
+            ..Ask::default()
+        };
+        let mut grant = Grant::new(run.into(), NOW, ask, false);
+        // Each step has a guard of its own, as in the daemon.
+        for (after, opens) in [(0, false), (1_000, !unanswered), (2_000, true)] {
+            let guard = Guard::new(node, &store, &policy, grant);
+            let step = seller.tick(&guard, NOW + after).await;
+            assert_eq!(
+                step.is_err(),
+                after == 0,
+                "{run}, {after} s later: {step:?}"
+            );
+            grant = guard.into_grant();
+            assert_eq!(
+                stage.channels(),
+                usize::from(opens),
+                "{run}, {after} s later"
+            );
+        }
+        assert_eq!(seller.state(), SellerState::Opened);
+        assert_eq!(grant.opened_sat, grant.ask.capacity_sat);
+        // One channel is what it was granted.
+        let another = OpenRequest {
+            remote_pubkey: stage.buyer_node.id(),
+            remote_addr: None,
+            capacity_sat: 1,
+            announce: true,
+            feerate_sat_vb: 1,
+        };
+        let guard = Guard::new(node, &store, &policy, grant);
+        assert!(guard.open_channel(&another).await.is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

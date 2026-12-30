@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -284,8 +285,11 @@ pub struct Grant {
     pub approved: bool,
     /// The payments the run set out to make.
     pub paid: Vec<Paid>,
-    /// The capacity of the channels the run opened, in satoshi.
+    /// The capacity of the channels the run opened, and of one its node may still open, in satoshi.
     pub opened_sat: u64,
+    /// The run's last open, while the node has not said what came of it. It is in `opened_sat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Unanswered>,
     /// The paired page that asked for the run (its session key), if a page did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -312,6 +316,7 @@ impl Grant {
             approved,
             paid: Vec::new(),
             opened_sat: 0,
+            unanswered: None,
             session: None,
             approval: None,
             unsaved: false,
@@ -325,6 +330,16 @@ impl Grant {
             .saturating_add(self.ask.bond_sat)
             .saturating_mul(1_000)
     }
+}
+
+/// A channel a run asked its node for, with no answer from the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unanswered {
+    /// The node it would go to (66 hex).
+    pub peer: String,
+    /// Its capacity, in satoshi.
+    pub capacity_sat: u64,
 }
 
 /// A request that was over a limit, kept as it was shown until a person decides.
@@ -528,12 +543,17 @@ fn refused(why: String) -> BackendError {
 /// forget it. A payment the node says failed no longer counts, nor does one it has no record of
 /// that was never seen out: an invoice that expired and was replaced does not use the allowance
 /// twice. One that was seen out may have been made, and counts without a record too (#139). An
-/// open the node could not answer for (it was unreachable) stays counted.
+/// open the node refused, or could not ask the other node for, no longer counts either. One it gave
+/// no answer to ([`BackendError::MayOpen`]) counts for as long as it may still go through; once the
+/// node says that is over ([`LightningBackend::may_still_open`]), the run may open another in its
+/// place. The run looks first whether the node has the channel after all.
 pub struct Guard<'a> {
     inner: &'a dyn LightningBackend,
     store: &'a PolicyStore,
     policy: &'a PolicyConfig,
     grant: Mutex<Grant>,
+    /// The node said that it opens nothing more for the grant's unanswered open.
+    unanswered_is_over: AtomicBool,
 }
 
 impl<'a> Guard<'a> {
@@ -549,6 +569,7 @@ impl<'a> Guard<'a> {
             store,
             policy,
             grant: Mutex::new(grant),
+            unanswered_is_over: AtomicBool::new(false),
         }
     }
 
@@ -748,28 +769,41 @@ impl LightningBackend for Guard<'_> {
                 grant.ask.feerate_sat_vb, req.feerate_sat_vb
             )));
         }
-        if grant.opened_sat.saturating_add(req.capacity_sat) > grant.ask.capacity_sat {
+        // An open that is over without an answer makes room for this one.
+        let over = self.unanswered_is_over.load(Ordering::Relaxed);
+        let opened_sat = match &grant.unanswered {
+            Some(open) if over => grant.opened_sat.saturating_sub(open.capacity_sat),
+            _ => grant.opened_sat,
+        };
+        if opened_sat.saturating_add(req.capacity_sat) > grant.ask.capacity_sat {
             return Err(refused(format!(
-                "this run was granted {} sat of channel capacity; {} are opened and this asks \
-                 for {}",
-                grant.ask.capacity_sat, grant.opened_sat, req.capacity_sat
+                "this run was granted {} sat of channel capacity; {opened_sat} are opened and \
+                 this asks for {}",
+                grant.ask.capacity_sat, req.capacity_sat
             )));
         }
-        // Counted before the node is asked, as a payment is: a crash cannot forget it. Taken
-        // back only when the node says plainly that it did not open.
+        // Counted before the node is asked, as a payment is: a crash cannot forget it.
         self.record(|grant| {
-            grant.opened_sat = grant.opened_sat.saturating_add(req.capacity_sat);
+            grant.opened_sat = opened_sat.saturating_add(req.capacity_sat);
+            grant.unanswered = Some(Unanswered {
+                peer: req.remote_pubkey.clone(),
+                capacity_sat: req.capacity_sat,
+            });
         })?;
-        match self.inner.open_channel(req).await {
-            Ok(outpoint) => Ok(outpoint),
-            Err(BackendError::Rejected(why)) => {
-                self.record(|grant| {
-                    grant.opened_sat = grant.opened_sat.saturating_sub(req.capacity_sat);
-                })?;
-                Err(BackendError::Rejected(why))
+        self.unanswered_is_over.store(false, Ordering::Relaxed);
+        let answer = self.inner.open_channel(req).await;
+        match &answer {
+            // The answer stands, also if this cannot be saved.
+            Ok(_) => {
+                let _ = self.record(|grant| grant.unanswered = None);
             }
-            Err(e) => Err(e),
+            Err(BackendError::MayOpen(_)) => {}
+            Err(_) => self.record(|grant| {
+                grant.opened_sat = opened_sat;
+                grant.unanswered = None;
+            })?,
         }
+        answer
     }
 
     // Forwarded, not left to the trait's default: a run would never open again on a node that
@@ -779,7 +813,12 @@ impl LightningBackend for Guard<'_> {
         remote_pubkey: &str,
         ago: std::time::Duration,
     ) -> Result<bool, BackendError> {
-        self.inner.may_still_open(remote_pubkey, ago).await
+        let may = self.inner.may_still_open(remote_pubkey, ago).await?;
+        let grant = self.snapshot();
+        let asked = |open: &Unanswered| open.peer == remote_pubkey;
+        let over = !may && grant.unanswered.as_ref().is_some_and(asked);
+        self.unanswered_is_over.store(over, Ordering::Relaxed);
+        Ok(may)
     }
 
     async fn channels_with(&self, remote_pubkey: &str) -> Result<Vec<ChannelView>, BackendError> {
@@ -1369,7 +1408,7 @@ mod tests {
             .expect("save");
         let text = std::fs::read_to_string(store.dir.join("grant-buyer-02.json")).expect("read");
         assert!(
-            !text.contains("session") && !text.contains("approval"),
+            !text.contains("session") && !text.contains("approval") && !text.contains("unanswered"),
             "{text}"
         );
         // A page's run names the page and the approval it came from.
@@ -1712,27 +1751,35 @@ mod tests {
             .open_channel(&open(500_000, &theirs.id()))
             .await
             .expect("as granted");
-        // The grant is used up: no second channel.
+        // The grant is used up: no second channel, also when the node has no open under way.
+        let after = std::time::Duration::from_secs(7);
+        ours.world.lock().expect("world").open_ends_after = Some(after);
+        assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(false));
         assert!(guard.open_channel(&open(1, &theirs.id())).await.is_err());
         assert_eq!(ours.world.lock().expect("world").channels.len(), 1);
         assert_eq!(guard.into_grant().opened_sat, 500_000);
 
-        // The other node refuses the channel: nothing was opened, so the grant comes back and the
-        // run may ask again (#140).
-        let grant = Grant::new("ring-0e".into(), 10, at_2(500_000), false);
-        let guard = Guard::new(&ours, &store, &policy, grant);
-        ours.world.lock().expect("world").refuse_opens = 1;
-        let refused = guard.open_channel(&open(500_000, &theirs.id())).await;
-        assert!(
-            matches!(refused, Err(BackendError::Rejected(_))),
-            "{refused:?}"
-        );
-        assert_eq!(guard.snapshot().opened_sat, 0);
-        guard
-            .open_channel(&open(500_000, &theirs.id()))
-            .await
-            .expect("asked again");
-        assert_eq!(guard.into_grant().opened_sat, 500_000);
+        // The other node refuses the channel, or our node cannot reach it: nothing was opened, so
+        // the grant comes back and the run may ask again (#140).
+        for refuses in [true, false] {
+            let grant = Grant::new("ring-0e".into(), 10, at_2(500_000), false);
+            let guard = Guard::new(&ours, &store, &policy, grant);
+            match refuses {
+                true => ours.world.lock().expect("world").refuse_opens = 1,
+                false => ours.world.lock().expect("world").fail_opens = 1,
+            }
+            match guard.open_channel(&open(500_000, &theirs.id())).await {
+                Err(BackendError::Rejected(_)) if refuses => {}
+                Err(BackendError::Unavailable(_)) if !refuses => {}
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(guard.snapshot().opened_sat, 0);
+            guard
+                .open_channel(&open(500_000, &theirs.id()))
+                .await
+                .expect("asked again");
+            assert_eq!(guard.into_grant().opened_sat, 500_000);
+        }
 
         // No answer: the node may still open it, so the grant stays used up, and the run learns how
         // long that can take from the node itself (#154).
@@ -1745,11 +1792,46 @@ mod tests {
             "{unanswered:?}"
         );
         assert_eq!(guard.snapshot().opened_sat, 500_000);
-        let after = std::time::Duration::from_secs(7);
+        let before = ours.world.lock().expect("world").opens_asked;
+        // The next step, or the agent after a restart, has a guard of its own.
+        let saved = || store.grant("ring-0f").expect("read").expect("there");
+        let guard = Guard::new(&ours, &store, &policy, saved());
         for (ends_after, may) in [(None, true), (Some(after), false)] {
+            assert!(
+                guard
+                    .open_channel(&open(500_000, &theirs.id()))
+                    .await
+                    .is_err()
+            );
             ours.world.lock().expect("world").open_ends_after = ends_after;
             assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(may));
         }
+        // It is over, by the node's word. That says nothing of an open to another node.
+        assert_eq!(guard.may_still_open(&stranger, after).await, Ok(false));
+        let again = open(500_000, &theirs.id());
+        assert!(guard.open_channel(&again).await.is_err());
+        assert_eq!(ours.world.lock().expect("world").opens_asked, before);
+        // Another may take its place, and counts like the first: also when the agent stops before
+        // the node has answered.
+        assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(false));
+        ours.world.lock().expect("world").silent_opens = true;
+        tokio::select! {
+            biased;
+            answer = guard.open_channel(&again) => panic!("{answer:?}"),
+            () = std::future::ready(()) => {}
+        }
+        ours.world.lock().expect("world").silent_opens = false;
+        assert!(guard.open_channel(&again).await.is_err());
+        let guard = Guard::new(&ours, &store, &policy, saved());
+        assert!(guard.open_channel(&again).await.is_err());
+        assert_eq!(ours.world.lock().expect("world").opens_asked, before + 1);
+        // A channel uses the grant up.
+        assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(false));
+        guard.open_channel(&again).await.expect("in its place");
+        assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(false));
+        assert!(guard.open_channel(&again).await.is_err());
+        assert_eq!(guard.snapshot(), saved());
+        assert_eq!(saved().opened_sat, 500_000);
 
         // With a list of peers, a node outside it gets no channel, whatever was granted.
         policy.allowed_peers = vec![theirs.id()];
