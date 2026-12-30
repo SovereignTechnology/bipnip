@@ -81,8 +81,12 @@ pub async fn launch(
     Ok(report)
 }
 
-/// One step of a ring run at `now` (unix seconds): what is still owed, then the messages
-/// waiting on the relays, then a look at the node. Fails only when the run cannot be saved.
+/// One step of a ring run that begins at `now` (unix seconds): what is still owed, then the
+/// messages waiting on the relays, then a look at the node. Fails only when the run cannot be
+/// saved.
+///
+/// The relays can take a while over the first two, so a message and the look at the node get the
+/// time it is by then: half of the ring's window, or all of it, can end meanwhile.
 pub async fn step(
     run: &mut RingRun,
     link: &mut Link,
@@ -90,6 +94,8 @@ pub async fn step(
     store: &RingStore,
     now: u64,
 ) -> Result<StepReport, StoreError> {
+    let began = std::time::Instant::now();
+    let by_then = || now.saturating_add(began.elapsed().as_secs());
     run.set_held(store.held().clone());
     let mut report = StepReport::default();
     // The bond, a ring's one payment, looks at the instance's binding first.
@@ -111,7 +117,7 @@ pub async fn step(
             for (id, incoming, sender) in received {
                 let identity = link.identity().clone();
                 match run
-                    .on_message(incoming, &sender, &identity, &checked, now)
+                    .on_message(incoming, &sender, &identity, &checked, by_then())
                     .await
                 {
                     Ok(messages) => {
@@ -138,7 +144,8 @@ pub async fn step(
             }
             // Only after a fetch that worked and read its whole window, and after what it
             // brought: an offer or a take must not end on a round that could not read its answer
-            // (#108, as #83 for leases), nor on one where a flood left older events unread.
+            // (#108, as #83 for leases), nor a ring on one that could not read how it ended, nor
+            // either on one where a flood left older events unread.
             if link.read_complete() && run.expire_unanswered(now) {
                 store.save(run)?;
             }
@@ -166,7 +173,7 @@ pub async fn step(
             Err(e) => report.problems.push(format!("cannot send again: {e}")),
         }
     }
-    let ticked = run.step(&checked, now, &|run| store.save(run)).await;
+    let ticked = run.step(&checked, by_then(), &|run| store.save(run)).await;
     report.problems.extend(checked.notes());
     match ticked {
         Ok(messages) => {

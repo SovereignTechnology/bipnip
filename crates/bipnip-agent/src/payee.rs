@@ -520,6 +520,10 @@ impl LightningBackend for PayeeCheck<'_> {
         self.inner.max_hold_cltv_delta()
     }
 
+    fn refuses_peer(&self, remote_pubkey: &str) -> Option<String> {
+        self.inner.refuses_peer(remote_pubkey)
+    }
+
     async fn hold_invoice_state(&self, payment_hash: &str) -> Result<HoldState, BackendError> {
         self.inner.hold_invoice_state(payment_hash).await
     }

@@ -1456,6 +1456,67 @@ async fn a_message_that_needs_no_answer_leaves_an_owed_answer_owed() {
     assert!(!seller.unsent());
 }
 
+/// A seller that gives a buyer no lease ends the run by itself, and the buyer's bond is locked
+/// until the instance hears of it: the cancel goes out until a relay took it, after a restart too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_tells_of_a_refused_take_until_a_relay_took_it() {
+    use crate::daemon::policy::{Ask, Grant, Guard, PolicyStore};
+
+    let muted = Muted::default();
+    let relay = LocalRelay::builder().write_policy(muted.clone()).build();
+    let wired = Wired::on("refused-take", relay).await;
+    let (stage, store) = (&wired.stage, &wired.seller_store);
+    let grants = PolicyStore::open(&dir("refused-take-grants")).expect("store");
+    let policy = crate::config::PolicyConfig {
+        allowed_peers: vec![stage.seller_node.id()],
+        ..Default::default()
+    };
+    let grant = Grant::new("seller-01".into(), NOW, Ask::default(), false);
+    let guard = Guard::new(&stage.seller_node, &grants, &policy, grant);
+
+    let mut seller = stage.offered().await;
+    let (_buyer, take) = stage.take(stage.take_request()).await;
+    let trade = stage.seller.trade.public_key();
+    wired.instance.send(trade, take).await;
+    // No relay takes what the seller sends, before a restart and after it.
+    let own = [stage.seller.identity.public_key(), trade];
+    muted.0.lock().expect("muted").extend(own);
+    let mut link = wired.seller_link().await;
+    let report = step_seller(&mut seller, &mut link, &guard, store, NOW).await;
+    let report = report.expect("step");
+    assert_eq!((report.handled, report.sent), (1, 0));
+    assert_eq!(seller.state(), SellerState::Canceled);
+    let mut seller = store.load().expect("load").sellers.remove(0);
+    let mut link = wired.seller_link().await;
+    let report = step_seller(&mut seller, &mut link, &guard, store, NOW + 10).await;
+    assert_eq!(report.expect("step").sent, 0);
+    assert!(!seller.finished());
+
+    muted.0.lock().expect("muted").clear();
+    let report = step_seller(&mut seller, &mut link, &guard, store, NOW + 20).await;
+    assert_eq!(report.expect("step").sent, 1);
+    assert!(seller.finished());
+    assert!(store.load().expect("load").sellers[0].finished());
+    let filter = Filter::new()
+        .kind(Kind::PrivateDirectMessage)
+        .pubkey(wired.instance.keys.public_key());
+    let events = wired
+        .instance
+        .client
+        .fetch_events(filter)
+        .timeout(std::time::Duration::from_secs(5))
+        .await
+        .expect("fetch");
+    let told = |event: &Event| {
+        let opened = unwrap_message_nip44(event, &wired.instance.keys).expect("unwrap");
+        let kind = opened.expect("for the instance").message;
+        let kind = kind.get_inner_message_kind();
+        (kind.action.clone(), kind.id, kind.request_id)
+    };
+    let told: Vec<_> = events.iter().map(told).collect();
+    assert_eq!(told, [(Action::Cancel, Some(stage.order_id), Some(NOW))]);
+}
+
 #[test]
 fn a_launch_tells_of_every_problem_whether_or_not_its_message_went_out() {
     // A run not saved after its first message went out still runs (#93), and the command line

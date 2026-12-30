@@ -40,10 +40,12 @@ and its `receiver`. The author is one of the two, or an instance.
 | `lease` | `unpaid` | the lease ran its length and the buyer never paid the completion share it was billed |
 | `lease` | `slashed` | the buyer's bond was taken (instance only) |
 | `ring` | `opened` | the opener's channel to the receiver was there by the end of the window |
-| `ring` | `missing` | it was not |
+| `ring` | `missing` | the ring opened, and it was not |
 
 Nothing else is a valid outcome. A lease that ended with the channel gone and the author unable to tell when
-is not written up.
+is not written up. Nor is a ring edge whose channel was not there, if the author was never told to open (the
+opener may not have been told either) or never heard from the instance how the ring ended (the channel may
+only not have been reported to it).
 
 ## Reading outcomes
 

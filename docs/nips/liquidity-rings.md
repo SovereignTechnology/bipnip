@@ -92,6 +92,26 @@ the instance was stopping is lost. So while the ring collects commits, the insta
 member that has not signed with the roster again, unchanged. A member that already has that roster ignores
 the copy.
 
+After that a member asks the same way, five minutes after the first copy and then less and less often, up to
+once an hour. It sends its `ring-commit` again until the ring opens, its `ring-edge-opened` until the next
+member confirmed the channel, and its `ring-edge-verified` until the window ends. Whatever the instance sends
+goes out once and can be lost, so it answers a repeat with what that member may have missed. A repeat changes
+nothing else.
+
+| sent again | when | the instance answers |
+|---|---|---|
+| `ring-commit` | other members have not signed yet | with a refusal (`not_allowed_by_status`): there is nothing to tell yet |
+| `ring-commit` | the ring collects bonds | `ring-bond-invoice`, the same as before; a refusal once that bond is locked |
+| `ring-commit` | the ring is open and its window has not ended | `ring-open` |
+| `ring-edge-opened` | the ring is open and its window has not ended | by passing it on again; `ring-edge-verified` if the next member confirmed the channel |
+| `ring-edge-verified` | other channels are not confirmed yet | with a refusal |
+| any of the three | the ring is over | `ring-closed`; `canceled` if its bonds were not all locked in time |
+
+To a member such a refusal means "not yet", and what it hears twice changes nothing. A member whose window is
+over and that has no `ring-closed` asks with its `ring-commit`, from five minutes after the window's end. It
+gives up a day after the window, in a ring with a bond a day after the seven days in which a bond can be
+claimed.
+
 ## Flow
 
 1. **Offer.** The creator sends `ring-offer`. The instance checks the terms and that the creator's node binds
@@ -101,7 +121,10 @@ the copy.
 3. **Roster.** With the last slot taken, the instance fixes a random order and sends `ring-roster`. Each
    member's agent checks it without trusting the instance: the text parses and is the offer it saw (terms,
    size, the creator is in it), its own node is in it, the seats are the members' in order, and **every
-   member's binding verifies**, which gives the Nostr key each node vouches for.
+   member's binding verifies**, which gives the Nostr key each node vouches for. The roster's time, which
+   also sets the window, is the instance's word: a member does not commit while that time is more than ten
+   minutes ahead of its own clock, nor to a roster that reaches it when half of the window is over. Nor does
+   it commit if its operator does not let it open a channel to the next member.
 4. **Commit.** Each member signs `bipnip-ring-commit:v1:<ring id>` (Schnorr, over its SHA-256) with its
    liquidity identity and sends `ring-commit`.
 5. **Bonds** (only in a ring with a bond). When the instance has every commit it sends each member a
@@ -113,7 +136,9 @@ the copy.
    may sell from it or publish a binding of it. A bond not paid within an hour cancels the ring; the bonds
    already locked are returned.
 6. **Open.** When the instance has every commit (and, in a ring with a bond, every bond is locked) it sends
-   the commits in `ring-open`. A member opens **only
+   the commits in `ring-open`. It does so in the first half of the window or not at all: the members have the
+   other half to open in. A ring whose last commit comes later ends `partial` at once, without having opened,
+   and a ring with a bond is canceled. A member opens **only
    after** checking that there is exactly one valid commit per member, by the key that member's node vouches
    for. It then opens a channel of the ring's capacity to the next member and reports the funding outpoint
    (`ring-edge-opened`). In a ring of two the next member is also the previous one. There, the member whose
@@ -130,7 +155,8 @@ the copy.
    noted ids), only the outpoint tells. It then sends `ring-edge-verified`.
 8. **Close out.** When every channel is confirmed, or the window ends, the instance sends `ring-closed`:
    status `success` when all are confirmed, `partial` otherwise. The channels that were opened stand.
-   Bonds are returned or taken as described below.
+   Bonds are returned or taken as described below. If the ring never opened, no member owed a channel, and
+   nobody states an outcome about it (see the outcomes draft).
 
 ## What an instance cannot do
 

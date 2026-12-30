@@ -337,8 +337,8 @@ struct Entry {
     link: Link,
     /// What the run may do with the node; `None` for a run a one-shot command started.
     grant: Option<Grant>,
-    /// The line last told to watchers.
-    line: String,
+    /// The run as watchers were last told of it.
+    told: Value,
     /// Why the run is not stepped any more, if it could not be saved.
     halted: Option<String>,
     /// For a run that is only watched: not stepped again before this time (unix seconds).
@@ -456,11 +456,14 @@ async fn step(entry: &mut Entry, shared: &Shared<'_>) -> Said {
             said.lines.push(format!("problem: {name}: {why}"));
         }
     }
-    let line = entry.run.line();
-    if line != entry.line {
-        entry.line = line.clone();
-        said.statuses.push(("run", entry.run.json()));
-        said.lines.push(line);
+    // Whatever changed in it: a run can end without a new line, once a relay took what it owed.
+    let told = entry.run.json();
+    if told != entry.told {
+        if told["line"] != entry.told["line"] {
+            said.lines.push(entry.run.line());
+        }
+        said.statuses.push(("run", told.clone()));
+        entry.told = told;
     }
     said
 }
@@ -614,12 +617,14 @@ async fn cancel_run(
             }
         }
         Run::Ring(run) => {
-            let before = run.state();
+            let before = run.before_cancel();
             let out = run
-                .cancel(request_id)
+                .cancel(request_id, unix_now())
                 .map_err(|e| ApiError::refused(e.to_string()))?;
             let save = |run: &RingRun| rings.save(run);
             save_canceled(run, halted, save, |run| run.cancel_not_saved(before))?;
+            // Once the ring's window is over there is nothing to tell the instance.
+            sent = !out.is_empty();
             for message in &out {
                 sent &= entry.link.send_to_instance(message).await.is_ok();
             }
@@ -793,14 +798,13 @@ impl Engine {
                     "warning: {name} has no grant: it was started outside this daemon and the spending limits do not apply to it"
                 ));
             }
-            let line = run.line();
-            (self.log)(line.clone());
+            (self.log)(run.line());
             self.entries.push(Entry {
                 name,
+                told: run.json(),
                 run,
                 link,
                 grant,
-                line,
                 halted: None,
                 next_look: 0,
             });
@@ -1772,12 +1776,12 @@ impl Engine {
             }
         }
         .map_err(internal)?;
-        let line = run.line();
-        (self.log)(line.clone());
+        (self.log)(run.line());
         for problem in &report.problems {
             (self.log)(format!("problem: {name}: {problem}"));
         }
-        let mut result = run.json();
+        let told = run.json();
+        let mut result = told.clone();
         result["sent"] = json!(report.sent > 0);
         if let Some(approval) = &grant.approval {
             result["approval"] = json!(approval);
@@ -1789,7 +1793,7 @@ impl Engine {
             run,
             link,
             grant: Some(grant),
-            line,
+            told,
             halted: None,
             next_look: 0,
         });
@@ -1879,8 +1883,8 @@ impl Engine {
             }
         };
         let line = entry.run.line();
-        entry.line = line.clone();
         let mut result = entry.run.json();
+        entry.told = result.clone();
         // Canceled here either way. If no relay took the notice, the instance learns of it
         // when it next asks this run for something and gets no answer.
         result["sent"] = json!(sent);
@@ -2112,7 +2116,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::session::{Scope, Session as PageSession};
-    use crate::lease::tests::{Node, World, secret};
+    use crate::lease::tests::{Node, World, owing_a_cancel, secret};
     use crate::secretfile::{self, SecretFileError};
 
     #[test]
@@ -2219,5 +2223,64 @@ mod tests {
         for page in [&stranger, &ended] {
             assert_eq!(heard(page, 2), Err(Code::Busy));
         }
+    }
+
+    /// Watchers hear of every change in a run, the log of a new line only. A seller's run that no
+    /// longer owes its cancel is finished under the line it had before, and the engine lets go of
+    /// it right after.
+    #[tokio::test]
+    async fn watchers_hear_that_a_run_is_finished() {
+        let dir = std::env::temp_dir().join(format!("bipnip-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config::parse(&format!(
+            "network = \"regtest\"\ndata_dir = \"{}\"\nrelays = [\"ws://127.0.0.1:1\"]\n",
+            dir.display()
+        ))
+        .expect("config");
+        let node = Node {
+            world: Arc::default(),
+            secret: secret(1),
+            network: "regtest",
+        };
+        let policy = PolicyStore::open(&dir).expect("store");
+        let leases = LeaseStore::open(&dir).expect("store");
+        let rings = RingStore::open(&dir).expect("store");
+        let shared = Shared {
+            poll_secs: 5,
+            instances: &[],
+            backend: &node,
+            policy: &policy,
+            config: &config,
+            leases: &leases,
+            rings: &rings,
+        };
+        // No relay takes the cancel. After 48 hours it is given up, and nothing else changes.
+        for (hours, finished) in [(47, vec![]), (49, vec![json!(true)])] {
+            let (instance, run) = owing_a_cancel(unix_now() - hours * 3_600).await;
+            let (identity, trade) = (Keys::generate(), Keys::generate());
+            let run = Run::Seller(run);
+            let mut entry = Entry {
+                name: run.name(),
+                told: run.json(),
+                run,
+                link: Link::shared(Client::default(), identity, trade, instance, 0),
+                grant: None,
+                halted: None,
+                next_look: 0,
+            };
+            let line = entry.run.line();
+            assert_eq!(entry.told["finished"], json!(false));
+            let said = step(&mut entry, &shared).await;
+            let told: Vec<Value> = said
+                .statuses
+                .iter()
+                .filter(|(status, _)| *status == "run")
+                .map(|(_, run)| run["finished"].clone())
+                .collect();
+            assert_eq!(told, finished, "after {hours} hours");
+            assert_eq!(entry.run.line(), line);
+            assert!(!said.lines.contains(&line), "{:?}", said.lines);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

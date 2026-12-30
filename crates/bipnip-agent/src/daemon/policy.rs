@@ -522,7 +522,8 @@ fn refused(why: String) -> BackendError {
 }
 
 /// The node as one run sees it: everything passes through, except that a payment or a channel
-/// open beyond the run's [`Grant`] is refused before it reaches the node.
+/// open beyond the run's [`Grant`] is refused before it reaches the node. A run asks whom it may
+/// open to before it promises a channel ([`LightningBackend::refuses_peer`]).
 ///
 /// A payment or an open is written into the grant before the node is asked, so a crash cannot
 /// forget it. A payment the node says failed no longer counts, nor does one it has no record of
@@ -734,12 +735,14 @@ impl LightningBackend for Guard<'_> {
         self.inner.reconnect(remote_pubkey).await
     }
 
+    fn refuses_peer(&self, remote_pubkey: &str) -> Option<String> {
+        (!peer_allowed(self.policy, remote_pubkey))
+            .then(|| format!("node {remote_pubkey} is not in allowed_peers"))
+    }
+
     async fn open_channel(&self, req: &OpenRequest) -> Result<String, BackendError> {
-        if !peer_allowed(self.policy, &req.remote_pubkey) {
-            return Err(refused(format!(
-                "node {} is not in allowed_peers",
-                req.remote_pubkey
-            )));
+        if let Some(why) = self.refuses_peer(&req.remote_pubkey) {
+            return Err(refused(why));
         }
         let grant = self.snapshot();
         if req.feerate_sat_vb > grant.ask.feerate_sat_vb {
@@ -1751,10 +1754,18 @@ mod tests {
             assert_eq!(guard.may_still_open(&theirs.id(), after).await, Ok(may));
         }
 
-        // With a list of peers, a node outside it gets no channel, whatever was granted.
+        // With a list of peers, a node outside it gets no channel, whatever was granted. A run
+        // that asks first gets the same answer.
+        assert_eq!(guard.refuses_peer(&stranger), None, "no list");
         policy.allowed_peers = vec![theirs.id()];
         let grant = Grant::new("ring-0d".into(), 10, at_2(500_000), true);
         let guard = Guard::new(&ours, &store, &policy, grant);
+        let why = guard.refuses_peer(&stranger).expect("not listed");
+        assert!(
+            why.contains(&stranger) && why.contains("allowed_peers"),
+            "{why}"
+        );
+        assert_eq!(guard.refuses_peer(&theirs.id()), None);
         let refused = guard
             .open_channel(&open(100_000, &stranger))
             .await

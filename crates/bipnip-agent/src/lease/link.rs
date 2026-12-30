@@ -587,6 +587,7 @@ pub async fn step_seller(
                 store.save_seller(run)?;
                 link.mark_done(message.id);
                 report.handled += 1;
+                report.problems.extend(run.take_note());
                 if !send_all(link, &outgoing, &mut report).await {
                     run.set_unsent(true);
                     store.save_seller(run)?;
@@ -611,6 +612,9 @@ pub async fn step_seller(
     // untaken one on a round that could not read a take (#98), nor on one where a flood left
     // older events unread.
     if link.read_complete() && run.expire_unanswered(now) {
+        store.save_seller(run)?;
+    }
+    if run.give_up_cancel(now) {
         store.save_seller(run)?;
     }
     match run.step(backend, now, &|run| store.save_seller(run)).await {

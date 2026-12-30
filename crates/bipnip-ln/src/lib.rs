@@ -313,6 +313,15 @@ pub trait LightningBackend: Send + Sync {
         None
     }
 
+    /// Why no channel may be opened to `remote_pubkey`, when the agent's operator named the nodes
+    /// it opens to and this is none of them. Asked before a promise that needs such a channel;
+    /// [`LightningBackend::open_channel`] refuses it all the same. A node keeps no such list: the
+    /// agent answers for it, where it holds a run to its limits.
+    fn refuses_peer(&self, remote_pubkey: &str) -> Option<String> {
+        let _ = remote_pubkey;
+        None
+    }
+
     /// Current state of the hold invoice for `payment_hash`. Implementations re-subscribe after
     /// a node restart instead of losing the invoice (Mostro issue #1078).
     async fn hold_invoice_state(&self, payment_hash: &str) -> Result<HoldState, BackendError>;
