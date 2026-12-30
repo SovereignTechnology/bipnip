@@ -83,7 +83,7 @@ use super::watch::{ClosedBy, Ending, Watch};
 use super::{BuyerLease, LeaseStepError, SellerLease};
 use crate::config::Repeats;
 use crate::held::{self, HeldChannels, Opening};
-use crate::lease_wire::{self, Incoming, WireError};
+use crate::lease_wire::{self, Incoming, Opened, WireError};
 use crate::ring::bond::{self, BondClaim, BondPayment};
 
 /// How long the seller's invoice for a bond it is owed stays payable.
@@ -175,11 +175,19 @@ pub enum Outgoing {
         /// The message.
         message: Message,
     },
+    /// From the seller to the buyer's trade key, with proof of the seller's identity: its hold
+    /// invoice, which shows the buyer that the trade key is the seller's.
+    ToBuyer {
+        /// The buyer's trade key.
+        to: PublicKey,
+        /// The message.
+        message: Message,
+    },
 }
 
 impl Outgoing {
     /// Wraps the message for its receiver: for the instance with proof of `identity` and `pow`
-    /// bits of work, for the peer from the trade key alone.
+    /// bits of work, for the buyer with proof of `identity`, for the peer from the trade key alone.
     pub fn seal(
         &self,
         identity: &Keys,
@@ -192,6 +200,9 @@ impl Outgoing {
                 lease_wire::seal_for_instance(message, identity, trade, instance, pow)
             }
             Outgoing::ToPeer { to, message } => lease_wire::seal_for_peer(message, trade, *to),
+            Outgoing::ToBuyer { to, message } => {
+                lease_wire::seal_for_buyer(message, identity, trade, *to)
+            }
         }
     }
 }
@@ -1061,11 +1072,12 @@ impl SellerRun {
         &self.watch
     }
 
-    /// The message the current state implies, made again: the offer while it is unanswered, the
-    /// hold invoice once a take was accepted, the channel report once the channel is opening,
-    /// the active notice once settled, and the completion invoice once the lease has run. Empty for states that say nothing. The instance
-    /// refuses a message it already acted on, so sending one twice changes nothing: it is sent
-    /// again when no relay took it, and while [`Self::send_again_due`].
+    /// What the current state implies, made again: the offer while it is unanswered, the hold
+    /// invoice once a take was accepted (to the buyer as well), the channel report once the
+    /// channel is opening, the active notice once settled, and the completion invoice once the
+    /// lease has run. Empty for states that say nothing. The instance refuses a message it
+    /// already acted on, so sending one twice changes nothing: it is sent again when no relay
+    /// took it, and while [`Self::send_again_due`].
     pub fn pending(&self) -> Result<Vec<Outgoing>, RunError> {
         let message = match (self.state, self.order_id, self.contract()) {
             (SellerState::Offering, _, _) => {
@@ -1086,7 +1098,22 @@ impl SellerRun {
                 .map(|bolt11| lease_wire::completion_invoice(order_id, contract, bolt11)),
             _ => None,
         };
-        Ok(message.into_iter().map(Outgoing::ToInstance).collect())
+        let to_instance = message.into_iter().map(Outgoing::ToInstance);
+        Ok(to_instance.chain(self.invoice_to_buyer()).collect())
+    }
+
+    /// Our hold invoice straight to the buyer, with proof of our identity, while we wait for its
+    /// payment and know its trade key. The buyer pays only once it has this: it has our trade key
+    /// from the instance alone, and will send the preimage there.
+    fn invoice_to_buyer(&self) -> Option<Outgoing> {
+        if self.state != SellerState::Invoiced {
+            return None;
+        }
+        let (to, order_id, contract) = (self.buyer_trade?, self.order_id?, self.contract()?);
+        Some(Outgoing::ToBuyer {
+            to,
+            message: lease_wire::upfront_invoice(order_id, contract, self.invoice.clone()?),
+        })
     }
 
     /// Handles one message that `sender` authored, at `now` (unix seconds).
@@ -1185,11 +1212,9 @@ impl SellerRun {
                     .await?;
                 self.buyer_addr = take.node_address;
                 self.lease = Some(lease);
-                self.invoice = Some(bolt11.clone());
+                self.invoice = Some(bolt11);
                 self.state = SellerState::Invoiced;
-                Ok(vec![Outgoing::ToInstance(lease_wire::upfront_invoice(
-                    order_id, &contract, bolt11,
-                ))])
+                self.pending()
             }
             (
                 Incoming::PeerKey { trade_key, .. },
@@ -1198,8 +1223,16 @@ impl SellerRun {
                 | SellerState::Opening
                 | SellerState::Opened,
             ) => {
+                let known = self.buyer_trade.is_some();
                 learn_peer(&mut self.buyer_trade, trade_key)?;
-                Ok(Vec::new())
+                if known {
+                    return Ok(Vec::new());
+                }
+                // An invoice still owed to the instance goes with it: what is sent now replaces it.
+                if self.state == SellerState::Invoiced && self.unsent {
+                    return self.pending();
+                }
+                Ok(self.invoice_to_buyer().into_iter().collect())
             }
             (Incoming::Preimage { .. }, SellerState::Opened) if self.bond_owed => {
                 // The instance gave us the buyer's bond: that is this lease's outcome. Settling the
@@ -1848,7 +1881,11 @@ pub struct BuyerRun {
     config: BuyerConfig,
     lease: BuyerLease,
     state: BuyerState,
+    /// The seller's trade key, as the instance named it. The preimage goes there.
     seller_trade: Option<PublicKey>,
+    /// True once the seller has shown that `seller_trade` is its own. We pay only then, so in every
+    /// state past `Taking` it has. Not stored: after a restart its message is read again.
+    seller_shown: bool,
     /// The Nostr key the seller's node was bound to at the take. A run stored before this was
     /// kept has none.
     seller_key: Option<PublicKey>,
@@ -2014,6 +2051,7 @@ impl BuyerRun {
             lease,
             state,
             seller_trade,
+            seller_shown: false,
             seller_key: record.seller_key.as_deref().map(stored_key).transpose()?,
             upfront_invoice: record.upfront_invoice,
             channels_before: record.channels_before,
@@ -2071,6 +2109,7 @@ impl BuyerRun {
             lease,
             state: BuyerState::Taking,
             seller_trade: None,
+            seller_shown: false,
             seller_key: Some(request.seller_key),
             upfront_invoice: None,
             channels_before: held::names(&channels),
@@ -2146,6 +2185,29 @@ impl BuyerRun {
     /// The Nostr key the seller's node was bound to when we took the order, if that was kept.
     pub fn seller_key(&self) -> Option<PublicKey> {
         self.seller_key
+    }
+
+    /// The trade key this run waits to hear from before it pays: the one the instance named as the
+    /// seller's, until the seller has shown that it is.
+    pub fn awaited_peer(&self) -> Option<PublicKey> {
+        self.seller_trade
+            .filter(|_| self.state == BuyerState::Taking && !self.seller_shown)
+    }
+
+    /// Handles a message that came straight from the trade key the instance named as the seller's.
+    /// It has to be the seller's invoice for this lease, with proof of the key its node is bound
+    /// to. The invoice that is paid is still the one the instance passes on.
+    pub fn on_seller_message(&mut self, opened: &Opened) -> Result<(), RunError> {
+        if self.seller_trade != Some(opened.sender) {
+            return Err(RunError::Sender);
+        }
+        if opened.incoming.order_id() != Some(self.order_id) {
+            return Err(RunError::OtherOrder);
+        }
+        let seller = self.seller_key.ok_or(RunError::Sender)?;
+        lease_wire::check_seller(opened, self.lease.contract(), &seller)?;
+        self.seller_shown = true;
+        Ok(())
     }
 
     /// The node (66 hex) our bond is paid to, when the order asks for one: the instance's.
@@ -2358,6 +2420,19 @@ impl BuyerRun {
                     };
                     self.waiting_on = Some(why);
                     return Err(error.into());
+                }
+                // One that we would never pay does not wait for the seller.
+                super::check_upfront_invoice(
+                    &invoice.invoice,
+                    self.lease.contract(),
+                    self.config.max_cltv_delta,
+                )?;
+                // The preimage of this payment will go to the trade key the instance named, so
+                // the seller has to show first that the key is its own. Looked at again until then.
+                if !self.seller_shown {
+                    let why = "the seller has not shown its trade key yet";
+                    self.waiting_on = Some(why.into());
+                    return Err(RunError::OutOfOrder(why));
                 }
                 let paid = self
                     .lease

@@ -27,6 +27,7 @@ use crate::lease::store::StoreError;
 use crate::lease::watch::Ending;
 use crate::lease::{
     DEFAULT_MAX_CLTV_DELTA, DEFAULT_SELLER_CLTV_DELTA, LeaseStepError, SELLER_CANCEL_MARGIN_BLOCKS,
+    completion_description,
 };
 use crate::lease_wire::{self, Incoming, WireError};
 use crate::stall::{DIAL_GAP_SECS, STALL_WAIT_SECS};
@@ -158,9 +159,10 @@ impl Stage {
     /// `message` as `from` sends it to the trade key `to`, and as `to` reads it.
     fn sent(message: &Message, from: &Keys, to: &Keys) -> (Incoming, PublicKey) {
         let event = lease_wire::seal_for_peer(message, from, to.public_key()).expect("seal");
-        lease_wire::open(&event, to)
+        let opened = lease_wire::open(&event, to)
             .expect("open")
-            .expect("addressed to the receiver")
+            .expect("addressed to the receiver");
+        (opened.incoming, opened.sender)
     }
 
     /// The instance sends `message` to the seller.
@@ -203,6 +205,30 @@ impl Stage {
             Action::TradePubkey,
             Some(Payload::Peer(Peer::new(of.public_key().to_hex(), None))),
         )
+    }
+
+    /// The buyer reads what the seller sent it itself.
+    fn seller_to_buyer(&self, run: &mut BuyerRun, out: &Outgoing) -> Result<(), RunError> {
+        let (identity, trade) = (&self.seller.identity, &self.seller.trade);
+        let event = out.seal(identity, trade, self.instance_key(), 0);
+        let opened = lease_wire::open(&event.expect("seal"), &self.buyer.trade)
+            .expect("open")
+            .expect("for the buyer");
+        run.on_seller_message(&opened)
+    }
+
+    /// The instance names each side's trade key to the other, and the seller shows the buyer that
+    /// the one it was told is its own.
+    async fn introduce(&self, seller: &mut SellerRun, buyer: &mut BuyerRun) {
+        let theirs = self.peer_key(&self.buyer.trade);
+        let shown = self.to_seller(seller, &theirs).await.expect("peer key");
+        let theirs = self.peer_key(&self.seller.trade);
+        let out = self.to_buyer(buyer, &theirs).await.expect("peer key");
+        assert!(out.is_empty());
+        let [shown] = shown.as_slice() else {
+            panic!("expected one message for the buyer, got {shown:?}");
+        };
+        self.seller_to_buyer(buyer, shown).expect("its own key");
     }
 
     fn canceled(&self) -> Message {
@@ -265,15 +291,10 @@ impl Stage {
         let (mut buyer, take) = self.take(request).await;
         let invoice = to_instance(self.to_seller(&mut seller, &take).await.expect("take"));
         assert_eq!(seller.state(), SellerState::Invoiced);
+        self.introduce(&mut seller, &mut buyer).await;
         // Sent twice: a repeated key is fine, a changed one is not.
-        for _ in 0..2 {
-            let out = self
-                .to_seller(&mut seller, &self.peer_key(&self.buyer.trade))
-                .await;
-            assert!(out.expect("peer key").is_empty());
-        }
         let out = self
-            .to_buyer(&mut buyer, &self.peer_key(&self.seller.trade))
+            .to_seller(&mut seller, &self.peer_key(&self.buyer.trade))
             .await;
         assert!(out.expect("peer key").is_empty());
         (seller, buyer, invoice)
@@ -490,7 +511,7 @@ impl Stage {
     /// A completion invoice from `node` for `amount_msat`, as a message for `contract`.
     async fn bill(&self, node: &Node, contract: &LeaseContract, amount_msat: u64) -> Message {
         let bolt11 = node
-            .add_invoice(amount_msat, 3_600, "completion")
+            .add_invoice(amount_msat, 3_600, &completion_description(contract))
             .await
             .expect("invoice");
         lease_wire::completion_invoice(self.order_id, contract, bolt11)
@@ -519,10 +540,10 @@ impl Stage {
             )
             .expect("seal");
         assert_eq!(event.pubkey, self.buyer.trade.public_key());
-        let (incoming, sender) = lease_wire::open(&event, &self.seller.trade)
+        let opened = lease_wire::open(&event, &self.seller.trade)
             .expect("open")
             .expect("for the seller");
-        run.on_message(incoming, &sender, &self.seller_node, NOW)
+        run.on_message(opened.incoming, &opened.sender, &self.seller_node, NOW)
             .await
     }
 
@@ -575,14 +596,7 @@ async fn a_lease_runs_from_offer_to_active_on_messages_alone() {
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
     assert_eq!(seller.state(), SellerState::Invoiced);
     assert_eq!(seller.contract(), Some(buyer.contract()));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
 
     // No channel on a promise: nothing opens until the buyer's payment is locked.
     assert!(
@@ -665,13 +679,187 @@ async fn a_lease_runs_from_offer_to_active_on_messages_alone() {
     assert_eq!(buyer.state(), BuyerState::Active);
 }
 
+#[tokio::test]
+async fn a_buyer_pays_only_once_the_seller_has_shown_its_trade_key() {
+    // The preimage goes to the trade key that the instance names as the seller's. If that were one
+    // of the instance's own, it would hold the preimage while the payment is still locked.
+    let stage = Stage::new();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let theirs = stage.peer_key(&stage.buyer.trade);
+    let shown = stage.to_seller(&mut seller, &theirs).await;
+    let shown = shown.expect("peer key").remove(0);
+    let unpaid = async |buyer: &mut BuyerRun| {
+        let result = stage.to_buyer(buyer, &invoice).await;
+        assert!(matches!(result, Err(RunError::OutOfOrder(_))), "{result:?}");
+        assert_eq!(buyer.state(), BuyerState::Taking);
+        let why = buyer.waiting_on().expect("a reason");
+        assert!(why.contains("trade key"), "{why}");
+        assert_eq!((stage.payments(), stage.tries()), (0, 0));
+    };
+
+    // Before the instance has named a key, and before the seller has shown that it is its own.
+    let early = stage.seller_to_buyer(&mut buyer, &shown);
+    assert!(matches!(early, Err(RunError::Sender)), "{early:?}");
+    unpaid(&mut buyer).await;
+    assert_eq!(buyer.awaited_peer(), None);
+    let ours = stage.peer_key(&stage.seller.trade);
+    stage.to_buyer(&mut buyer, &ours).await.expect("peer key");
+    assert_eq!(buyer.awaited_peer(), Some(stage.seller.trade.public_key()));
+    unpaid(&mut buyer).await;
+
+    // The key alone shows nothing, nor does what the seller says of another order.
+    let Outgoing::ToBuyer { to, message } = shown.clone() else {
+        panic!("expected a message for the buyer, got {shown:?}");
+    };
+    let bare = Outgoing::ToPeer { to, message };
+    let bare = stage.seller_to_buyer(&mut buyer, &bare);
+    assert!(matches!(bare, Err(RunError::Wire(_))), "{bare:?}");
+    let Ok(Incoming::UpfrontInvoice { invoice: named, .. }) = lease_wire::read(&invoice) else {
+        panic!("not the seller's invoice");
+    };
+    let elsewhere = lease_wire::upfront_invoice(Uuid::new_v4(), buyer.contract(), named.invoice);
+    let elsewhere = Outgoing::ToBuyer {
+        to,
+        message: elsewhere,
+    };
+    let elsewhere = stage.seller_to_buyer(&mut buyer, &elsewhere);
+    assert!(
+        matches!(elsewhere, Err(RunError::OtherOrder)),
+        "{elsewhere:?}"
+    );
+    unpaid(&mut buyer).await;
+
+    // Its invoice with proof of the key its node is bound to does. Read twice, it changes nothing.
+    for _ in 0..2 {
+        stage.seller_to_buyer(&mut buyer, &shown).expect("shown");
+        assert_eq!(buyer.awaited_peer(), None);
+    }
+    // After a restart it is read again.
+    let mut again = stage.stored(&buyer, &buyer.to_json().expect("json"));
+    unpaid(&mut again).await;
+    stage.seller_to_buyer(&mut again, &shown).expect("shown");
+    for buyer in [&mut buyer, &mut again] {
+        stage.to_buyer(buyer, &invoice).await.expect("invoice");
+        assert_eq!(
+            (buyer.state(), buyer.waiting_on()),
+            (BuyerState::Paid, None)
+        );
+        assert_eq!((stage.payments(), buyer.awaited_peer()), (1, None));
+    }
+    // It has paid: after another restart nobody has to show anything any more.
+    let paid = stage.stored(&again, &again.to_json().expect("json"));
+    assert_eq!(
+        (paid.state(), paid.awaited_peer()),
+        (BuyerState::Paid, None)
+    );
+}
+
+#[tokio::test]
+async fn an_instance_that_names_a_key_of_its_own_gets_neither_payment_nor_preimage() {
+    // It passes everything else on as it should, so all of it fits the contract.
+    let stage = Stage::new();
+    let own = Keys::generate();
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let theirs = stage.peer_key(&stage.buyer.trade);
+    let shown = stage.to_seller(&mut seller, &theirs).await;
+    let shown = shown.expect("peer key").remove(0);
+    let named = stage.peer_key(&own);
+    stage.to_buyer(&mut buyer, &named).await.expect("peer key");
+
+    // What the seller sends comes from another key. The same from the key that was named, with
+    // whatever identity the instance has, is not the seller's.
+    let real = stage.seller_to_buyer(&mut buyer, &shown);
+    assert!(matches!(real, Err(RunError::Sender)), "{real:?}");
+    for identity in [&own, &stage.instance, &Keys::generate()] {
+        let event = shown.seal(identity, &own, stage.instance_key(), 0);
+        let opened = lease_wire::open(&event.expect("seal"), &stage.buyer.trade);
+        let opened = opened.expect("open").expect("for the buyer");
+        let false_one = buyer.on_seller_message(&opened);
+        assert!(matches!(false_one, Err(RunError::Wire(_))), "{false_one:?}");
+    }
+    let unpaid = stage.to_buyer(&mut buyer, &invoice).await;
+    assert!(matches!(unpaid, Err(RunError::OutOfOrder(_))), "{unpaid:?}");
+    let out = buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
+
+    // One that names a key of its own to the seller gets the seller's message, which the buyer
+    // then never does.
+    let mut seller = stage.offered().await;
+    stage.to_seller(&mut seller, &take).await.expect("take");
+    let out = stage.to_seller(&mut seller, &named).await.expect("named");
+    let [Outgoing::ToBuyer { to, .. }] = out.as_slice() else {
+        panic!("expected a message for the buyer, got {out:?}");
+    };
+    assert_eq!(*to, own.public_key());
+    let event = out[0].seal(&stage.seller.identity, &stage.seller.trade, *to, 0);
+    let theirs = lease_wire::open(&event.expect("seal"), &stage.buyer.trade);
+    assert_eq!(theirs, Ok(None), "not for the buyer");
+}
+
+#[tokio::test]
+async fn a_seller_shows_the_buyer_its_trade_key_as_soon_as_it_knows_whom_to_send_it() {
+    let stage = Stage::new();
+    let (_, take) = stage.take(stage.take_request()).await;
+    let theirs = stage.peer_key(&stage.buyer.trade);
+    // Whom each message goes to: the instance (none), or the buyer.
+    let receivers = |out: &[Outgoing]| -> Vec<Option<PublicKey>> {
+        out.iter()
+            .map(|outgoing| match outgoing {
+                Outgoing::ToBuyer { to, .. } => Some(*to),
+                Outgoing::ToInstance(_) => None,
+                Outgoing::ToPeer { .. } => panic!("not with its trade key alone"),
+            })
+            .collect()
+    };
+    let buyer = Some(stage.buyer.trade.public_key());
+
+    // The take first, as the instance sends them, or the key first: relays promise no order.
+    let mut seller = stage.offered().await;
+    let answer = stage.to_seller(&mut seller, &take).await.expect("take");
+    assert_eq!(receivers(&answer), [None]);
+    let answer = stage.to_seller(&mut seller, &theirs).await.expect("key");
+    assert_eq!(receivers(&answer), [buyer]);
+    let answer = stage.to_seller(&mut seller, &theirs).await.expect("key");
+    assert!(answer.is_empty(), "said once: {answer:?}");
+    let mut other = stage.offered().await;
+    let answer = stage.to_seller(&mut other, &theirs).await.expect("key");
+    assert!(answer.is_empty(), "nothing to show yet: {answer:?}");
+    let answer = stage.to_seller(&mut other, &take).await.expect("take");
+    assert_eq!(receivers(&answer), [None, buyer]);
+    let [to_instance, to_buyer] = wire(&answer).try_into().expect("two messages");
+    assert_eq!(to_instance, to_buyer, "the same invoice");
+
+    // Made again it is both, until the payment is locked.
+    for seller in [&seller, &other] {
+        let owed = seller.pending().expect("pending");
+        assert_eq!(receivers(&owed), [None, buyer]);
+    }
+    // An invoice that no relay took yet for the instance is still owed when the key comes.
+    let mut owing = stage.offered().await;
+    stage.to_seller(&mut owing, &take).await.expect("take");
+    owing.set_unsent(true);
+    let answer = stage.to_seller(&mut owing, &theirs).await.expect("key");
+    assert_eq!(receivers(&answer), [None, buyer]);
+
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
+    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
+    stage.open(&mut seller).await;
+    let owed = seller.pending().expect("pending");
+    assert_eq!(receivers(&owed), [None], "the channel report");
+}
+
 /// The messages as they travel, for comparing two answers.
 fn wire(out: &[Outgoing]) -> Vec<String> {
     out.iter()
         .map(|outgoing| match outgoing {
-            Outgoing::ToInstance(message) | Outgoing::ToPeer { message, .. } => {
-                message.as_json().expect("json")
-            }
+            Outgoing::ToInstance(message)
+            | Outgoing::ToPeer { message, .. }
+            | Outgoing::ToBuyer { message, .. } => message.as_json().expect("json"),
         })
         .collect()
 }
@@ -685,14 +873,7 @@ async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconne
     let mut seller = stage.offered().await;
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     let report = stage.open(&mut seller).await;
     stage.to_buyer(&mut buyer, &report).await.expect("report");
@@ -737,14 +918,7 @@ async fn a_buyer_whose_confirmed_channel_never_turns_active_has_its_node_reconne
     let mut seller = stage.offered().await;
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     let report = stage.open(&mut seller).await;
     stage.to_buyer(&mut buyer, &report).await.expect("report");
@@ -787,13 +961,7 @@ async fn a_seller_dials_the_buyer_while_their_channel_is_not_active() {
     // address it dialed once the buyer's node announces none. So the seller's agent dials the
     // address the buyer gave in its take, while the channel is confirmed but not active (#92).
     let stage = Stage::new();
-    let mut seller = stage.offered().await;
-    let (mut buyer, take) = stage.take(stage.take_request()).await;
-    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
+    let (mut seller, mut buyer, invoice) = stage.taken().await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     stage.open(&mut seller).await;
     stage.confirm(&seller);
@@ -926,14 +1094,7 @@ async fn each_state_can_make_its_message_again() {
 
     let invoice = stage.to_seller(&mut seller, &take).await.expect("take");
     assert_eq!(wire(&seller.pending().expect("pending")), wire(&invoice));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     stage
         .to_buyer(&mut buyer, &to_instance(invoice))
         .await
@@ -1579,14 +1740,7 @@ async fn a_seller_never_sends_again_where_a_refusal_would_change_the_run() {
     assert!(!seller.send_again_due(late, Repeats::Answered), "open");
     let (mut buyer, take) = stage.take(stage.take_request()).await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await
-        .expect("peer key");
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     assert!(
         seller
@@ -2308,6 +2462,41 @@ async fn the_buyer_pays_one_completion_invoice_per_lease() {
     let result = stage.to_buyer_at(&mut buyer, &third, NOW + 7_201).await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(stage.payments(), paid_before + 1);
+}
+
+#[tokio::test]
+async fn a_bill_for_another_lease_with_the_same_seller_is_not_paid() {
+    // Two buyers lease on the same offer, so their completion shares are the same. The instance
+    // hands one of them the other's bill, under the first lease's id.
+    let stage = Stage::new();
+    let mut other = stage.beside();
+    other.buyer_node.secret = secret(9);
+    other.buyer = Agent::new();
+    let (mut seller, mut buyer) = stage.active().await;
+    let (mut others_seller, _) = other.active().await;
+    stage.age(&seller, 4_320);
+    other.age(&others_seller, 4_320);
+    let bill = to_instance(seller.tick(&stage.seller_node, NOW).await.expect("tick"));
+    let others = others_seller.tick(&stage.seller_node, NOW).await;
+    let others = lease_wire::read(&to_instance(others.expect("tick"))).expect("bill");
+    let Incoming::CompletionInvoice { invoice, .. } = others else {
+        panic!("not a completion invoice");
+    };
+    let swapped = lease_wire::completion_invoice(stage.order_id, buyer.contract(), invoice.invoice);
+    let paid = stage.payments();
+    let refused = stage.to_buyer(&mut buyer, &swapped).await;
+    let Err(RunError::Step(LeaseStepError::Invoice(why))) = refused else {
+        panic!("the other lease's bill was taken: {refused:?}");
+    };
+    assert!(why.contains("name this lease"), "{why}");
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!((stage.payments(), buyer.completion()), (paid, None));
+
+    // Its own is paid.
+    stage.to_buyer(&mut buyer, &bill).await.expect("bill");
+    buyer.tick(&stage.buyer_node, NOW).await.expect("tick");
+    assert_eq!(buyer.state(), BuyerState::Complete);
+    assert_eq!(stage.payments(), paid + 1);
 }
 
 #[tokio::test]
@@ -3589,19 +3778,14 @@ async fn nothing_is_paid_again_for_a_lease_the_instance_canceled() {
 async fn a_buyer_that_never_learned_the_sellers_key_ends_when_its_payment_comes_back() {
     // The channel report reached the buyer, but the seller's trade key never did, so there is
     // nobody to release the preimage to. Once the seller gives the payment back at the end of its
-    // lock (#67), the buyer's own node ends the run all the same.
+    // lock (#67), the buyer's own node ends the run all the same. Only a run that an older agent
+    // stored can be there: one of ours pays once the seller has shown its key.
     let stage = Stage::new();
-    let mut seller = stage.offered().await;
-    let (mut buyer, take) = stage.take(stage.take_request()).await;
-    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    let out = stage
-        .to_seller(&mut seller, &stage.peer_key(&stage.buyer.trade))
-        .await;
-    assert!(out.expect("peer key").is_empty());
-    stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
-    assert_eq!(buyer.state(), BuyerState::Paid);
-    let report = stage.open(&mut seller).await;
-    stage.to_buyer(&mut buyer, &report).await.expect("report");
+    let (mut seller, buyer) = stage.opened().await;
+    let mut older: serde_json::Value =
+        serde_json::from_str(&buyer.to_json().expect("json")).expect("json");
+    older["seller_trade"] = serde_json::Value::Null;
+    let mut buyer = stage.stored(&buyer, &older.to_string());
     assert_eq!(buyer.state(), BuyerState::Verifying);
     let expiry = 400;
     stage.lock_expires_at(&buyer, expiry);
@@ -3882,10 +4066,7 @@ async fn the_buyer_pays_its_bond_once_and_only_to_the_instances_node_for_the_ord
     // With the bond locked the take reaches the seller, and the lease runs as any other.
     let mut seller = stage.offered().await;
     let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
-    stage
-        .to_buyer(&mut buyer, &stage.peer_key(&stage.seller.trade))
-        .await
-        .expect("peer key");
+    stage.introduce(&mut seller, &mut buyer).await;
     stage.to_buyer(&mut buyer, &invoice).await.expect("invoice");
     assert_eq!(buyer.state(), BuyerState::Paid);
     assert_eq!(stage.payments(), 2);

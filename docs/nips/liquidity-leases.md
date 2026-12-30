@@ -92,13 +92,21 @@ Mostro protocol v2 messages with these actions; all but the first carry the orde
 |---|---|---|
 | `lease-offer` | seller → instance; echoed back with the order id | `offer`: network, seller node, the seller's binding event, capacity range, duration, fee, split, confirmations, announce, expiry |
 | `take-lease` | buyer → instance → seller | `take`: the contract text, the buyer's binding event, optionally the buyer's node address |
-| `lease-invoice` | seller → instance → buyer | `invoice`: lease id, BOLT 11 hold invoice |
+| `lease-invoice` | seller → instance → buyer; and seller → buyer, *peer*, with proof of identity | `invoice`: lease id, BOLT 11 hold invoice |
 | `lease-channel-opened` | seller → instance → buyer | `channel`: lease id, funding txid, output index |
 | `lease-preimage` | buyer → seller, *peer* only | `preimage`: lease id, preimage |
 | `lease-active` | seller → instance → buyer | none |
 | `lease-completion-invoice` | seller → instance → buyer | `invoice`: lease id, BOLT 11 invoice |
 | `lease-bond-invoice` | instance → buyer, when the offer asks for a bond | `invoice`: lease id, a hold invoice on the instance's node |
 | `lease-bond-claim` | instance → seller: none ("the buyer's bond is owed to you"); seller → instance: `invoice`: lease id, the seller's own invoice | |
+
+Each side learns the other's trade key from the instance (`trade-pubkey`), and the buyer will send the
+preimage to the one it was told. An instance that named a key of its own would hold the preimage while the
+payment is still locked. So the seller shows its key itself: it sends its `lease-invoice` a second time,
+from its trade key straight to the buyer's, with the transport's identity proof for its node-bound key. That
+proof covers the message and the trade key it is sent from, so an instance cannot reuse it for another key.
+The buyer pays nothing until such a message for this lease has come from the key the instance named. It also
+shows that the seller was told the buyer's real key: sent to any other, the message would not have arrived.
 
 A binding carried in a message must verify and bind that node, on that network, to the Nostr key that
 sent the message. That shows the node once vouched for the key; a receiver that can reach relays still
@@ -164,10 +172,12 @@ between the two trade keys over the same transport.
 2. **Invoice.** The instance forwards the take to the seller. The seller's agent has its **own node**
    create a hold invoice on `H` for the upfront share, valid ≤ 48 h, `min_final_cltv_expiry_delta` within
    the instance's `payment_cltv_limit` and at least `confs` + 36 blocks (room to open, confirm and
-   settle before the payment would go back), and sends it (`lease-invoice`).
-3. **Pay.** The buyer's agent checks: payee = the seller's bound node key, payment hash = `H`, amount =
-   the upfront share for the chosen capacity, expiry and CLTV within limits. It pays; the HTLC is held at
-   the seller's node.
+   settle before the payment would go back), and sends it (`lease-invoice`) to the instance. Once it also
+   knows the buyer's trade key, it sends the same straight to the buyer (*peer*), with proof of its identity.
+3. **Pay.** The buyer's agent waits until the seller has shown its trade key that way
+   ([Messages](#messages)). It checks the invoice that the instance passed on: payee = the seller's bound
+   node key, payment hash = `H`, amount = the upfront share for the chosen capacity, expiry and CLTV within
+   limits. It pays; the HTLC is held at the seller's node.
 4. **Open.** When its node reports the invoice accepted, the seller opens the channel to the buyer
    (from its wallet or as a vortex-ng coinjoin output) and sends `lease-channel-opened` with the funding
    outpoint.
@@ -182,6 +192,9 @@ between the two trade keys over the same transport.
    reports `lease-active`.
 7. **Completion.** At `funding height + duration`, the seller sends an ordinary invoice for the remaining
    share (`lease-completion-invoice`); the buyer's agent pays it if its node still sees the channel open.
+   The invoice's description is `bipnip lease <id> completion`, with the first 16 hex digits of the lease id.
+   The buyer's agent refuses any other: two leases with one seller can have the same share, and the bill of
+   one could be passed on as the other's.
 8. **The watch and the end.** Both agents watch the channel on their own node from the moment the lease is
    active until it has the lease's length in confirmations, or is gone. The seller bills the completion share
    then; an invoice that expires unpaid may be replaced (the instance relays a new one once the last has
@@ -220,6 +233,7 @@ of the graph, and liveness. What the seller trusts it with is being paid on a bo
 
 | case | result |
 |---|---|
+| the instance names a trade key that is not the other side's | the buyer never hears from the seller, and pays nothing |
 | seller never opens | the seller cancels, or the HTLC times out; the buyer is refunded; negative outcome |
 | channel differs from the terms | the buyer does not release `P`; the invoice expires; dispute if the seller claims otherwise |
 | buyer withholds `P` after a verified open | with a bond: once the bond window has ended, an announced channel visible in the instance's own graph → the buyer's bond is paid on to the seller, who then gives the upfront payment back. Without a bond, or unannounced: the upfront payment times out and the seller keeps a channel it was not paid for; a solver may later decide from the signed messages |

@@ -1452,7 +1452,7 @@ async fn a_message_that_needs_no_answer_leaves_an_owed_answer_owed() {
     )
     .await
     .expect("step");
-    assert_eq!(report.sent, 1);
+    assert_eq!(report.sent, 2, "to the instance and to the buyer");
     assert!(!seller.unsent());
 }
 
@@ -1506,9 +1506,8 @@ async fn a_link_reads_its_instance_and_the_peer_it_is_asked_for_and_nobody_else(
         assert!(!sent.expect("send").success.is_empty());
     }
     let mut link = wired.seller_link().await;
-    let senders = |received: Vec<Received>| -> Vec<_> {
-        received.iter().map(|message| message.sender).collect()
-    };
+    let senders =
+        |received: Vec<Received>| -> Vec<_> { received.iter().map(|m| m.opened.sender).collect() };
     let instance = wired.stage.instance_key();
     assert_eq!(senders(link.poll().await.expect("poll")), vec![instance]);
     assert!(link.read_complete());
@@ -1519,6 +1518,178 @@ async fn a_link_reads_its_instance_and_the_peer_it_is_asked_for_and_nobody_else(
     let again = link.poll_peer(buyer.public_key()).await.expect("poll");
     assert!(again.is_empty(), "handled once");
     link.close().await;
+}
+
+/// A buyer with an invoice to pay reads what the trade key that its instance named sent it: only
+/// that shows whether the key is the seller's. Until it does, the invoice waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buyer_with_an_invoice_to_pay_waits_to_hear_from_the_seller() {
+    let mut wired = Wired::new("shown").await;
+    // The seller cannot write to a buyer it does not know.
+    wired.instance.names_the_buyer = false;
+    let (mut seller, offer) = SellerRun::offer(
+        wired.stage.instance_key(),
+        wired.stage.offer.clone(),
+        1,
+        7,
+        SELLER,
+    );
+    let mut seller_link = wired.seller_link().await;
+    launch_seller(&mut seller, &offer, &seller_link, &wired.seller_store, NOW)
+        .await
+        .expect("launch");
+    wired.instance.step().await;
+    let request = wired.stage.take_request();
+    let (instance, node) = (wired.stage.instance_key(), &wired.stage.buyer_node);
+    let taken = BuyerRun::take(node, instance, request, BUYER, NOW).await;
+    let (mut buyer, take) = taken.expect("take");
+    let mut buyer_link = wired.buyer_link().await;
+    launch_buyer(&mut buyer, &take, &buyer_link, &wired.buyer_store)
+        .await
+        .expect("launch");
+
+    // One step each, the seller's first: how many messages the seller sent, and what the buyer's
+    // step did.
+    let mut step = async |wired: &mut Wired| {
+        wired.instance.step().await;
+        let (node, store) = (&wired.stage.seller_node, &wired.seller_store);
+        let sellers = step_seller(&mut seller, &mut seller_link, node, store, NOW).await;
+        let sellers = sellers.expect("step");
+        assert!(sellers.problems.is_empty(), "{:?}", sellers.problems);
+        wired.instance.step().await;
+        let (node, store) = (&wired.stage.buyer_node, &wired.buyer_store);
+        let buyers = step_buyer(&mut buyer, &mut buyer_link, node, store, NOW).await;
+        let waits_on = buyer.waiting_on().map(str::to_string);
+        (sellers.sent, buyers.expect("step"), buyer.state(), waits_on)
+    };
+    // The invoice comes, and nothing else, however often the buyer looks.
+    for round in 0..5 {
+        let (_, buyers, state, waits_on) = step(&mut wired).await;
+        assert!(buyers.problems.is_empty(), "{:?}", buyers.problems);
+        assert_eq!(state, BuyerState::Taking);
+        if round > 1 {
+            let why = waits_on.expect("a reason");
+            assert!(why.contains("trade key"), "{why}");
+        }
+    }
+    assert!(wired.instance.saw.contains(&Action::LeaseInvoice));
+    assert_eq!(wired.stage.payments(), 0);
+
+    // Something else from that key is refused, once.
+    let to = wired.stage.buyer.trade.public_key();
+    let other = Outgoing::ToBuyer {
+        to,
+        message: lease_wire::active(wired.stage.order_id),
+    };
+    let link = wired.seller_link().await;
+    link.send(&other).await.expect("send");
+    for refused in [1, 0] {
+        let (_, buyers, state, _) = step(&mut wired).await;
+        assert_eq!(buyers.problems.len(), refused, "{:?}", buyers.problems);
+        assert_eq!((state, wired.stage.payments()), (BuyerState::Taking, 0));
+    }
+
+    // Once the seller knows the buyer it shows its key, and the invoice is paid in the same step.
+    let (seller_key, named) = (
+        wired.stage.seller.trade.public_key(),
+        wired.instance.peer_key(to),
+    );
+    wired.instance.send(seller_key, named).await;
+    let (sent, buyers, state, waits_on) = step(&mut wired).await;
+    assert_eq!((sent, buyers.handled), (1, 2), "{buyers:?}");
+    assert_eq!((state, waits_on), (BuyerState::Paid, None));
+    assert_eq!(wired.stage.payments(), 1);
+    assert_eq!(wired.instance.saw.len(), 3, "the instance saw none of it");
+    // That went to the buyer: the instance's copy goes out again no later for it.
+    assert!(seller.send_again_due(NOW + 600, Repeats::Answered));
+}
+
+/// Counts the reads that ask for what one key wrote.
+#[derive(Debug, Clone)]
+struct Reads(PublicKey, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl nostr_sdk::local_relay::QueryPolicy for Reads {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut nostr_sdk::prelude::Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = nostr_sdk::local_relay::QueryPolicyResult> + Send + 'a,
+        >,
+    > {
+        if (query.authors.as_ref()).is_some_and(|authors| authors.contains(&self.0)) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Box::pin(async { nostr_sdk::local_relay::QueryPolicyResult::Accept })
+    }
+}
+
+/// An instance can send many invoices for one lease, and name a key that never shows anything. The
+/// buyer reads that key's messages once a step, and lets go at once of an invoice that it would
+/// not pay: every other run waits until its step is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_invoices_cost_a_buyer_one_read_of_the_sellers_messages() {
+    use std::sync::atomic::Ordering;
+    let stranger = Keys::generate();
+    let reads = Reads(stranger.public_key(), std::sync::Arc::default());
+    let relay = LocalRelay::builder().query_policy(reads.clone()).build();
+    let wired = Wired::on("many-invoices", relay).await;
+    let stage = &wired.stage;
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let named = format!("lnbcrt30u1{}", "q".repeat(200));
+    let bad = lease_wire::upfront_invoice(stage.order_id, buyer.contract(), named);
+    // The first invoice comes before the key: there is nobody to ask for yet.
+    let mut sent = vec![to_buyer(stage, &invoice, wired.started)];
+    sent.push(to_buyer(
+        stage,
+        &stage.peer_key(&stranger),
+        wired.started + 1,
+    ));
+    for at in 2..22 {
+        sent.push(to_buyer(stage, &invoice, wired.started + at));
+        sent.push(to_buyer(stage, &bad, wired.started + at));
+    }
+    for event in &sent {
+        wired.instance.client.send_event(event).await.expect("send");
+    }
+    let mut link = wired.buyer_link().await;
+    let mut refused = Vec::new();
+    for round in 1..=3 {
+        let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+        refused.push(report.expect("step").problems.len());
+        assert_eq!(reads.1.load(Ordering::Relaxed), round, "one read a step");
+        assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
+    }
+    assert_eq!(refused, [20, 0, 0], "each is refused once");
+}
+
+/// An instance that names itself shows nothing either, and its messages are not taken for the
+/// seller's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_names_itself_is_not_heard_as_the_seller() {
+    let wired = Wired::new("names-itself").await;
+    let stage = &wired.stage;
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let to = stage.buyer.trade.public_key();
+    let named = stage.peer_key(&stage.instance);
+    wired.instance.send(to, named).await;
+    wired.instance.send(to, invoice).await;
+    let mut link = wired.buyer_link().await;
+    for _ in 0..3 {
+        let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+        let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+        let problems = report.expect("step").problems;
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((buyer.state(), stage.payments()), (BuyerState::Taking, 0));
+    }
+    let why = buyer.waiting_on().expect("a reason");
+    assert!(why.contains("trade key"), "{why}");
 }
 
 /// Runs a lease until the buyer has released the preimage, with the seller not stepped since it
@@ -1737,11 +1908,15 @@ async fn a_payment_held_back_does_not_say_that_the_one_before_it_failed() {
 }
 
 /// The same deadline, and the seller first learns whose preimage it waits for in that very round.
+/// An older buyer's agent pays without hearing from the seller, so that can still be.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preimage_is_found_in_the_round_that_names_the_buyer() {
     let mut wired = Wired::new("late-peer-key").await;
-    wired.instance.names_the_buyer = false;
-    let (mut seller, buyer) = until_released(&mut wired).await;
+    let (seller, buyer) = until_released(&mut wired).await;
+    let mut unnamed: serde_json::Value =
+        serde_json::from_str(&seller.to_json().expect("json")).expect("json");
+    unnamed["buyer_trade"] = serde_json::Value::Null;
+    let mut seller = SellerRun::from_json(&unnamed.to_string()).expect("the record");
     assert_eq!(seller.awaited_peer(), None);
     wired.stage.at_height(1_000);
     wired
@@ -2071,7 +2246,11 @@ async fn an_upfront_invoice_is_not_paid_beside_a_cancel_of_its_lease() {
 async fn an_upfront_invoice_that_expired_is_given_up() {
     let wired = Wired::on("expired-upfront", LocalRelay::builder().build()).await;
     let stage = &wired.stage;
-    let (_, buyer, upfront) = stage.taken().await;
+    let (seller, buyer, upfront) = stage.taken().await;
+    let seller_link = wired.seller_link().await;
+    for owed in seller.pending().expect("pending") {
+        seller_link.send(&owed).await.expect("send");
+    }
     let Ok(Incoming::UpfrontInvoice { invoice, .. }) = lease_wire::read(&upfront) else {
         panic!("not the seller's invoice");
     };
