@@ -27,7 +27,7 @@ cln = ["bipnip-ln/cln"]
 bipnip-ln.workspace = true
 async-trait.workspace = true
 # The crate nostr's NIP-06 uses; `rand` to generate a new mnemonic.
-bip39 = { version = "2.1", features = ["rand"] }
+bip39 = { version = "3.0", features = ["rand"] }
 libc = "0.2"
 getrandom = "0.3"
 # BOLT 11 decoding, to check a seller's invoice before paying it.
