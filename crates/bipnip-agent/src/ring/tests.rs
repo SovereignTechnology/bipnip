@@ -1958,10 +1958,14 @@ async fn a_bond_whose_payment_failed_waits_for_a_neighbours_channel_too() {
         {
             let mut world = table.world.lock().expect("world");
             world.payments.insert(hash.clone(), failed.clone());
+            world.fail_channel_lists = 1;
         }
+        let state = || table.world.lock().expect("world").payments[&hash].clone();
+        // Not known whether it has to wait: nothing is out all the same, and that is kept.
+        assert!(run.tick(node, NOW + 3).await.is_err());
+        assert_eq!((run.bond_status(), state()), ("checked", failed.clone()));
         let pending = table.channel(1, 0, CAPACITY / 2).await;
         run.tick(node, NOW + 5).await.expect("tick");
-        let state = || table.world.lock().expect("world").payments[&hash].clone();
         assert_eq!((run.bond_status(), state()), ("checked", failed));
         let why = run.waiting_on().expect("a reason");
         assert!(why.contains("neighbour"), "{why}");

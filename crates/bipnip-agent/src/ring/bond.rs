@@ -205,9 +205,13 @@ pub async fn pay_bond_unless(
     let state = match known {
         None if bond.sent => return Ok(None),
         None | Some(PaymentState::Failed { .. }) => {
-            if let Some(why) = held_back.await? {
-                // Either none was made, or our node says that the last one failed.
+            let why = held_back.await;
+            if !matches!(why, Ok(None)) {
+                // Nothing goes out at this look, and nothing is out: either no payment was made, or
+                // our node says that the last one failed. It may not have that on record next time.
                 bond.sent = false;
+            }
+            if let Some(why) = why? {
                 return Ok(Some(why.to_string()));
             }
             let max_fee_msat = routing_reserve_sat(bond_sat).max(10).saturating_mul(1_000);
