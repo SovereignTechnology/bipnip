@@ -9,6 +9,7 @@ use mostro_core::ring_message::{RingOffer, RingSeat};
 use mostro_core::rules::Rules;
 use uuid::Uuid;
 
+use super::bond::check_bonded_window;
 use super::link::{launch, step};
 use super::run::{JoinRequest, RingRun};
 use super::store::RingStore;
@@ -149,6 +150,7 @@ pub async fn prepare_create(
         rules: params.rules,
     };
     offer.validate().map_err(|e| e.to_string())?;
+    check_bonded_window(&offer.terms())?;
     let instance_node = instance_node_for(session, instance, params.bond_sat).await?;
     let trade_index = next_trade_index(config)?;
     let (ring, first) = RingRun::create(
@@ -183,7 +185,7 @@ pub async fn join(session: &Session<'_>, params: JoinParams) -> Result<(RingRun,
 }
 
 /// Everything [`join`] does short of storing the run and sending the take: the checks on the
-/// order and the bond, then the run, its first message and its link.
+/// order, its window and the bond, then the run, its first message and its link.
 pub async fn prepare_join(
     session: &Session<'_>,
     params: JoinParams,
@@ -210,6 +212,7 @@ pub async fn prepare_join(
             config.network.as_str()
         ));
     }
+    check_bonded_window(&order.terms())?;
     let instance_node = instance_node_for(session, instance, order.bond_sat).await?;
     let trade_index = next_trade_index(config)?;
     let request = JoinRequest {

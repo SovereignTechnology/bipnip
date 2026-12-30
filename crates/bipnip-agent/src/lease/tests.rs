@@ -40,6 +40,12 @@ pub(crate) struct World {
     pub(crate) invoices: HashMap<String, HoldState>,
     pub(crate) payments: HashMap<String, PaymentState>,
     pub(crate) channels: Vec<Channel>,
+    /// Another run starts an open to this node while a channel list is on its way.
+    pub(crate) opens_meanwhile: Option<(crate::held::HeldChannels, String)>,
+    /// The opens started so.
+    pub(crate) opened_meanwhile: Vec<crate::held::Opening>,
+    /// Another run's open that ends while a channel list is on its way.
+    pub(crate) ends_meanwhile: Option<crate::held::Opening>,
     /// How often a node was asked to reconnect to a peer.
     pub(crate) reconnects: u32,
     /// Every reconnect fails, as on a node that cannot do it.
@@ -553,6 +559,10 @@ impl LightningBackend for Node {
         let takes = self.world.lock().expect("world").channel_lists_take;
         std::thread::sleep(takes);
         let mut w = self.world.lock().expect("world");
+        if let Some((held, node)) = w.opens_meanwhile.take() {
+            w.opened_meanwhile.push(held.opening(&node));
+        }
+        w.ends_meanwhile = None;
         if w.fail_channel_lists > 0 {
             w.fail_channel_lists -= 1;
             return Err(BackendError::Unavailable("the node did not answer".into()));

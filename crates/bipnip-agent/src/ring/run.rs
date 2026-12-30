@@ -206,6 +206,9 @@ pub struct JoinRequest {
 const NOT_ACTIVE: &str = "it is not active yet";
 /// Why the second member of a ring of two has not opened yet (#116).
 const OTHER_OPENS_FIRST: &str = "the other member opens its channel first";
+/// Why the bond is not paid yet (#141).
+const NEIGHBOUR_PENDING: &str = "a channel with a neighbour in this ring has no confirmation yet, and \
+                                 until then either node may refuse another; the bond is paid after that";
 /// How long the second member of a ring of two waits for the first member's channel before it
 /// opens its own all the same (#116), and never more than a tenth of the window: a member whose
 /// partner is gone still opens, with time left for its channel to be seen (and, in a ring with a
@@ -392,6 +395,28 @@ async fn channel_names(
 ) -> Result<Vec<String>, RingRunError> {
     let channels = backend.channels_with(&node.to_string()).await?;
     Ok(held::names(&channels))
+}
+
+/// What holds a ring member's bond back: a channel with one of its `neighbours` in the ring that no
+/// block holds yet, or an open to one under way for another run. A node may take one such channel
+/// from a peer and no more (LND's default, whoever opens it), so a channel of the ring could be
+/// refused, and the member that was to open it would lose its bond for that (#141). Both nodes see
+/// such a channel, so ours can tell for the channel to us and for the one from us. No bond is out
+/// while we wait, and one that is not paid in time cancels the ring at no cost.
+async fn neighbour_pending(
+    backend: &dyn LightningBackend,
+    held: &HeldChannels,
+    neighbours: &[String],
+) -> Result<Option<&'static str>, BackendError> {
+    // Runs are stepped at once: an open that starts while our node lists its channels may not be in
+    // the list, nor one that ends meanwhile. So this is asked before and after.
+    let opening = || neighbours.iter().any(|node| held.opening_to(node));
+    let mut pending = opening();
+    for node in neighbours {
+        let channels = backend.channels_with(node).await?;
+        pending |= channels.iter().any(|c| c.confirmations == 0 && !c.active);
+    }
+    Ok((pending || opening()).then_some(NEIGHBOUR_PENDING))
 }
 
 impl RingRun {
@@ -1405,12 +1430,17 @@ impl RingRun {
 
     /// Pays our bond, once: only an invoice that passed [`check_bond_invoice`] is ever stored,
     /// and our node is asked first whether a payment for it is already out
-    /// ([`super::bond::pay_bond`]).
+    /// ([`super::bond::pay_bond`]). It waits for [`neighbour_pending`].
     async fn pay_bond(&mut self, backend: &dyn LightningBackend) -> Result<(), RingRunError> {
-        let Some(bond) = &mut self.bond else {
+        let (Some(bond), Some(roster)) = (&mut self.bond, &self.roster) else {
             return Ok(());
         };
-        let paid = super::bond::pay_bond(backend, bond, self.terms.bond_sat).await;
+        let (ring, own) = (roster.validate()?, self.seat.node_key()?);
+        let neighbours = [ring.opens_to(&own), ring.receives_from(&own)];
+        let neighbours: Vec<String> = neighbours.iter().flatten().map(|n| n.to_string()).collect();
+        let held_back = neighbour_pending(backend, &self.held, &neighbours);
+        let paid =
+            super::bond::pay_bond_unless(backend, bond, self.terms.bond_sat, held_back).await;
         self.waiting_on = super::bond::waits_on(&paid);
         paid?;
         Ok(())

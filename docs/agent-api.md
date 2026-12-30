@@ -66,6 +66,9 @@ first writes a `{"status": "run", …}` line for each run under way, then `{"sta
 `run` line for every change and a `{"status": "problem", "run": "…", "problem": "…"}` line for whatever
 went wrong in a step. It ends when the client closes the connection.
 
+Outside regtest `ring.create` and `ring.join` refuse a ring with a bond and an `open_window_secs` under 21600
+(six hours): its members could lose their bonds although they opened in time.
+
 `orders` reads every configured instance's order events in one request over the agent's relay connection,
 keeps the newest version of each (an order is named by its instance and its id together) and only events
 the instance signed, then lists the open ones on the agent's network: leases first, cheapest first by
