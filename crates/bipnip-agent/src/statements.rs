@@ -601,6 +601,8 @@ pub(crate) mod tests {
         /// How it answers each request in turn. The last way is also how it answers all that
         /// follow; without any it answers all of them well.
         pub(crate) ways: Vec<Way>,
+        /// Overrides how it answers requests that name authors.
+        pub(crate) author_way: Option<Way>,
         /// Everything it was sent.
         pub(crate) heard: Arc<Mutex<Vec<String>>>,
     }
@@ -653,10 +655,15 @@ pub(crate) mod tests {
                 return Some(Vec::new());
             }
             let (id, filter) = (&message[1], &message[2]);
-            let way = match self.ways[..] {
-                [] => Way::Well,
-                [last] => last,
-                _ => self.ways.remove(0),
+            let by = filter["authors"].as_array();
+            let way = if let Some(way) = self.author_way.filter(|_| by.is_some()) {
+                way
+            } else {
+                match self.ways[..] {
+                    [] => Way::Well,
+                    [last] => last,
+                    _ => self.ways.remove(0),
+                }
             };
             let all = format!(r#"["EOSE",{id}]"#);
             let closed = format!(r#"["CLOSED",{id},"error: enough"]"#);
@@ -671,7 +678,6 @@ pub(crate) mod tests {
             };
             let until = filter["until"].as_u64().unwrap_or(u64::MAX);
             let limit = filter["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
-            let by = filter["authors"].as_array();
             let named = filter["#d"].as_array();
             let finds = self.finds;
             let fits = |(at, event): &&(u64, String)| {

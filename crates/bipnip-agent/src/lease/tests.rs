@@ -62,6 +62,8 @@ pub(crate) struct World {
     /// What the public graph shows of a node, by node key: public channels and capacity. A
     /// node not here is not in the graph.
     pub(crate) graph: HashMap<String, (u32, u64)>,
+    /// Until when a node keeps back what the graph shows (unix seconds).
+    pub(crate) graph_held_until: u64,
     /// The nodes' block height; 200 unless a test sets it.
     pub(crate) height: Option<u32>,
     /// What the nodes say of their height next, one answer after the other, before `height`: a
@@ -587,6 +589,10 @@ impl LightningBackend for Node {
             .collect())
     }
     async fn graph_node(&self, node: &str) -> Result<Option<(u32, u64)>, BackendError> {
+        let held_until = self.world.lock().expect("world").graph_held_until;
+        while cmd::unix_now() < held_until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let w = self.world.lock().expect("world");
         Ok(w.graph.get(node).copied())
     }

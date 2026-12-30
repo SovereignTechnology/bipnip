@@ -54,7 +54,7 @@ response names runs, orders, states, amounts, public node keys and outpoints.
 | `ring.list` | none | every stored ring run |
 | `binding.publish` | none | the binding event's id and the relays that took it |
 | `approvals` | none | the parked requests: `approval`, what was asked, which limit it is over and by how much |
-| `record` | `node` (66 hex) | `record`: the node's record from signed outcomes on the relays (`kept`, `opened`, `missing`, `closed_early`, `disputed`, `unpaid`, `counterparties`, `subjects`), and `outcomes_read` |
+| `record` | `node` (66 hex) | `record`: the node's record from signed outcomes on the relays (`kept`, `opened`, `missing`, `closed_early`, `disputed`, `unpaid`, `counterparties`, `subjects`), `outcomes_read`, and `complete`: false when the agent cannot tell that a relay gave all it holds (see below) |
 | `approve` | `approval` | the run it started |
 | `deny` | `approval` | none |
 | `watch` | `run`? | no result until the client disconnects; a status line for every change of state of the run, or of every run |
@@ -76,8 +76,19 @@ capacity is at most it. Each lease also gives `priced_capacity_sat`, `fee_sat` a
 many open leases its seller's node has on the book). The answer names `instances_silent` (no order event
 from them at all) and `relays_down` (relays the agent is not connected to) instead of failing. With
 `records: true` each lease also carries `seller_record`, its seller's record counted as `record` counts it,
-from one more relay request for all the book's sellers at once; if that request fails, the book is still
+from one more read of the relays for all the book's sellers at once. The answer's `records_complete` is false
+when the agent cannot tell that a relay gave all it holds (see below); if that read fails, the book is still
 answered, with `records_failed` saying why.
+
+Anyone may publish an outcome event that names a node, so whoever has a bad record could bury it under
+events of their own. The agent reads back to the oldest, and asks by itself for what the configured
+instances said, where nobody else's events are in the way. The two reads run side by side, each up to 4,000
+events and 20 seconds. `complete` and `records_complete` are false when the agent cannot tell that a relay
+gave all it holds, because it hung up before the end, say. Then events may be missing, and a record may look
+better than it is. For one node ask `record`, which reads about that node alone. True means that nothing of
+the kind was noticed, and events can be missing all the same. What only a relay that did not answer holds is
+missing without a word. Nor does every trick show: a relay that still gives out expired events, or that
+gives only a few events for one request, can look as if it had nothing more.
 
 `orders` and `record` only read the relays, so the agent answers them beside its runs rather than between
 them: a relay that is slow to answer holds up no run and no other request.

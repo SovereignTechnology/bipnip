@@ -101,8 +101,10 @@ Mostro protocol v2 messages with these actions; all but the first carry the orde
 | `lease-bond-claim` | instance → seller: none ("the buyer's bond is owed to you"); seller → instance: `invoice`: lease id, the seller's own invoice | |
 
 A binding carried in a message must verify and bind that node, on that network, to the Nostr key that
-sent the message. That shows the node once vouched for the key; a receiver that can reach relays still
-looks for a newer revocation.
+sent the message. That shows the node once vouched for the key. Whether it has been revoked since is looked
+up on the relays: by the instance when an offer or a take comes in, and by the buyer before it takes an order
+and before each payment (below). The seller does not look for a revocation by the buyer's node: it is paid
+for the channel it opens, whoever the buyer is.
 
 A payment comes long after that check: hours after a take, or a lease's whole length. Right before each
 one (the upfront share, the completion share, a bond) the buyer's agent asks the relays for the newest
