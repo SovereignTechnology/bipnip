@@ -113,6 +113,8 @@ pub(crate) struct World {
     pub(crate) fail_cancels: u32,
     /// What a node answers when it is asked to pay, if it does not pay.
     pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
+    /// The node pays and says nothing, for as long as anybody waits.
+    pub(crate) silent_payments: bool,
     /// How often a node was asked to pay and did not.
     pub(crate) tries: u32,
     /// How many times to fail next when a hold invoice is to be settled.
@@ -387,6 +389,16 @@ impl LightningBackend for Node {
     ) -> Result<PaymentState, BackendError> {
         let parsed = Bolt11Invoice::from_str(bolt11).expect("invoice");
         let hash = parsed.payment_hash().to_string();
+        let silent = {
+            let mut w = self.world.lock().expect("world");
+            if w.silent_payments {
+                w.payments.insert(hash.clone(), PaymentState::InFlight);
+            }
+            w.silent_payments
+        };
+        if silent {
+            return std::future::pending().await;
+        }
         let mut w = self.world.lock().expect("world");
         if let Some(answer) = w.pays_nothing.clone() {
             w.tries += 1;

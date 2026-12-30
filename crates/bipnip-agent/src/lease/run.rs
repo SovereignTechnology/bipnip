@@ -1950,8 +1950,9 @@ pub struct BuyerRun {
     state: BuyerState,
     /// The seller's trade key, as the instance named it. The preimage goes there.
     seller_trade: Option<PublicKey>,
-    /// True once the seller has shown that `seller_trade` is its own. We pay only then, so in every
-    /// state past `Taking` it has. Not stored: after a restart its message is read again.
+    /// True once the seller has shown that `seller_trade` is its own. Stored before we pay, and only
+    /// then do we pay. So without it a payment on this lease's hash is not ours for the seller, however
+    /// it got there: the instance knows the hash, and can ask us for a bond on it.
     seller_shown: bool,
     /// The Nostr key the seller's node was bound to at the take. A run stored before this was
     /// kept has none.
@@ -2008,6 +2009,11 @@ struct BuyerRecord {
     /// kept cannot read a record that has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upfront_invoice: Option<String>,
+    /// Left out in every state but `Taking`: past it the seller has shown its key, or an agent from
+    /// before it had to has paid. One such that stopped while it paid left a run in `Taking` without
+    /// this: the payment is ours again once the seller shows its key, and else goes back in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seller_shown: bool,
     channels_before: Vec<String>,
     outpoint: Option<String>,
     binding: String,
@@ -2061,6 +2067,7 @@ impl BuyerRun {
                 .upfront_invoice
                 .clone()
                 .filter(|_| self.state == BuyerState::Paid),
+            seller_shown: self.seller_shown && self.state == BuyerState::Taking,
             channels_before: self.channels_before.clone(),
             outpoint: self.outpoint.clone(),
             binding: self.binding.clone(),
@@ -2118,7 +2125,7 @@ impl BuyerRun {
             lease,
             state,
             seller_trade,
-            seller_shown: false,
+            seller_shown: record.seller_shown || state != BuyerState::Taking,
             seller_key: record.seller_key.as_deref().map(stored_key).transpose()?,
             upfront_invoice: record.upfront_invoice,
             channels_before: record.channels_before,
@@ -2263,7 +2270,8 @@ impl BuyerRun {
 
     /// Handles a message that came straight from the trade key the instance named as the seller's.
     /// It has to be the seller's invoice for this lease, with proof of the key its node is bound
-    /// to. The invoice that is paid is still the one the instance passes on.
+    /// to. The invoice that is paid is still the one the instance passes on. The caller saves the run
+    /// before it passes that one in.
     pub fn on_seller_message(&mut self, opened: &Opened) -> Result<(), RunError> {
         if self.seller_trade != Some(opened.sender) {
             return Err(RunError::Sender);
@@ -2436,6 +2444,11 @@ impl BuyerRun {
                     Some(now),
                 )
                 .map_err(bond_error)?;
+                // Our preimage would pay it, and our node would show it as the upfront payment.
+                if payment_hash == self.lease.contract().payment_hash {
+                    let why = "the bond invoice has the payment hash of the lease itself";
+                    return Err(bond_error(why.into()));
+                }
                 match &self.bond {
                     Some(known) if known.invoice != invoice.invoice => {
                         return Err(RunError::OutOfOrder(
@@ -2458,10 +2471,12 @@ impl BuyerRun {
                 lease_wire::check_names(self.lease.contract(), &invoice.lease_id)?;
                 // A run that stopped after paying and before it was saved: the payment is
                 // already locked, and paying again would only be refused by our node.
-                if matches!(
-                    self.lease.payment_state(backend).await,
-                    Ok(PaymentState::InFlight)
-                ) {
+                if self.seller_shown
+                    && matches!(
+                        self.lease.payment_state(backend).await,
+                        Ok(PaymentState::InFlight)
+                    )
+                {
                     self.upfront_is_out(invoice.invoice);
                     return Ok(Vec::new());
                 }
@@ -2472,14 +2487,16 @@ impl BuyerRun {
                 if good_until.is_some_and(|at| at <= now) {
                     let hash = &self.lease.contract().payment_hash;
                     let (why, error) = match backend.payment_lookup(hash).await {
-                        Ok(None | Some(PaymentState::Failed { .. })) => (
-                            "the upfront invoice expired unpaid: the lease cannot go on".into(),
-                            LeaseStepError::Invoice("it has expired".into()),
-                        ),
-                        Ok(Some(_)) => {
+                        Ok(Some(PaymentState::InFlight | PaymentState::Succeeded { .. }))
+                            if self.seller_shown =>
+                        {
                             self.upfront_is_out(invoice.invoice);
                             return Ok(Vec::new());
                         }
+                        Ok(_) => (
+                            "the upfront invoice expired unpaid: the lease cannot go on".into(),
+                            LeaseStepError::Invoice("it has expired".into()),
+                        ),
                         Err(e) => (
                             format!("our node gave an error for the upfront payment: {e}"),
                             e.into(),
@@ -2589,6 +2606,12 @@ impl BuyerRun {
         backend: &dyn LightningBackend,
     ) -> Result<(), LeaseStepError> {
         self.upfront_invoice = None;
+        // We have not paid: what our node may show on the hash is another payment (`seller_shown`).
+        if self.state == BuyerState::Taking && !self.seller_shown {
+            self.state = BuyerState::Canceled;
+            self.waiting_on = None;
+            return Ok(());
+        }
         // A try that ended in an error leaves the lease in `Taking`, and may have gone out. From
         // `Paid` the payment is only followed, whatever the seller's invoice still says.
         if self.state == BuyerState::Taking {
@@ -2786,8 +2809,9 @@ impl BuyerRun {
                 ));
             }
         }
-        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), self.seller_trade)
-        else {
+        // The preimage goes to nobody who has not shown that the key is the seller's.
+        let shown = self.seller_trade.filter(|_| self.seller_shown);
+        let (Some(outpoint), Some(seller_trade)) = (self.outpoint.clone(), shown) else {
             self.waiting_on = None;
             return Ok(Vec::new());
         };

@@ -179,7 +179,8 @@ between the two trade keys over the same transport.
 3. **Pay.** The buyer's agent waits until the seller has shown its trade key that way
    ([Messages](#messages)). It checks the invoice that the instance passed on: payee = the seller's bound
    node key, payment hash = `H`, amount = the upfront share for the chosen capacity, expiry and CLTV within
-   limits. It pays; the HTLC is held at the seller's node.
+   limits. It pays; the HTLC is held at the seller's node. The instance knows `H` as well, so until the seller
+   has shown its key the agent takes no payment on `H` that its node reports for this one.
 4. **Open.** When its node reports the invoice accepted, the seller opens the channel to the buyer
    (from its wallet or as a vortex-ng coinjoin output) and sends `lease-channel-opened` with the funding
    outpoint.
@@ -214,7 +215,8 @@ An offer may ask its buyer for a bond, so that a buyer who walks away from an op
 it. It is a hold invoice on the instance's own node, for a preimage only the instance knows, on the same
 terms as a ring's bond (`liquidity-rings.md`): the buyer's agent pays it only if it pays the node the
 instance's own binding names, for exactly the order's bond, with a final CLTV delta of at most 720 blocks,
-and only up to the limit the buyer set on its own agent.
+and only up to the limit the buyer set on its own agent. It refuses one with the payment hash of the lease
+itself: the buyer's own preimage would pay it.
 
 - **Returned** when the seller reports the lease active; when the lease is canceled before the seller
   reported a channel; and when the seller itself cancels.

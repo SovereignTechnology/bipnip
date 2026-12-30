@@ -718,8 +718,13 @@ pub async fn step_buyer(
                 let Opened {
                     incoming, sender, ..
                 } = message.opened;
-                if matches!(incoming, Incoming::UpfrontInvoice { .. }) && !heard {
-                    heard = hear_seller(run, link, &mut report).await;
+                if matches!(incoming, Incoming::UpfrontInvoice { .. }) {
+                    if !heard {
+                        heard = hear_seller(run, link, &mut report).await;
+                    }
+                    // Before this one is paid: by what the seller has shown, a run that stops while
+                    // it pays knows afterwards that the payment is its own.
+                    store.save_buyer(run)?;
                 }
                 match run.on_message(incoming, &sender, &checked, now).await {
                     Ok(outgoing) => {
