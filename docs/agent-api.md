@@ -30,7 +30,8 @@ many connections, or a page asking too often), `node` (the Lightning node could 
 A client has ten seconds to send its request line. At most 16 connections are served at once. A client
 that reads slower than the agent writes loses lines; the agent never waits for a client.
 
-Unknown fields are errors. Amounts are integers in satoshi unless the name ends in `_msat`.
+Unknown fields are errors. `params` is an object that names each parameter; a list is an error. Amounts are
+integers in satoshi unless the name ends in `_msat`.
 
 ## What never crosses the socket
 
@@ -200,9 +201,22 @@ capacity offered (where an offer is cheapest). That is checked twice:
    node reports as failed gives its share back, so an invoice that expired and was replaced is not
    counted twice.
 
+A funding fee rate of 0 is refused, whatever the limits: LND takes it for "not set" and picks a rate itself.
+An LDK node takes no fee rate at all: it always picks one itself, so for the channel of a ring neither
+`max_feerate_sat_vb` nor an approval limits it there. Before updating an agent that still took a rate of 0, let
+every run on LND that has one (`"feerate_sat_vb":0` in its file) open its channel, or end it: after the update
+that open is refused, and a ring member that opens nothing loses its bond.
+
 An approval is for one request as it was shown: if the order has changed so that the request would now
 pay, open or lock more, fund at a higher fee rate, sell for less, or deal with another node, the approval
-is refused and the request must be asked again. An approval does not raise a limit.
+is refused and the request must be asked again. The same holds for a lease to take that is now shorter,
+pays its seller after fewer confirmations or more of the fee upfront, or has another announce flag, and for
+a ring that now has another size, opening window, announce flag or rules. An approval does not raise a
+limit.
+
+Approve or deny every parked request before going back to an agent from before approvals covered these
+terms: it cannot read a request parked with them (`<data_dir>/policy/approval-….json`), and answers neither
+`approvals` nor `status` while there is one.
 
 A run started by a one-shot command (`bipnip-agent lease …`, `ring …`) has no grant. The agent carries it
 on as that command would have; the person who typed it gave it its limits. Of the limits above, only
@@ -233,7 +247,8 @@ never published: `content` is a request line as above, a `p` tag names the agent
 `nonce` tag keeps equal requests apart. A request must be dated within 120 s before and 5 s after the
 agent's clock (and after its start), must not have been seen before, and must come from a key with a live
 session whose scope covers it. New codes: `unpaired` (no live session: pair again) and `stale` (the
-answer's `error.now` is the agent's time).
+answer's `error.now` is the agent's time). While 4,096 keys have asked within the last two minutes, any
+other key without a live session is told `busy`.
 
 | method | who | params | result |
 |---|---|---|---|

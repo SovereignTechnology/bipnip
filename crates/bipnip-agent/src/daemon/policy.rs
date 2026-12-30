@@ -59,6 +59,41 @@ pub struct Ask {
     /// parts per billion (as the order book shows it), at the largest capacity offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sale_ppb_per_block: Option<u64>,
+    /// For a lease taken: what it gives for the fee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<AskedLease>,
+    /// For a ring: how it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<AskedRing>,
+}
+
+/// The terms of a lease to take that no limit weighs. An approval is for them all the same: they
+/// come from the order, which can be published again with others while the request waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedLease {
+    /// How long the channel is kept open, in blocks.
+    pub duration_blocks: u32,
+    /// Confirmations of the channel that we wait for before the seller is paid.
+    pub min_confirmations: u32,
+    /// The share of the fee that is paid upfront, in percent.
+    pub upfront_percent: u8,
+    /// Whether the channel is announced.
+    pub announce: bool,
+}
+
+/// The same for a ring to create or join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedRing {
+    /// How many members the ring has.
+    pub slots: u8,
+    /// How long they have to open their channels, in seconds.
+    pub open_window_secs: u64,
+    /// Whether the channels are announced.
+    pub announce: bool,
+    /// What every member's node must show in the public graph.
+    pub rules: mostro_core::rules::Rules,
 }
 
 fn no_feerate_limit() -> u64 {
@@ -66,19 +101,33 @@ fn no_feerate_limit() -> u64 {
 }
 
 impl Ask {
-    /// True when `self` asks for no more than `shown` did, of the same peer, and sells for no
-    /// less: what an approval of `shown` covers.
+    /// True when `self` asks for no more than `shown` did, of the same peer, and gives no less for
+    /// it: what an approval of `shown` covers.
     pub fn within(&self, shown: &Ask) -> bool {
         let sale_within = match (self.sale_ppb_per_block, shown.sale_ppb_per_block) {
             (Some(now), Some(then)) => now >= then,
             (None, None) => true,
             _ => false,
         };
+        // A request parked before these terms were kept shows none: it passes as it did then.
+        let lease_within = match (&self.lease, &shown.lease) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(now), Some(then)) => {
+                now.duration_blocks >= then.duration_blocks
+                    && now.min_confirmations >= then.min_confirmations
+                    && now.upfront_percent <= then.upfront_percent
+                    && now.announce == then.announce
+            }
+        };
+        let ring_within = shown.ring.is_none() || self.ring == shown.ring;
         self.fee_sat <= shown.fee_sat
             && self.capacity_sat <= shown.capacity_sat
             && self.bond_sat <= shown.bond_sat
             && self.feerate_sat_vb <= shown.feerate_sat_vb
             && sale_within
+            && lease_within
+            && ring_within
             && self.peer == shown.peer
     }
 }
@@ -249,12 +298,17 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// A grant for a run that starts now.
+    /// A grant for a run that starts now. The terms of its lease or its ring are left out: only an
+    /// approval is for them, and an agent from before they were kept refuses a grant that has them.
     pub fn new(run: String, at: u64, ask: Ask, approved: bool) -> Self {
         Grant {
             run,
             at,
-            ask,
+            ask: Ask {
+                lease: None,
+                ring: None,
+                ..ask
+            },
             approved,
             paid: Vec::new(),
             opened_sat: 0,
@@ -759,6 +813,8 @@ impl LightningBackend for Guard<'_> {
 mod tests {
     use std::sync::Arc;
 
+    use mostro_core::rules::Rules;
+
     use super::*;
     use crate::lease::tests::{Node, World, secret};
 
@@ -787,6 +843,8 @@ mod tests {
             peer: None,
             feerate_sat_vb: 0,
             sale_ppb_per_block: None,
+            lease: None,
+            ring: None,
         }
     }
 
@@ -1041,6 +1099,128 @@ mod tests {
             assert!(!more.within(&offer), "{more:?}");
         }
         assert!(!offer.within(&ask(0, 1_000_000, 0)));
+    }
+
+    const A_LEASE: AskedLease = AskedLease {
+        duration_blocks: 4_320,
+        min_confirmations: 3,
+        upfront_percent: 50,
+        announce: true,
+    };
+
+    const A_RING: AskedRing = AskedRing {
+        slots: 3,
+        open_window_secs: 172_800,
+        announce: true,
+        rules: Rules {
+            min_channels: 5,
+            min_capacity_sat: 0,
+        },
+    };
+
+    fn take(lease: AskedLease) -> Ask {
+        Ask {
+            peer: Some("02aa".into()),
+            lease: Some(lease),
+            ..ask(3_000, 0, 0)
+        }
+    }
+
+    fn slot(ring: AskedRing) -> Ask {
+        Ask {
+            feerate_sat_vb: 2,
+            ring: Some(ring),
+            ..ask(0, 300_000, 10_000)
+        }
+    }
+
+    #[test]
+    fn an_approval_of_a_take_covers_a_lease_that_is_no_worse() {
+        type Change = fn(&mut AskedLease);
+        let changed = |change: Change| {
+            let mut lease = A_LEASE;
+            change(&mut lease);
+            lease
+        };
+        let covered: [Change; 4] = [
+            |_| {},
+            |lease| lease.duration_blocks += 1,
+            |lease| lease.min_confirmations += 1,
+            |lease| lease.upfront_percent -= 1,
+        ];
+        for lease in covered.map(changed) {
+            assert!(take(lease).within(&take(A_LEASE)), "{lease:?}");
+        }
+        let not_covered: [Change; 4] = [
+            |lease| lease.duration_blocks -= 1,
+            |lease| lease.min_confirmations -= 1,
+            |lease| lease.upfront_percent += 1,
+            |lease| lease.announce = false,
+        ];
+        for lease in not_covered.map(changed) {
+            assert!(!take(lease).within(&take(A_LEASE)), "{lease:?}");
+        }
+    }
+
+    #[test]
+    fn an_approval_of_a_ring_covers_that_ring_only() {
+        assert!(slot(A_RING).within(&slot(A_RING)));
+        let others: [fn(&mut AskedRing); 5] = [
+            |ring| ring.slots += 1,
+            |ring| ring.slots -= 1,
+            |ring| ring.open_window_secs -= 1,
+            |ring| ring.announce = false,
+            |ring| ring.rules = Rules::default(),
+        ];
+        for change in others {
+            let mut ring = A_RING;
+            change(&mut ring);
+            assert!(!slot(ring).within(&slot(A_RING)), "{ring:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_agent_s_request_and_grant_know_no_terms() {
+        // Parked before the terms were kept, a request is held to the amounts and the node alone.
+        let without: Ask = serde_json::from_str(
+            r#"{"fee_sat":3000,"capacity_sat":0,"bond_sat":0,"peer":"02aa","feerate_sat_vb":0}"#,
+        )
+        .expect("an older ask");
+        assert!(take(A_LEASE).within(&without));
+        assert!(slot(A_RING).within(&Ask {
+            ring: None,
+            ..slot(A_RING)
+        }));
+
+        // They are kept with a parked request, and left out of a grant: an older agent refuses a
+        // grant with a field it does not know, and starts nothing while there is one.
+        let store = store("terms");
+        for asked in [take(A_LEASE), slot(A_RING)] {
+            let parked = Parked {
+                approval: "aa".into(),
+                at: 5,
+                method: "lease.take".into(),
+                params: serde_json::json!({}),
+                ask: asked.clone(),
+                over: vec!["max_runs".into()],
+                session: None,
+            };
+            store.park(&parked).expect("park");
+            assert_eq!(store.parked("aa").expect("read"), Some(parked));
+
+            let grant = Grant::new("run-1".into(), 5, asked.clone(), true);
+            store.save_grant(&grant).expect("save");
+            let grant = store.grant("run-1").expect("read").expect("there");
+            let without = Ask {
+                lease: None,
+                ring: None,
+                ..asked
+            };
+            assert_eq!(grant.ask, without);
+            let written = std::fs::read_to_string(store.dir.join("grant-run-1.json"));
+            let written = written.expect("read");
+            assert!(!written.contains("\"lease\"") && !written.contains("\"ring\""));
+        }
     }
 
     #[test]
