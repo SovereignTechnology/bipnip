@@ -91,6 +91,12 @@ fn fail(msg: String) -> ! {
     std::process::exit(1);
 }
 
+/// The hosts we answer to when no `--allow-host` names any: the address we listen on and
+/// `localhost`. Browsers put an IPv6 address in brackets, and so does `SocketAddr`.
+fn default_hosts(listen: SocketAddr) -> Vec<String> {
+    vec![listen.to_string(), format!("localhost:{}", listen.port())]
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -116,16 +122,12 @@ async fn main() {
     let static_dir = std::fs::canonicalize(dist.join("static"))
         .unwrap_or_else(|e| fail(format!("dist/static: {e}")));
 
-    let port = args.listen.port();
     let allow_hosts = if !args.allow_hosts.is_empty() {
         args.allow_hosts
     } else if args.listen.ip().is_unspecified() {
         fail("listening on a wildcard address needs --allow-host for each name clients use".into())
     } else {
-        vec![
-            format!("{}:{port}", args.listen.ip()),
-            format!("localhost:{port}"),
-        ]
+        default_hosts(args.listen)
     };
 
     let connector: Option<Arc<dyn Connector>> = if args.no_tor {
@@ -180,5 +182,33 @@ async fn main() {
         .await
     {
         fail(format!("serve: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use super::*;
+
+    #[test]
+    fn a_browser_reaches_the_host_by_the_address_it_listens_on() {
+        for listen in [
+            "127.0.0.1:12596",
+            "100.64.0.3:12596",
+            "[::1]:12596",
+            "[fd7a:115c:a1e0::3]:12596",
+        ] {
+            let allowed = Allowed::new(default_hosts(listen.parse().expect("address")));
+            for (host, ours) in [
+                (listen, true),
+                ("localhost:12596", true),
+                ("evil.example:12596", false),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::HOST, HeaderValue::from_static(host));
+                assert_eq!(allowed.host_ok(&headers), ours, "{host} at {listen}");
+            }
+        }
     }
 }

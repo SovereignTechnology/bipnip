@@ -674,6 +674,11 @@ impl RingRun {
         &self.terms
     }
 
+    /// How many members the ring has, ourselves included: from the order, as its terms are.
+    pub fn slots(&self) -> u8 {
+        self.slots
+    }
+
     /// The fee rate our funding transaction will pay, in sat/vB.
     pub fn feerate_sat_vb(&self) -> u64 {
         self.feerate_sat_vb
@@ -1823,5 +1828,11 @@ impl RingRun {
             }
             _ => Err(RingRunError::OutOfOrder("nothing to cancel at this point")),
         }
+    }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: RingState) {
+        self.state = before;
     }
 }

@@ -262,6 +262,15 @@ pub(crate) fn fit_lock_time(
     })
 }
 
+/// Refuses a funding fee rate of 0, for whatever opens a channel. LND takes 0 for "not set" and
+/// picks a rate itself, however high: 0 would pass every limit on the rate and be held to none.
+pub(crate) fn check_feerate(feerate_sat_vb: u64) -> Result<(), String> {
+    if feerate_sat_vb == 0 {
+        return Err("the funding fee rate must be at least 1 sat/vB".into());
+    }
+    Ok(())
+}
+
 /// Everything [`offer`] does short of publishing, storing and sending: the run, its first
 /// message, its link and our node's binding. The binding is made but not published: publishing
 /// it links our node to our liquidity identity in public, so it waits until the offer is
@@ -272,6 +281,7 @@ pub async fn prepare_offer(
     seller: SellerConfig,
 ) -> Result<(SellerRun, Outgoing, Link, nostr_sdk::prelude::Event), String> {
     let config = session.config;
+    check_feerate(seller.feerate_sat_vb)?;
     can_hold(session.backend).await?;
     let seller = fit_lock_time(session.backend, seller, params.min_confirmations)?;
     let instance = &session.instance().await?;
