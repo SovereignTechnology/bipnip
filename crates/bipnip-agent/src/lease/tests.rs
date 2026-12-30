@@ -101,6 +101,8 @@ pub(crate) struct World {
     pub(crate) pays_nothing: Option<Result<PaymentState, BackendError>>,
     /// How often a node was asked to pay and did not.
     pub(crate) tries: u32,
+    /// How many times to fail next when a hold invoice is to be settled.
+    pub(crate) fail_settles: u32,
 }
 
 pub(crate) struct Node {
@@ -313,6 +315,10 @@ impl LightningBackend for Node {
     async fn settle_hold_invoice(&self, preimage: &str) -> Result<(), BackendError> {
         let hash = sha256_hex(&hexutil::decode(preimage).expect("hex"));
         let mut w = self.world.lock().expect("world");
+        if w.fail_settles > 0 {
+            w.fail_settles -= 1;
+            return Err(BackendError::Unavailable("no answer".into()));
+        }
         match w.invoices.get(&hash) {
             Some(HoldState::Accepted) => {
                 w.invoices.insert(hash.clone(), HoldState::Settled);
@@ -375,6 +381,13 @@ impl LightningBackend for Node {
             w.invoices.insert(hash.clone(), HoldState::Settled);
             w.payments.insert(hash, paid.clone());
             return Ok(paid);
+        }
+        if w.invoices.get(&hash) == Some(&HoldState::Canceled) {
+            let failed = PaymentState::Failed {
+                reason: "the payee takes no payment for it".into(),
+            };
+            w.payments.insert(hash, failed.clone());
+            return Ok(failed);
         }
         if w.invoices.get(&hash) == Some(&HoldState::Open) {
             w.invoices.insert(hash.clone(), HoldState::Accepted);

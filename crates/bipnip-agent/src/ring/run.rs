@@ -1770,4 +1770,10 @@ impl RingRun {
             _ => Err(RingRunError::OutOfOrder("nothing to cancel at this point")),
         }
     }
+
+    /// Puts back the state from before a [`cancel`](Self::cancel) that could not be saved, so that
+    /// it can be asked for again.
+    pub fn cancel_not_saved(&mut self, before: RingState) {
+        self.state = before;
+    }
 }
