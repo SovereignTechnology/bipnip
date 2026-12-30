@@ -520,6 +520,48 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
         assert_eq!(bad["code"], json!("bad-request"));
         let missing = error(&buyer.socket(), "lease.cancel", json!({"run": "buyer-00"})).await;
         assert_eq!(missing["code"], json!("not-found"));
+        // A cancel that cannot be saved has not happened: it can be asked for again, and the lease
+        // goes on after the restart. A directory in the file's place makes the save fail.
+        let run = taken["result"]["run"].as_str().expect("a run").to_string();
+        let file = (buyer.config.leases_dir()).join(format!("{run}.json"));
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).expect("aside");
+        std::fs::create_dir(&file).expect("in its place");
+        let watch = UnixStream::connect(&buyer.socket()).await.expect("watch");
+        let mut watch = BufReader::new(watch).lines();
+        watch
+            .get_mut()
+            .write_all(b"{\"v\":1,\"method\":\"watch\"}\n")
+            .await
+            .expect("write");
+        // First the run as it is, then the word that this connection watches.
+        for status in ["run", "watching"] {
+            let line = watch.next_line().await.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            assert_eq!(line["status"], json!(status), "{line}");
+        }
+        for _ in 0..2 {
+            let unsaved = error(&buyer.socket(), "lease.cancel", json!({"run": run})).await;
+            assert_eq!(unsaved["code"], json!("internal"), "{unsaved}");
+        }
+        std::fs::remove_dir(&file).expect("away");
+        std::fs::rename(&aside, &file).expect("back");
+        // It is not known then what is on disk, so the run is stopped until then, and says why.
+        let listed = ok(&buyer.socket(), "lease.list", Value::Null).await;
+        let why = listed["runs"][0]["halted"].as_str().unwrap_or_default();
+        assert!(why.contains("cannot be saved"), "{listed}");
+        // Who watches is told that too, once.
+        let mut problems = Vec::new();
+        while let Ok(line) = tokio::time::timeout(POLL * 5, watch.next_line()).await {
+            let line = line.expect("read").expect("a line");
+            let line: Value = serde_json::from_str(&line).expect("a JSON line");
+            if line["status"] == json!("problem") {
+                problems.push(line);
+            }
+        }
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0]["run"], json!(run), "{problems:?}");
+        assert_eq!(problems[0]["problem"], json!(why), "{problems:?}");
     };
     tokio::select! {
         end = seller.run(&world, "seller") => panic!("the seller's daemon ended: {end:?}"),
@@ -671,6 +713,54 @@ async fn a_lease_is_asked_for_approved_and_carried_through_a_restart_by_the_sock
     assert_eq!(world.channels.len(), 1);
     assert_eq!(world.channels[0].capacity_sat, 600_000);
     assert_eq!(world.payments.len(), 1);
+}
+
+/// The engine lets go of a canceled run at once, although no round steps any other run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canceled_run_is_not_listed_as_under_way() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let world = Arc::new(Mutex::new(World::default()));
+    world.lock().expect("world").clock = Some(unix_now());
+    let mut instance = Instance {
+        keys: Keys::generate(),
+        client: connected(std::slice::from_ref(&url))
+            .await
+            .expect("connect"),
+        done: HashSet::new(),
+        order_id: Uuid::new_v4(),
+        seller: None,
+        buyer: None,
+    };
+    let agent = Agent::new("let-go", &url, &instance.keys.public_key(), "", 5);
+    let offer: Value = serde_json::from_str(OFFER).expect("offer");
+    let checks = async {
+        let parked = error(&agent.socket(), "lease.offer", offer).await;
+        let approval = json!({"approval": parked["approval"]});
+        let started = ok(&agent.socket(), "approve", approval).await;
+        // The stand-in instance takes the offer; it knows no cancel, so it is gone by then.
+        let socket = agent.socket();
+        let taking = async {
+            loop {
+                instance.step().await;
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            () = taking => {}
+            () = wait_for_state(&socket, "open", &world) => {}
+        }
+        let run = json!({"run": started["run"]});
+        let canceled = ok(&agent.socket(), "lease.cancel", run).await;
+        assert_eq!(canceled["state"], json!("canceled"), "{canceled}");
+        let listed = ok(&agent.socket(), "lease.list", Value::Null).await;
+        assert_eq!(listed["runs"][0]["finished"], json!(true), "{listed}");
+        assert_eq!(listed["runs"][0]["under_way"], json!(false), "{listed}");
+    };
+    tokio::select! {
+        end = agent.run(&world, "let-go") => panic!("the daemon ended: {end:?}"),
+        () = checks => {}
+    }
 }
 
 /// An approval is spent when its run starts, not when somebody tries to start it.
