@@ -15,12 +15,48 @@
 //! A buyer, or a ring member for the channel reported to it, holds that channel once it passed
 //! our node's check, not at the report: a report the check refuses holds nothing.
 //!
+//! A splice moves a channel to another funding outpoint, and it is still the same channel. So a
+//! channel is noted, and held, under its outpoint and under the id that it keeps, where the node
+//! gives one ([`ChannelView::names`]): nobody is paid twice for a channel by splicing it.
+//!
 //! One process steps the runs of a data directory at a time ([`crate::lock`]). What they hold is
 //! kept in its memory: the stores fill it as they load their runs, and each run adds its
 //! channel the moment it has one, before anything else can look.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use bipnip_ln::ChannelView;
+
+/// The names of `channels`: what a run notes of the channels that our node has, to tell a new one
+/// from them later ([`is_among`]).
+pub fn names(channels: &[ChannelView]) -> Vec<String> {
+    let names = channels.iter().flat_map(ChannelView::names);
+    names.map(str::to_string).collect()
+}
+
+/// True when `channel` is one of those whose `names` were noted, spliced since or not.
+pub fn is_among(names: &[String], channel: &ChannelView) -> bool {
+    channel
+        .names()
+        .any(|name| names.iter().any(|noted| noted == name))
+}
+
+/// The one of `channels` at `outpoint` or, if a splice has moved it from there, the one with the
+/// `channel_id` that our node gave for it while it was at that outpoint.
+pub fn find<'a>(
+    channels: &'a [ChannelView],
+    outpoint: &str,
+    channel_id: Option<&str>,
+) -> Option<&'a ChannelView> {
+    let there = channels.iter().find(|c| c.funding_outpoint == outpoint);
+    there.or_else(|| {
+        let id = channel_id?;
+        channels
+            .iter()
+            .find(|c| c.channel_id.as_deref() == Some(id))
+    })
+}
 
 /// What the runs sharing it hold. Clones share one set; [`HeldChannels::default`] is a set of its
 /// own, for a run nothing else is stepped beside.
@@ -29,11 +65,11 @@ pub struct HeldChannels(Arc<Mutex<Inner>>);
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// Funding outpoints of channels our node opened for a run: a seller's lease channel, a
-    /// ring member's channel to the next member.
+    /// Names of channels our node opened for a run: a seller's lease channel, a ring member's
+    /// channel to the next member.
     opened: HashSet<String>,
-    /// Funding outpoints of channels opened to our node for a run, once they passed its check:
-    /// a buyer's lease channel, a ring member's channel from the previous member.
+    /// Names of channels opened to our node for a run, once they passed its check: a buyer's lease
+    /// channel, a ring member's channel from the previous member.
     taken: HashSet<String>,
     /// The opens to each node whose channel, if they gave one, no run holds yet, oldest first.
     opening: HashMap<String, BTreeSet<u64>>,
@@ -46,24 +82,24 @@ impl HeldChannels {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes a channel our node opened for a run.
-    pub fn hold_opened(&self, outpoint: &str) {
-        self.inner().opened.insert(outpoint.to_string());
+    /// Notes a channel our node opened for a run, by one of its names.
+    pub fn hold_opened(&self, name: &str) {
+        self.inner().opened.insert(name.to_string());
     }
 
-    /// Notes a channel opened to our node that passed a run's check.
-    pub fn hold_taken(&self, outpoint: &str) {
-        self.inner().taken.insert(outpoint.to_string());
+    /// Notes a channel opened to our node that passed a run's check, by one of its names.
+    pub fn hold_taken(&self, name: &str) {
+        self.inner().taken.insert(name.to_string());
     }
 
-    /// True when a run holds this channel, opened by our node.
-    pub fn opened_held(&self, outpoint: &str) -> bool {
-        self.inner().opened.contains(outpoint)
+    /// True when a run holds the channel of this name, opened by our node.
+    pub fn opened_held(&self, name: &str) -> bool {
+        self.inner().opened.contains(name)
     }
 
-    /// True when a run holds this channel, opened to our node.
-    pub fn taken_held(&self, outpoint: &str) -> bool {
-        self.inner().taken.contains(outpoint)
+    /// True when a run holds the channel of this name, opened to our node.
+    pub fn taken_held(&self, name: &str) -> bool {
+        self.inner().taken.contains(name)
     }
 
     /// Notes an open to `node`, as under way until what this returns is dropped: drop it once
@@ -131,6 +167,38 @@ impl Drop for Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_is_found_at_its_outpoint_or_by_the_id_it_had_there() {
+        let channel = |outpoint: &str, id: Option<&str>| ChannelView {
+            remote_pubkey: String::new(),
+            funding_outpoint: outpoint.into(),
+            channel_id: id.map(str::to_string),
+            capacity_sat: 1,
+            local_initiator: false,
+            announced: true,
+            confirmations: 1,
+            active: true,
+            channel_type: bipnip_ln::ChannelType::Anchors,
+        };
+        let channels = [
+            channel("aa:0", None),
+            channel("bb:0", Some("b")),
+            channel("cc:0", Some("c")),
+        ];
+        for (outpoint, id, at) in [
+            ("aa:0", None, Some("aa:0")),
+            ("bb:0", Some("b"), Some("bb:0")),
+            ("bb:1", Some("b"), Some("bb:0")),
+            // Two that both fit: the one at the outpoint.
+            ("cc:0", Some("b"), Some("cc:0")),
+            ("bb:1", Some("d"), None),
+            ("bb:1", None, None),
+        ] {
+            let found = find(&channels, outpoint, id).map(|c| c.funding_outpoint.as_str());
+            assert_eq!(found, at, "{outpoint} {id:?}");
+        }
+    }
 
     #[test]
     fn clones_share_what_is_held_and_opens_count_while_kept() {

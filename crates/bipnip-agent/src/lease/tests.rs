@@ -24,6 +24,8 @@ pub(crate) struct Channel {
     pub(crate) opener: String,
     pub(crate) peer: String,
     pub(crate) outpoint: String,
+    /// What the channel keeps through a splice. LND gives none.
+    pub(crate) channel_id: Option<String>,
     pub(crate) capacity_sat: u64,
     pub(crate) announced: bool,
     pub(crate) confirmations: u32,
@@ -62,6 +64,9 @@ pub(crate) struct World {
     pub(crate) graph: HashMap<String, (u32, u64)>,
     /// The nodes' block height; 200 unless a test sets it.
     pub(crate) height: Option<u32>,
+    /// What the nodes say of their height next, one answer after the other, before `height`: a
+    /// block that comes in between two calls.
+    pub(crate) next_heights: std::collections::VecDeque<u32>,
     /// When an accepted hold invoice's HTLC expires, by payment hash. A hash not here is one
     /// whose expiry the node cannot tell.
     pub(crate) lock_expiry: HashMap<String, u32>,
@@ -85,6 +90,8 @@ pub(crate) struct World {
     /// How many channel lists to answer next without any channel, as a node that has not seen
     /// them yet.
     pub(crate) hide_channel_lists: u32,
+    /// After how many more channel lists every channel is closed.
+    pub(crate) close_after_lists: Option<u32>,
     /// How long a node takes for each channel list.
     pub(crate) channel_lists_take: std::time::Duration,
     /// How many payment lookups to fail next, as a node that does not answer.
@@ -280,10 +287,11 @@ impl LightningBackend for NoHold {
 #[async_trait]
 impl LightningBackend for Node {
     async fn node_info(&self) -> Result<NodeInfo, BackendError> {
+        let mut w = self.world.lock().expect("world");
         Ok(NodeInfo {
             node_pubkey: self.id(),
             network: self.network.to_string(),
-            block_height: self.world.lock().expect("world").height.unwrap_or(200),
+            block_height: w.next_heights.pop_front().or(w.height).unwrap_or(200),
             synced: true,
         })
     }
@@ -519,6 +527,7 @@ impl LightningBackend for Node {
             opener: self.id(),
             peer: req.remote_pubkey.clone(),
             outpoint: outpoint.clone(),
+            channel_id: Some(sha256_hex(outpoint.as_bytes())),
             capacity_sat: req.capacity_sat,
             announced: req.announce,
             confirmations: 0,
@@ -555,6 +564,10 @@ impl LightningBackend for Node {
             w.hide_channel_lists -= 1;
             return Ok(Vec::new());
         }
+        match w.close_after_lists {
+            Some(0) => w.channels.clear(),
+            left => w.close_after_lists = left.map(|left| left - 1),
+        }
         Ok(w.channels
             .iter()
             .filter(|c| {
@@ -563,6 +576,7 @@ impl LightningBackend for Node {
             .map(|c| ChannelView {
                 remote_pubkey: remote.to_string(),
                 funding_outpoint: c.outpoint.clone(),
+                channel_id: c.channel_id.clone(),
                 capacity_sat: c.capacity_sat,
                 local_initiator: c.opener == me,
                 announced: c.announced,
@@ -628,6 +642,21 @@ pub(crate) fn confirm(world: &Arc<Mutex<World>>, outpoint: &str, confirmations: 
     }
 }
 
+/// Splices the channel at `outpoint` to `capacity_sat`, as both nodes show it once that is locked
+/// in: under the outpoint of its new funding transaction, which the confirmations count from. The
+/// new outpoint.
+pub(crate) fn splice(world: &Arc<Mutex<World>>, outpoint: &str, capacity_sat: u64) -> String {
+    let mut w = world.lock().expect("world");
+    let mut channels = w.channels.iter_mut();
+    let channel = channels
+        .find(|c| c.outpoint == outpoint)
+        .expect("an open channel");
+    channel.outpoint = format!("{}:1", sha256_hex(outpoint.as_bytes()));
+    channel.capacity_sat = capacity_sat;
+    channel.confirmations = 6;
+    channel.outpoint.clone()
+}
+
 /// Buyer and seller up to the point where the buyer's payment is locked.
 async fn locked(seller: &Node, buyer: &Node) -> (BuyerLease, SellerLease) {
     let b = BuyerLease::start(buyer, &seller.id(), Network::Regtest, terms(), NOW)
@@ -657,15 +686,18 @@ async fn a_lease_runs_end_to_end_and_the_preimage_leaves_only_after_the_check() 
     let outpoint = s.open(&seller, None, 2).await.expect("open");
     // Unconfirmed: the buyer's node sees it, but the check refuses, so nothing can be released.
     let early = b
-        .verify_channel(&buyer, &outpoint)
+        .verify_channel(&buyer, &outpoint, None)
         .await
         .expect_err("too early");
     assert!(matches!(early, LeaseStepError::Channel(_)), "{early}");
     confirm(&world, &outpoint, 2);
-    assert!(b.verify_channel(&buyer, &outpoint).await.is_err());
+    assert!(b.verify_channel(&buyer, &outpoint, None).await.is_err());
 
     confirm(&world, &outpoint, 3);
-    let proof = b.verify_channel(&buyer, &outpoint).await.expect("verified");
+    let proof = b
+        .verify_channel(&buyer, &outpoint, None)
+        .await
+        .expect("verified");
     assert_eq!(proof.funding_outpoint(), outpoint);
     let preimage = b.release(&proof).expect("release");
     s.settle(&seller, &preimage).await.expect("settle");
@@ -840,6 +872,7 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
             opener: opener.to_string(),
             peer: peer.to_string(),
             outpoint: outpoint.clone(),
+            channel_id: None,
             capacity_sat,
             announced,
             confirmations: 6,
@@ -875,14 +908,17 @@ async fn channels_that_differ_from_the_contract_release_nothing() {
         (elsewhere.as_str(), "a channel with another node"),
         ("ab:0", "an outpoint our node does not have"),
     ] {
-        let err = b.verify_channel(&buyer, outpoint).await.expect_err(what);
+        let err = b
+            .verify_channel(&buyer, outpoint, None)
+            .await
+            .expect_err(what);
         assert!(matches!(err, LeaseStepError::Channel(_)), "{what}: {err}");
     }
     // A larger channel than agreed is fine, and so is a taproot one.
     let larger = push(&seller.id(), &buyer.id(), 2_500_000, true);
-    assert!(b.verify_channel(&buyer, &larger).await.is_ok());
+    assert!(b.verify_channel(&buyer, &larger, None).await.is_ok());
     let taproot = of_type(ChannelType::Taproot);
-    assert!(b.verify_channel(&buyer, &taproot).await.is_ok());
+    assert!(b.verify_channel(&buyer, &taproot, None).await.is_ok());
 }
 
 #[tokio::test]
@@ -892,7 +928,7 @@ async fn a_proof_from_another_lease_releases_nothing() {
     let outpoint = s.open(&seller, None, 2).await.expect("open");
     confirm(&world, &outpoint, 3);
     let proof = first
-        .verify_channel(&buyer, &outpoint)
+        .verify_channel(&buyer, &outpoint, None)
         .await
         .expect("verified");
 

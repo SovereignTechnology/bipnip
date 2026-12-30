@@ -153,7 +153,7 @@ async fn main() {
         .open(seller, Some(buyer_addr.clone()), 2)
         .await
         .expect("seller opens");
-    let early = b.verify_channel(buyer, &outpoint).await;
+    let early = b.verify_channel(buyer, &outpoint, None).await;
     assert!(
         matches!(early, Err(LeaseStepError::Channel(_))),
         "an unconfirmed channel must not verify: {early:?}"
@@ -161,13 +161,13 @@ async fn main() {
     mine(2);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
-        b.verify_channel(buyer, &outpoint).await.is_err(),
+        b.verify_channel(buyer, &outpoint, None).await.is_err(),
         "2 of 3 confirmations must not verify"
     );
     mine(4);
     let mut proof = None;
     for _ in 0..90 {
-        match b.verify_channel(buyer, &outpoint).await {
+        match b.verify_channel(buyer, &outpoint, None).await {
             Ok(p) => {
                 proof = Some(p);
                 break;
@@ -230,7 +230,7 @@ async fn main() {
             .is_ok_and(|c| c.iter().any(|c| c.funding_outpoint == cheat && c.active))
     })
     .await;
-    match b.verify_channel(buyer, &cheat).await {
+    match b.verify_channel(buyer, &cheat, None).await {
         Err(LeaseStepError::Channel(why)) => println!("  refused: {why}"),
         other => panic!("a smaller channel must be refused: {other:?}"),
     }
