@@ -821,9 +821,9 @@ dependencies = [
 
 [[package]]
 name = "cln-rpc"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d9f5e26f0a2713ea1393eb3117c148295fa4c5f7db529713b20323ca7cc37aa"
+checksum = "eb673cc516021eceb6a16f3c87bf7d981f34d70654d8a6d11cd1bb9b09df6969"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -831,6 +831,7 @@ dependencies = [
  "futures-util",
  "hex",
  "log",
+ "memchr",
  "serde",
  "serde_json",
  "tokio",
@@ -1252,7 +1253,7 @@ dependencies = [
  "quote",
  "sha3",
  "strum",
- "syn 2.0.119",
+ "syn 3.0.10",
  "unicode-ident",
  "void",
 ]
@@ -3583,7 +3584,7 @@ dependencies = [
  "derive-deftly",
  "libc",
  "paste",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4766,7 +4767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
