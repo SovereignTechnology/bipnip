@@ -736,10 +736,14 @@ async fn a_buyer_pays_only_once_the_seller_has_shown_its_trade_key() {
         stage.seller_to_buyer(&mut buyer, &shown).expect("shown");
         assert_eq!(buyer.awaited_peer(), None);
     }
-    // After a restart it is read again.
-    let mut again = stage.stored(&buyer, &buyer.to_json().expect("json"));
-    unpaid(&mut again).await;
-    stage.seller_to_buyer(&mut again, &shown).expect("shown");
+    // After a restart it is still known. In a run that an older agent stored it is not.
+    let record = buyer.to_json().expect("json");
+    let mut again = stage.stored(&buyer, &record);
+    assert_eq!(again.awaited_peer(), None);
+    let mut older: serde_json::Value = serde_json::from_str(&record).expect("json");
+    assert_eq!(older["seller_shown"].take(), serde_json::Value::Bool(true));
+    older.as_object_mut().expect("json").remove("seller_shown");
+    unpaid(&mut stage.stored(&buyer, &older.to_string())).await;
     for buyer in [&mut buyer, &mut again] {
         stage.to_buyer(buyer, &invoice).await.expect("invoice");
         assert_eq!(
@@ -748,12 +752,55 @@ async fn a_buyer_pays_only_once_the_seller_has_shown_its_trade_key() {
         );
         assert_eq!((stage.payments(), buyer.awaited_peer()), (1, None));
     }
-    // It has paid: after another restart nobody has to show anything any more.
-    let paid = stage.stored(&again, &again.to_json().expect("json"));
+    // It has paid: after another restart nobody has to show anything any more, and an older agent
+    // can read the run.
+    let record = again.to_json().expect("json");
+    assert!(!record.contains("seller_shown"), "{record}");
+    let paid = stage.stored(&again, &record);
     assert_eq!(
         (paid.state(), paid.awaited_peer()),
         (BuyerState::Paid, None)
     );
+}
+
+#[tokio::test]
+async fn a_payment_on_the_leases_hash_is_not_the_buyers_before_the_seller_has_shown_its_key() {
+    // The instance names a key of its own, and the buyer's node shows a payment on the hash that
+    // the buyer never made for this lease: a bond of another run, say, for an invoice on that hash.
+    // Taken for the upfront payment, it would let the instance report a channel and be sent the
+    // preimage.
+    let stage = Stage::new();
+    let own = Keys::generate();
+    let mut seller = stage.offered().await;
+    let (buyer, take) = stage.take(stage.take_request()).await;
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    stage.set_payment(&buyer.contract().payment_hash, PaymentState::InFlight);
+    let record = buyer.to_json().expect("json");
+    let refused = Message::cant_do(
+        Some(stage.order_id),
+        Some(2),
+        Some(Payload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+    );
+    let ends = [stage.canceled(), refused];
+
+    for (late, end) in [(false, &ends[0]), (true, &ends[0]), (false, &ends[1])] {
+        let mut buyer = stage.stored(&buyer, &record);
+        let named = stage.peer_key(&own);
+        stage.to_buyer(&mut buyer, &named).await.expect("peer key");
+        // The seller's invoice, while it is good and once it has expired.
+        let at = if late { NOW + 7 * 86_400 } else { NOW };
+        let unpaid = stage.to_buyer_at(&mut buyer, &invoice, at).await;
+        match unpaid {
+            Err(RunError::OutOfOrder(why)) if !late => assert!(why.contains("trade key"), "{why}"),
+            Err(RunError::Step(LeaseStepError::Invoice(_))) if late => {}
+            other => panic!("late: {late}: {other:?}"),
+        }
+        assert_eq!(buyer.state(), BuyerState::Taking, "late: {late}");
+        // Whatever the instance says next, there is no payment to follow.
+        let _ = stage.to_buyer(&mut buyer, end).await;
+        assert_eq!(buyer.state(), BuyerState::Canceled, "late: {late}");
+    }
+    assert_eq!((stage.payments(), stage.tries()), (1, 0));
 }
 
 #[tokio::test]
@@ -3917,8 +3964,21 @@ async fn bond_invoice(
     cltv_delta: u32,
     n: u8,
 ) -> Message {
+    let hash = format!("{n:02x}").repeat(32);
+    bond_invoice_on(hash, stage, node, lease_id, amount_sat, cltv_delta).await
+}
+
+/// The same on this payment hash.
+async fn bond_invoice_on(
+    payment_hash: String,
+    stage: &Stage,
+    node: &Node,
+    lease_id: String,
+    amount_sat: u64,
+    cltv_delta: u32,
+) -> Message {
     let request = HoldInvoiceRequest {
-        payment_hash: format!("{n:02x}").repeat(32),
+        payment_hash,
         amount_msat: amount_sat * 1_000,
         expiry_secs: 3_600,
         cltv_delta,
@@ -3991,6 +4051,19 @@ async fn the_buyer_pays_its_bond_once_and_only_to_the_instances_node_for_the_ord
         (
             "another lease",
             bond_invoice(&stage, &house, "ef".repeat(32), BOND, 300, 5).await,
+        ),
+        // The buyer's own preimage would pay that one.
+        (
+            "the lease's own hash",
+            bond_invoice_on(
+                buyer.contract().payment_hash.clone(),
+                &stage,
+                &house,
+                lease_id.clone(),
+                BOND,
+                300,
+            )
+            .await,
         ),
     ];
     for (what, message) in wrong {

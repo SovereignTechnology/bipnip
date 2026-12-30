@@ -1604,6 +1604,65 @@ async fn a_buyer_with_an_invoice_to_pay_waits_to_hear_from_the_seller() {
     assert!(seller.send_again_due(NOW + 600, Repeats::Answered));
 }
 
+/// The buyer's process stops while its node pays the seller. What it saved before says that the
+/// payment is its own, so the next process goes on with it, also when the instance cancels first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buyer_that_stops_while_it_pays_knows_the_payment_afterwards() {
+    let wired = Wired::new("stops-while-paying").await;
+    let stage = &wired.stage;
+    let mut seller = stage.offered().await;
+    let (mut buyer, take) = stage.take(stage.take_request()).await;
+    let mut link = wired.buyer_link().await;
+    launch_buyer(
+        &mut buyer,
+        &Outgoing::ToInstance(take.clone()),
+        &link,
+        &wired.buyer_store,
+    )
+    .await
+    .expect("launch");
+    let invoice = to_instance(stage.to_seller(&mut seller, &take).await.expect("take"));
+    let to = stage.buyer.trade.public_key();
+    let theirs = wired.instance.peer_key(to);
+    let shown = stage.to_seller(&mut seller, &theirs).await.expect("key");
+    let sellers = wired.seller_link().await;
+    sellers.send(&shown[0]).await.expect("send");
+    let named = stage.peer_key(&stage.seller.trade);
+    wired.instance.send(to, named).await;
+    wired.instance.send(to, invoice).await;
+
+    stage.world.lock().expect("world").silent_payments = true;
+    let paid = async {
+        while stage.payments() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let steps = async {
+        for _ in 0..10 {
+            let (node, store) = (&stage.buyer_node, &wired.buyer_store);
+            let report = step_buyer(&mut buyer, &mut link, node, store, NOW).await;
+            report.expect("step");
+        }
+    };
+    tokio::select! {
+        () = paid => {}
+        () = steps => panic!("nothing was paid"),
+    }
+
+    let mut loaded = wired.buyer_store.load().expect("load").buyers;
+    let mut again = loaded.pop().expect("the run");
+    assert_eq!(
+        (again.state(), again.awaited_peer()),
+        (BuyerState::Taking, None)
+    );
+    let canceled = stage.canceled();
+    stage
+        .to_buyer(&mut again, &canceled)
+        .await
+        .expect("canceled");
+    assert_eq!((again.state(), stage.payments()), (BuyerState::Paid, 1));
+}
+
 /// Counts the reads that ask for what one key wrote.
 #[derive(Debug, Clone)]
 struct Reads(PublicKey, std::sync::Arc<std::sync::atomic::AtomicUsize>);
